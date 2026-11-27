@@ -439,6 +439,113 @@ def sqlite_file_survives_reopen():
                 os.remove(p)
 
 
+def _ffi():
+    """_ctypes (the C half of ctypes, on libffi) plus the few definitions of Lib/ctypes/__init__.py
+    the ctypes checks use. The ctypes package itself is not installed while python3 is static: its
+    import runs PyDLL(None), which needs dlopen (stage E7.4). Structure and Union need it too (their
+    layout is computed by ctypes._layout), so they are not checked yet."""
+    import types
+    import _ctypes as C
+
+    class c_char(C._SimpleCData):
+        _type_ = "c"
+
+    class c_int(C._SimpleCData):
+        _type_ = "i"
+
+    class c_double(C._SimpleCData):
+        _type_ = "d"
+
+    class c_size_t(C._SimpleCData):      # c_ulong: size_t is unsigned long on x86-64
+        _type_ = "L"
+
+    class c_void_p(C._SimpleCData):
+        _type_ = "P"
+
+    class c_char_p(C._SimpleCData):
+        _type_ = "z"
+
+    class py_object(C._SimpleCData):
+        _type_ = "O"
+
+    def functype(restype, *argtypes, flags=C.FUNCFLAG_CDECL):    # CFUNCTYPE / PYFUNCTYPE
+        class Function(C.CFuncPtr):
+            _argtypes_, _restype_, _flags_ = argtypes, restype, flags
+        return Function
+
+    def POINTER(cls):
+        try:
+            return cls.__pointer_type__
+        except AttributeError:
+            return type(f"LP_{cls.__name__}", (C._Pointer,), {"_type_": cls})
+
+    pyapi = C.FUNCFLAG_CDECL | C.FUNCFLAG_PYTHONAPI
+    cast_fn = functype(py_object, c_void_p, py_object, py_object, flags=pyapi)(C._cast_addr)
+    string_at_fn = functype(py_object, c_void_p, c_int, flags=pyapi)(C._string_at_addr)
+
+    def create_string_buffer(init):
+        buf = (c_char * (len(init) + 1))()
+        buf.value = init
+        return buf
+    return types.SimpleNamespace(
+        C=C, c_char=c_char, c_int=c_int, c_double=c_double, c_size_t=c_size_t, c_void_p=c_void_p,
+        c_char_p=c_char_p, functype=functype, POINTER=POINTER, create_string_buffer=create_string_buffer,
+        cast=lambda obj, typ: cast_fn(obj, obj, typ), string_at=lambda ptr, size=-1: string_at_fn(ptr, size),
+        memmove=functype(c_void_p, c_void_p, c_void_p, c_size_t)(C._memmove_addr),
+        memset=functype(c_void_p, c_void_p, c_int, c_size_t)(C._memset_addr))
+
+
+@check
+def ctypes_arrays_pointers_byref():
+    f = _ffi()
+    C = f.C
+    IntArray = f.c_int * 5
+    a = IntArray(1, 2, 3, 4, 5)
+    assert (len(a), C.sizeof(a), list(a)) == (5, 20, [1, 2, 3, 4, 5])
+    p = f.cast(a, f.POINTER(f.c_int))
+    assert p[3] == 4
+    p[3] = 40
+    assert a[3] == 40 and p.contents.value == 1
+    src = IntArray(7, 8, 9, 10, 11)
+    f.memmove(C.byref(a, 4), C.byref(src, 8), 8)      # a[1:3] = src[2:4], through ffi_call
+    assert list(a) == [1, 9, 10, 40, 5]
+    q = f.POINTER(f.c_int)(f.c_int(-6))
+    assert q.contents.value == -6 and bool(f.POINTER(f.c_int)()) is False
+
+
+@check
+def ctypes_memory_functions():
+    f = _ffi()
+    C = f.C
+    buf = f.create_string_buffer(b"opaline")
+    assert C.sizeof(buf) == 8 and buf.value == b"opaline" and buf.raw == b"opaline\0"
+    f.memset(buf, ord("x"), 3)
+    assert buf.value == b"xxxline"
+    assert f.string_at(C.addressof(buf), 4) == b"xxxl" and f.string_at(C.addressof(buf)) == b"xxxline"
+    assert f.cast(buf, f.c_char_p).value == b"xxxline"
+    assert f.c_char_p(b"text").value == b"text"
+    assert f.cast(buf, f.c_void_p).value == C.addressof(buf)
+
+
+@check
+def ctypes_callbacks():
+    f = _ffi()
+    calls = []
+
+    def scale(n, x):
+        calls.append((n, x))
+        return n * x + 0.5
+    Scale = f.functype(f.c_double, f.c_int, f.c_double)
+    cb = Scale(scale)                       # a libffi closure that calls the Python function
+    assert cb(3, 2.5) == 8.0 and calls == [(3, 2.5)]
+    again = Scale(f.cast(cb, f.c_void_p).value)   # the same code, as a plain function pointer
+    assert again(4, 0.25) == 1.5 and calls[-1] == (4, 0.25)
+    Apply = f.functype(f.c_double, Scale, f.c_int, f.c_double)
+    ap = Apply(lambda fn, n, x: fn(n, x) * 2)
+    via = Apply(f.cast(ap, f.c_void_p).value)
+    assert via(cb, 5, 1.0) == 11.0 and calls[-1] == (5, 1.0)
+
+
 def main():
     failures = 0
     for fn in CHECKS:

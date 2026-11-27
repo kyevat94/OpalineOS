@@ -8,8 +8,9 @@
 Outputs (in build/):
     BOOTX64.EFI     the UEFI bootloader
     user/*.elf      user programs (the minimal user/lib library)
-    sysroot/        musl, the C library (tools/ports/musl.py; downloaded once), plus zlib and
-                    SQLite as static libraries (tools/ports/zlib.py, sqlite.py; downloaded once)
+    sysroot/        musl, the C library (tools/ports/musl.py; downloaded once), plus zlib, SQLite
+                    and libffi as static libraries (tools/ports/zlib.py, sqlite.py, libffi.py;
+                    downloaded once)
     cpython/        python3 (static, on musl) and lib/python3.14, the standard library with .pyc
                     files (tools/ports/cpython.py; downloaded once)
     programs/*      system programs on musl: programs/<name>/*.c becomes <name> (static; the
@@ -69,6 +70,7 @@ def load_port(name):
 
 zlib_port = load_port("zlib")      # tools/ports/zlib.py
 sqlite_port = load_port("sqlite")  # tools/ports/sqlite.py
+libffi_port = load_port("libffi")  # tools/ports/libffi.py
 
 LLVM_DIRS = [r"C:\Program Files\LLVM\bin"]
 NASM_DIRS = [r"C:\Program Files\NASM", os.path.join(os.environ.get("LOCALAPPDATA", ""), "bin", "NASM")]
@@ -351,10 +353,11 @@ def main():
 
     print("[1/6] bootloader", flush=True)
     build_bootloader()
-    print("[2/6] C library (musl) and libraries (zlib, SQLite)", flush=True)
+    print("[2/6] C library (musl) and libraries (zlib, SQLite, libffi)", flush=True)
     musl.build()
     zlib_port.build()
     sqlite_port.build()
+    libffi_port.build()
     print("[3/6] Python (CPython)", flush=True)
     cpython.build()
     cpython.install_stdlib()

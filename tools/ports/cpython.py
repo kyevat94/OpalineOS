@@ -45,7 +45,8 @@ PREFIX = "/system"
 MULTIARCH = "x86_64-linux-musl"
 
 # Built-in modules (Modules/Setup.bootstrap.in has the ones the core needs; these come from
-# Setup.stdlib.in). Each needs only libc, except zlib and _sqlite3 (tools/ports/zlib.py, sqlite.py).
+# Setup.stdlib.in). Each needs only libc, except zlib, _sqlite3 and _ctypes (tools/ports/zlib.py,
+# sqlite.py, libffi.py).
 MODULES = [
     "array", "_asyncio", "_bisect", "_csv", "_heapq", "_json", "_lsprof", "_pickle", "_queue", "_random",
     "_struct", "_interpreters", "_interpchannels", "_interpqueues", "_zoneinfo", "math", "cmath",
@@ -53,7 +54,7 @@ MODULES = [
     "_codecs_cn", "_codecs_hk", "_codecs_iso2022", "_codecs_jp", "_codecs_kr", "_codecs_tw",
     "_multibytecodec", "unicodedata", "fcntl", "grp", "mmap", "_posixsubprocess", "resource", "select",
     "_socket", "syslog", "termios", "_posixshmem", "_multiprocessing", "_decimal", "pyexpat", "_elementtree",
-    "zlib", "_sqlite3",
+    "zlib", "_sqlite3", "_ctypes",
 ]
 # modules whose sources include the HACL* hash library
 HACL_MODULES = ("_md5", "_sha1", "_sha2", "_sha3", "_blake2", "_hmac")
@@ -72,7 +73,7 @@ MODULE_FLAGS = {
     "_sqlite3": ["-I", "Modules/_sqlite"],           # LIBSQLITE3_CFLAGS
 }
 # static libraries of tools/ports linked before libc.a
-PORT_LIBS = ["libz.a", "libsqlite3.a"]
+PORT_LIBS = ["libz.a", "libsqlite3.a", "libffi.a"]
 
 CFLAGS = [
     "--target=x86_64-unknown-linux-musl", "-std=c11", "-O2", "-g0", "-nostdinc",
@@ -117,6 +118,8 @@ VALUES = {
     "HAVE_LARGEFILE_SUPPORT": None, "Py_ENABLE_SHARED": None, "Py_GIL_DISABLED": None,
     # zlib has inflateCopy; SQLite has sqlite3_serialize but no extension loading (no dlopen yet)
     "HAVE_ZLIB_COPY": "1", "PY_SQLITE_ENABLE_LOAD_EXTENSION": None,
+    # libffi 3.8 has all three (so _ctypes uses ffi_closure_alloc, not Modules/_ctypes/malloc_closure.c)
+    "HAVE_FFI_PREP_CIF_VAR": "1", "HAVE_FFI_PREP_CLOSURE_LOC": "1", "HAVE_FFI_CLOSURE_ALLOC": "1",
 }
 EXTRA = """
 /* OpalineOS: musl's default thread stack (128 KiB) is too small for CPython's recursion limit */
@@ -350,8 +353,10 @@ def build():
 # ---- the standard library ------------------------------------------------------------------
 
 # Parts of Lib/ that are not installed: the test suite (stage E7.5 adds what it needs), the Tk GUI
-# (no Tcl/Tk), modules whose C half is not built yet (ctypes: libffi, stage E7.3b), ensurepip
-# (bundled wheels) and the Windows launchers of venv.
+# (no Tcl/Tk), ctypes (its C half, _ctypes, is built in, but the package cannot be imported by a
+# static python3: ctypes/__init__.py runs `pythonapi = PyDLL(None)`, and musl's static dlopen()
+# always fails, so `import ctypes` would raise OSError rather than ImportError; it is installed
+# when python3 can dlopen, stage E7.4), ensurepip (bundled wheels) and the Windows launchers of venv.
 LIB_EXCLUDE = {"test", "idlelib", "tkinter", "turtledemo", "turtle.py", "ctypes", "ensurepip",
                "__pycache__", os.path.join("venv", "scripts", "nt")}
 LIB_DEST = os.path.join(OUT, "lib", f"python{SHORT}")
