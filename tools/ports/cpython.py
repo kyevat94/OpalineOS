@@ -42,6 +42,7 @@ OUT = os.path.join(ROOT, "build", "cpython")
 PYTHON = os.path.join(OUT, "python3")
 LLVM = r"C:\Program Files\LLVM\bin"
 PREFIX = "/system"
+MULTIARCH = "x86_64-linux-musl"
 
 # Built-in modules (Modules/Setup.bootstrap.in has the ones the core needs; these come from
 # Setup.stdlib.in). Each needs only libc.
@@ -51,10 +52,19 @@ MODULES = [
     "_statistics", "binascii", "_md5", "_sha1", "_sha2", "_sha3", "_blake2", "_hmac",
     "_codecs_cn", "_codecs_hk", "_codecs_iso2022", "_codecs_jp", "_codecs_kr", "_codecs_tw",
     "_multibytecodec", "unicodedata", "fcntl", "grp", "mmap", "_posixsubprocess", "resource", "select",
-    "_socket", "syslog", "termios", "_posixshmem", "_multiprocessing",
+    "_socket", "syslog", "termios", "_posixshmem", "_multiprocessing", "_decimal", "pyexpat", "_elementtree",
 ]
 # modules whose sources include the HACL* hash library
 HACL_MODULES = ("_md5", "_sha1", "_sha2", "_sha3", "_blake2", "_hmac")
+# bundled libraries (Makefile.pre.in LIBMPDEC_OBJS / LIBEXPAT_OBJS): the flags of the modules that use
+# them and of their own sources (configure's LIBMPDEC_CFLAGS for x86-64 with GCC-style asm: CONFIG_64 + ASM)
+MPDEC_FLAGS = ["-I", "Modules/_decimal/libmpdec", "-DCONFIG_64=1", "-DASM=1"]
+EXPAT_FLAGS = ["-I", "Modules/expat"]
+BUNDLED = {
+    "_decimal": (MPDEC_FLAGS, "LIBMPDEC_OBJS"),
+    "pyexpat": (EXPAT_FLAGS, "LIBEXPAT_OBJS"),
+    "_elementtree": (EXPAT_FLAGS, None),
+}
 
 CFLAGS = [
     "--target=x86_64-unknown-linux-musl", "-std=c11", "-O2", "-g0", "-nostdinc",
@@ -258,7 +268,7 @@ def jobs_list(mvars):
     defs = {
         "Modules/getpath.o": [f'-DPYTHONPATH=""', f'-DPREFIX="{PREFIX}"', f'-DEXEC_PREFIX="{PREFIX}"',
                               f'-DVERSION="{SHORT}"', '-DVPATH=""', '-DPLATLIBDIR="lib"', '-DPYTHONFRAMEWORK=""'],
-        "Python/sysmodule.o": ['-DABIFLAGS=""', '-DMULTIARCH="x86_64-linux-musl"'],
+        "Python/sysmodule.o": ['-DABIFLAGS=""', f'-DMULTIARCH="{MULTIARCH}"'],
         "Python/getplatform.o": ['-DPLATFORM="linux"'],
         "Modules/getbuildinfo.o": ['-DGITVERSION=""', '-DGITTAG=""', '-DGITBRANCH=""'],
     }
@@ -279,10 +289,14 @@ def jobs_list(mvars):
             "-D_BSD_SOURCE", "-D_DEFAULT_SOURCE"]
     need_hacl = False
     for name in names:
-        extra = ["-DPy_BUILD_CORE_BUILTIN"] + (hacl if name in HACL_MODULES else [])
+        flags, lib = BUNDLED.get(name, ([], None))
+        flags = [os.path.join(SRC, f) if f.startswith("Modules/") else f for f in flags]
+        extra = ["-DPy_BUILD_CORE_BUILTIN"] + (hacl if name in HACL_MODULES else []) + flags
         need_hacl |= name in HACL_MODULES
         for s in setup[name]:
             jobs.append((os.path.join(SRC, "Modules", s), os.path.join(OBJ, "Modules", s[:-2] + ".o"), extra))
+        for o in expand(mvars, mvars[lib]) if lib else []:
+            jobs.append((os.path.join(SRC, o[:-2] + ".c"), os.path.join(OBJ, o), ["-DPy_BUILD_CORE_BUILTIN"] + flags))
     if need_hacl:
         hdir = os.path.join(SRC, "Modules", "_hacl")
         for f in sorted(os.listdir(hdir)):
@@ -356,6 +370,53 @@ def install_stdlib():
     write(stamp, VERSION)
 
 
+# sysconfig (Lib/sysconfig/__init__.py) imports _sysconfigdata_{abiflags}_{platform}_{multiarch} from the
+# standard library; `make` writes it from the Makefile and pyconfig.h (Lib/sysconfig/__main__.py,
+# _generate_posix_vars). Here: every pyconfig.h value plus the Makefile variables that describe the
+# installation. The compiler is the cross compiler of tools/ports (OpalineOS has none of its own yet).
+SYSCONFIGDATA = f"_sysconfigdata__linux_{MULTIARCH}"
+
+
+def gen_sysconfigdata():
+    import py_compile
+    import pprint
+    import sysconfig
+    with open(os.path.join(GEN, "pyconfig.h"), encoding="utf-8") as f:
+        config = sysconfig.parse_config_h(f)
+    lib, libdest = f"{PREFIX}/lib", f"{PREFIX}/lib/python{SHORT}"
+    cflags = "-O2 -fno-strict-aliasing -fwrapv -std=c11"
+    soabi = f"cpython-{SHORT.replace('.', '')}-{MULTIARCH}"
+    make = {
+        "prefix": PREFIX, "exec_prefix": PREFIX, "host_prefix": PREFIX, "host_exec_prefix": PREFIX,
+        "BINDIR": f"{PREFIX}/bin", "LIBDIR": lib, "LIBDEST": libdest, "BINLIBDEST": libdest,
+        "LIBPL": f"{libdest}/config-{SHORT}-{MULTIARCH}", "DESTSHARED": f"{libdest}/lib-dynload",
+        "INCLUDEDIR": f"{PREFIX}/include", "INCLUDEPY": f"{PREFIX}/include/python{SHORT}",
+        "CONFINCLUDEPY": f"{PREFIX}/include/python{SHORT}", "MANDIR": f"{PREFIX}/share/man",
+        "DATAROOTDIR": f"{PREFIX}/share", "PLATLIBDIR": "lib", "TZPATH": "",
+        "VERSION": SHORT, "ABIFLAGS": "", "LDVERSION": SHORT, "MACHDEP": "linux", "MULTIARCH": MULTIARCH,
+        "HOST_GNU_TYPE": "x86_64-pc-linux-musl", "BUILD_GNU_TYPE": "x86_64-pc-linux-musl",
+        "SOABI": soabi, "EXT_SUFFIX": f".{soabi}.so", "SHLIB_SUFFIX": ".so",
+        "CC": "clang --target=x86_64-unknown-linux-musl", "CXX": "clang++ --target=x86_64-unknown-linux-musl",
+        "AR": "llvm-ar", "ARFLAGS": "rcs", "LD": "ld.lld", "LINKCC": "clang --target=x86_64-unknown-linux-musl",
+        "LDSHARED": "clang --target=x86_64-unknown-linux-musl -shared", "BLDSHARED": "clang --target=x86_64-unknown-linux-musl -shared",
+        "CCSHARED": "-fPIC", "OPT": "-DNDEBUG -O2", "CFLAGS": cflags, "BASECFLAGS": "-fno-strict-aliasing -fwrapv",
+        "CONFIGURE_CFLAGS": "", "CPPFLAGS": "", "CONFIGURE_CPPFLAGS": "", "PY_CFLAGS": cflags,
+        "PY_CORE_CFLAGS": cflags + " -DPy_BUILD_CORE", "LDFLAGS": "-static", "CONFIGURE_LDFLAGS": "",
+        "PY_LDFLAGS": "-static", "LIBS": "", "LIBM": "", "LIBC": "", "SYSLIBS": "", "MODLIBS": "",
+        "LIBRARY": "", "LDLIBRARY": "", "INSTSONAME": "", "Py_ENABLE_SHARED": 0, "Py_DEBUG": 0,
+        "Py_GIL_DISABLED": 0, "Py_TRACE_REFS": 0, "WITH_PYMALLOC": 1, "EXE": "", "BUILDEXE": "",
+        "CONFIG_ARGS": "(tools/ports/cpython.py: no configure)", "srcdir": libdest,
+    }
+    text = ("# system configuration generated and used by the sysconfig module\n"
+            "# (OpalineOS: written by tools/ports/cpython.py)\n"
+            "build_time_vars = " + pprint.pformat(config | make, width=100) + "\n")
+    path = os.path.join(LIB_DEST, SYSCONFIGDATA + ".py")
+    write(path, text)
+    py_compile.compile(path, dfile=f"{PREFIX}/lib/python{SHORT}/{SYSCONFIGDATA}.py", doraise=True,
+                       invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+
+
 if __name__ == "__main__":
     build()
     install_stdlib()
+    gen_sysconfigdata()

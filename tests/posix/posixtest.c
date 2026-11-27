@@ -45,6 +45,7 @@
 #include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -949,6 +950,41 @@ static volatile sig_atomic_t usr1_seen;
 static void on_usr1_seen(int s) {
     (void)s;
     usr1_seen = 1;
+}
+
+/* E7.1: socketpair(AF_UNIX, SOCK_STREAM), what asyncio's self-pipe needs */
+static void test_socketpair(void) {
+    printf("socketpair, send, recv, FIONBIO:\n");
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0, "socketpair(AF_UNIX, SOCK_STREAM)");
+    struct stat st;
+    CHECK(fstat(sv[0], &st) == 0 && S_ISSOCK(st.st_mode), "fstat says S_IFSOCK");
+    CHECK(fcntl(sv[1], F_GETFD) & FD_CLOEXEC, "SOCK_CLOEXEC sets FD_CLOEXEC");
+    char buf[16] = {0};
+    CHECK(send(sv[0], "ab", 2, 0) == 2 && recv(sv[1], buf, sizeof buf, 0) == 2 && memcmp(buf, "ab", 2) == 0,
+          "send on one end, recv on the other");
+    CHECK(write(sv[1], "cd", 2) == 2 && read(sv[0], buf, sizeof buf) == 2 && memcmp(buf, "cd", 2) == 0,
+          "write and read work the other way");
+    int on = 1;
+    CHECK(ioctl(sv[0], FIONBIO, &on) == 0 && (fcntl(sv[0], F_GETFL) & O_NONBLOCK), "FIONBIO sets O_NONBLOCK");
+    errno = 0;
+    CHECK(recv(sv[0], buf, sizeof buf, 0) == -1 && errno == EAGAIN, "non-blocking recv with no data: EAGAIN");
+    errno = 0;
+    CHECK(recv(sv[1], buf, sizeof buf, MSG_DONTWAIT) == -1 && errno == EAGAIN, "MSG_DONTWAIT: EAGAIN");
+    struct pollfd pf = {sv[1], POLLIN | POLLOUT, 0};
+    CHECK(poll(&pf, 1, 0) == 1 && pf.revents == POLLOUT, "poll: writable, not readable");
+    errno = 0;
+    CHECK(sendto(sv[0], "x", 1, 0, (const struct sockaddr *)&st, 16) == -1 && errno == EISCONN,
+          "sendto with an address: EISCONN");
+    errno = 0;
+    CHECK(recv(0, buf, 1, MSG_DONTWAIT) == -1 && errno == ENOTSOCK, "recv on a non-socket: ENOTSOCK");
+    close(sv[1]);
+    CHECK(recv(sv[0], buf, sizeof buf, 0) == 0, "recv after the peer closed: end of file");
+    errno = 0;
+    CHECK(send(sv[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE, "send to a closed peer: EPIPE");
+    close(sv[0]);
+    errno = 0;
+    CHECK(socketpair(AF_INET, SOCK_STREAM, 0, sv) == -1 && errno == EAFNOSUPPORT, "AF_INET: EAFNOSUPPORT");
 }
 
 static void test_select(void) {
@@ -2191,6 +2227,7 @@ int main(int argc, char **argv) {
     test_links();
     test_terminal();
     test_select();
+    test_socketpair();
     test_fs_details();
     test_signals_cpu();
     test_memory_limits();

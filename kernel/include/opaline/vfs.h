@@ -24,7 +24,7 @@
 #define PATH_MAX  1024
 #define MAX_FDS   64
 
-enum vnode_type { VN_FILE = 1, VN_DIR, VN_CHARDEV, VN_PIPE, VN_SYMLINK };
+enum vnode_type { VN_FILE = 1, VN_DIR, VN_CHARDEV, VN_PIPE, VN_SYMLINK, VN_SOCKET };
 
 /* Linux open() flags */
 #define O_ACCMODE   0x0003
@@ -195,6 +195,9 @@ extern u32 efs3_step_blocks;   /* blocks one transaction of a big truncation fre
 void efs3_info(struct vnode *root, u64 *total_blocks, u64 *free_blocks, char *label, u32 label_size);
 struct vnode *devfs_init(void);
 int pipe_create(struct file **read_end, struct file **write_end);
+/* socketpair(AF_UNIX, SOCK_STREAM) and send/recv on its ends (kernel/fs/pipe.c) */
+int socketpair_create(struct file **a, struct file **b);
+i64 socket_transfer(struct file *f, void *buf, u64 len, bool send, bool dontwait, bool nosignal);
 struct vnode *tty_vnode(void);
 void powercut_test(u64 cut_after);              /* kernel/fs/powercut.c */
 void tty_set_foreground(u64 sid, u64 pgid);    /* job control (stage SE1) */

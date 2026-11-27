@@ -17,7 +17,8 @@ Outputs (in build/):
                     through /lib/ld-musl-x86_64.so.1) and <name>-static
     root/           the tree copied into the EFS3 root partition: rootfs/ plus the programs
                     (/apps/<name>, the shell as /system/bin/sh, the C library as /lib/...,
-                    Python as /system/bin/python3 and /system/lib/python3.14)
+                    Python as /system/bin/python3 and /system/lib/python3.14, tests/python/ as
+                    /system/tests/python)
     KERNEL.ELF      the kernel
     opaline.img     raw GPT disk image (512 MiB) with the EFI System Partition
     opaline.vmdk    VirtualBox descriptor pointing at opaline.img (rewritten only when the size changes)
@@ -47,6 +48,7 @@ PROGRAMS_SRC = os.path.join(ROOT, "programs")
 PROGRAMS_BUILD = os.path.join(BUILD, "programs")
 POSIX_SRC = os.path.join(ROOT, "tests", "posix")
 POSIX_BUILD = os.path.join(BUILD, "posix")
+PYTHON_TESTS_SRC = os.path.join(ROOT, "tests", "python")
 SYSROOT = os.path.join(BUILD, "sysroot")
 LDSO = "/lib/ld-musl-x86_64.so.1"
 
@@ -242,6 +244,8 @@ def make_root_tree(programs, posix_programs=(), musl_programs=()):
     shutil.copyfile(cpython.PYTHON, os.path.join(ROOT_TREE, "system", "bin", "python3"))
     shutil.copytree(cpython.LIB_DEST, os.path.join(ROOT_TREE, "system", "lib", "python" + cpython.SHORT),
                     ignore=shutil.ignore_patterns(".installed"))
+    # the Python tests run inside OpalineOS (tools/vm.py python_test)
+    shutil.copytree(PYTHON_TESTS_SRC, os.path.join(ROOT_TREE, "system", "tests", "python"))
 
 
 def build_kernel():
@@ -338,6 +342,7 @@ def main():
     print("[3/6] Python (CPython)", flush=True)
     cpython.build()
     cpython.install_stdlib()
+    cpython.gen_sysconfigdata()
     print("[4/6] user programs", flush=True)
     programs = build_user()
     make_root_tree(programs, build_posix(), build_programs())

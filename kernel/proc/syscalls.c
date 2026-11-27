@@ -52,6 +52,7 @@ enum {
     SYS_select = 23, SYS_pselect6 = 270,
     SYS_link = 86, SYS_symlink = 88, SYS_linkat = 265, SYS_symlinkat = 266,
     SYS_getitimer = 36, SYS_alarm = 37, SYS_setitimer = 38,
+    SYS_sendto = 44, SYS_recvfrom = 45, SYS_socketpair = 53,
     SYS_opaline_spawn = 1000,   /* spawn(path, argv): starts a program, returns its pid */
 };
 
@@ -314,6 +315,11 @@ static i64 sys_lseek(u64 fd, i64 offset, u64 whence) {
 static i64 sys_ioctl(u64 fd, u64 request, u64 arg) {
     struct file *f = get_file(fd);
     if (!f) return -EBADF;
+    if (request == 0x5421) {   /* FIONBIO: works on any file, like fcntl(F_SETFL, O_NONBLOCK) */
+        if (!user_ok(arg, 4, false)) return -EFAULT;
+        f->flags = *(const int *)arg ? f->flags | O_NONBLOCK : f->flags & ~(u32)O_NONBLOCK;
+        return 0;
+    }
     if (!f->vn->ops->ioctl) return -ENOTTY;
     if (request == TIOCGWINSZ && !user_ok(arg, 8, true)) return -EFAULT;
     if (request == 0x5401 && !user_ok(arg, 36, true)) return -EFAULT;                        /* TCGETS */
@@ -342,6 +348,56 @@ static i64 sys_pipe2(u64 fds_addr, u64 flags) {
     ((int *)fds_addr)[0] = a;
     ((int *)fds_addr)[1] = b;
     return 0;
+}
+
+/* socketpair(AF_UNIX, SOCK_STREAM [| SOCK_NONBLOCK | SOCK_CLOEXEC], 0, fds): the only kind of socket */
+#define AF_UNIX 1
+#define SOCK_STREAM 1
+#define SOCK_TYPE_MASK 0xF
+#define MSG_DONTWAIT 0x40
+#define MSG_NOSIGNAL 0x4000
+
+static i64 sys_socketpair(u64 domain, u64 type, u64 protocol, u64 fds_addr) {
+    if (domain != AF_UNIX) return -EAFNOSUPPORT;
+    if (type & ~(u64)(SOCK_TYPE_MASK | O_CLOEXEC | O_NONBLOCK)) return -EINVAL;
+    if ((type & SOCK_TYPE_MASK) != SOCK_STREAM) return -EOPNOTSUPP;   /* no datagram sockets yet */
+    if (protocol != 0) return -EPROTONOSUPPORT;
+    if (!user_ok(fds_addr, 8, true)) return -EFAULT;
+    struct file *x, *y;
+    int e = socketpair_create(&x, &y);
+    if (e < 0) return e;
+    if (type & O_NONBLOCK) {
+        x->flags |= O_NONBLOCK;
+        y->flags |= O_NONBLOCK;
+    }
+    bool cloexec = type & O_CLOEXEC;
+    int a = install(x, 0, cloexec);
+    int b = a >= 0 ? install(y, 0, cloexec) : -EMFILE;
+    if (b < 0) {
+        if (a >= 0) self()->fds[a] = NULL;
+        file_put(x);
+        file_put(y);
+        return -EMFILE;
+    }
+    ((int *)fds_addr)[0] = a;
+    ((int *)fds_addr)[1] = b;
+    return 0;
+}
+
+/* sendto/recvfrom on a connected socket: no addresses (sendto with one: -EISCONN; recvfrom
+   reports an unnamed peer, length 0); the flags MSG_DONTWAIT and MSG_NOSIGNAL */
+static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrlen, bool send) {
+    struct file *f = get_file(fd);
+    if (!f) return -EBADF;
+    if (f->vn->type != VN_SOCKET) return -ENOTSOCK;
+    if (flags & ~(u64)(MSG_DONTWAIT | MSG_NOSIGNAL)) return -EOPNOTSUPP;
+    if (send && addr) return -EISCONN;
+    if (!send && addr && addrlen) {
+        if (!user_ok(addrlen, 4, true)) return -EFAULT;
+        *(u32 *)addrlen = 0;
+    }
+    if (!user_ok(buf, len, !send)) return -EFAULT;
+    return socket_transfer(f, (void *)buf, len, send, flags & MSG_DONTWAIT, flags & MSG_NOSIGNAL);
 }
 
 static i64 sys_dup(u64 fd, int min_fd, bool cloexec) {
@@ -1066,6 +1122,17 @@ bool syscall_restartable(u64 nr) {
 /* May the caller send a signal to p? Root, or the same user (real or effective vs real or saved). */
 static bool may_signal(struct process *p) { return cred_may_signal(cred_current(), &p->cred); }
 
+/* An unknown system call is logged once per number per boot (numbers from 1024 on share one entry),
+   so the serial log shows what a ported program still needs without flooding the console. */
+static void report_unknown(u64 nr, struct process *p) {
+    static u64 seen[1024 / 64 + 1];
+    u64 slot = nr < 1024 ? nr : 1024;
+    u64 bit = 1ULL << (slot % 64);
+    if (seen[slot / 64] & bit) return;
+    seen[slot / 64] |= bit;
+    kprintf("syscall %llu not implemented (process %s)\n", (unsigned long long)nr, p->name);
+}
+
 int syscall_dispatch(struct interrupt_frame *f) {
     u64 nr = f->rax;
     f->error = nr;   /* kept for SA_RESTART (signal.c) */
@@ -1103,6 +1170,9 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_writev:        r = sys_rwv(a, b, c, true); break;
     case SYS_pipe:          r = sys_pipe2(a, 0); break;
     case SYS_pipe2:         r = sys_pipe2(a, b); break;
+    case SYS_socketpair:    r = sys_socketpair(a, b, c, d); break;
+    case SYS_sendto:        r = sys_sendrecv(a, b, c, d, e, g, true); break;
+    case SYS_recvfrom:      r = sys_sendrecv(a, b, c, d, e, g, false); break;
     case SYS_dup:           r = sys_dup(a, 0, false); break;
     case SYS_dup2:          r = sys_dup3(a, b, 0, true); break;
     case SYS_dup3:          r = sys_dup3(a, b, c, false); break;
@@ -1244,7 +1314,10 @@ int syscall_dispatch(struct interrupt_frame *f) {
             else r = -EFAULT;
         }
         break;
-    default:                r = -ENOSYS; break;
+    default:
+        r = -ENOSYS;
+        report_unknown(nr, p);
+        break;
     }
     f->rax = (u64)r;
     user_return(f);

@@ -532,8 +532,41 @@ def powercut_test():
     return not problems, "\n".join(texts) + "\n" + summary + "\n", problems + ([] if problems else [])
 
 
+def python_test():
+    """Stage E7.1: runs CPython from the shell (on a fresh disk): the version line, the smoke script
+    tests/python/smoke.py (installed as /system/tests/python/smoke.py) and the exit status. No
+    expected string occurs in the line typed for it, so the shell's echo cannot satisfy a check."""
+    path = os.path.join(BUILD, "python.img")
+    build.make_image(path)
+    s = QemuSession(path, log_name="serial-python.log")
+    try:
+        if not s.wait_for("opaline:/home$ ", timeout=QEMU_TIMEOUT):
+            return False, s.text(), ["the shell prompt never appeared"]
+        problems = []
+        steps = [
+            ('python3 -c "import sys; print(sys.version_info[:3], sys.prefix)"\n', "(3, 14, 7) /system", 120),
+            ("python3 /system/tests/python/smoke.py\n", "PYTHON_SMOKE_OK", 600),
+            # the shell has no ";": the exit status is read by the next line
+            ('python3 -c "raise SystemExit(40+2)"\n', "opaline:/home$ ", 120),
+            ('echo "rc=$?"\n', "rc=42", 30),
+        ]
+        for keys, expect, timeout in steps:
+            mark = len(s.text())
+            s.type(keys)
+            # the next prompt ends the step (the one before `mark` was printed before typing)
+            if not s.wait_for("opaline:/home$ ", timeout=timeout, start=mark):
+                problems.append(f"after typing {keys.strip()!r}: the prompt did not come back")
+                break
+            if expect not in s.text()[mark:]:
+                problems.append(f"after typing {keys.strip()!r}: {expect!r} not printed")
+        return not problems, s.text(), problems
+    finally:
+        s.close()
+        os.remove(path)
+
+
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
-                 ("powercut", "qemu", powercut_test)]
+                 ("powercut", "qemu", powercut_test), ("python", "qemu", python_test)]
 
 
 # ---- VirtualBox ---------------------------------------------------------
