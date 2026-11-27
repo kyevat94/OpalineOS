@@ -8,7 +8,8 @@
 Outputs (in build/):
     BOOTX64.EFI     the UEFI bootloader
     user/*.elf      user programs (the minimal user/lib library)
-    sysroot/        musl, the C library (tools/ports/musl.py; downloaded once)
+    sysroot/        musl, the C library (tools/ports/musl.py; downloaded once), plus zlib and
+                    SQLite as static libraries (tools/ports/zlib.py, sqlite.py; downloaded once)
     cpython/        python3 (static, on musl) and lib/python3.14, the standard library with .pyc
                     files (tools/ports/cpython.py; downloaded once)
     programs/*      system programs on musl: programs/<name>/*.c becomes <name> (static; the
@@ -26,6 +27,7 @@ Outputs (in build/):
 Other tools import make_image() to build image variants (e.g. with a test command line).
 """
 import argparse
+import importlib.util
 import os
 import re
 import shutil
@@ -55,6 +57,18 @@ LDSO = "/lib/ld-musl-x86_64.so.1"
 sys.path.insert(0, os.path.join(TOOLS, "ports"))
 import musl  # noqa: E402  (tools/ports/musl.py)
 import cpython  # noqa: E402  (tools/ports/cpython.py)
+
+
+def load_port(name):
+    """tools/ports/<name>.py by path: `import zlib` would give Python's own (built-in) zlib module."""
+    spec = importlib.util.spec_from_file_location(f"port_{name}", os.path.join(TOOLS, "ports", name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+zlib_port = load_port("zlib")      # tools/ports/zlib.py
+sqlite_port = load_port("sqlite")  # tools/ports/sqlite.py
 
 LLVM_DIRS = [r"C:\Program Files\LLVM\bin"]
 NASM_DIRS = [r"C:\Program Files\NASM", os.path.join(os.environ.get("LOCALAPPDATA", ""), "bin", "NASM")]
@@ -337,8 +351,10 @@ def main():
 
     print("[1/6] bootloader", flush=True)
     build_bootloader()
-    print("[2/6] C library (musl)", flush=True)
+    print("[2/6] C library (musl) and libraries (zlib, SQLite)", flush=True)
     musl.build()
+    zlib_port.build()
+    sqlite_port.build()
     print("[3/6] Python (CPython)", flush=True)
     cpython.build()
     cpython.install_stdlib()

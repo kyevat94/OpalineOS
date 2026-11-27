@@ -45,7 +45,7 @@ PREFIX = "/system"
 MULTIARCH = "x86_64-linux-musl"
 
 # Built-in modules (Modules/Setup.bootstrap.in has the ones the core needs; these come from
-# Setup.stdlib.in). Each needs only libc.
+# Setup.stdlib.in). Each needs only libc, except zlib and _sqlite3 (tools/ports/zlib.py, sqlite.py).
 MODULES = [
     "array", "_asyncio", "_bisect", "_csv", "_heapq", "_json", "_lsprof", "_pickle", "_queue", "_random",
     "_struct", "_interpreters", "_interpchannels", "_interpqueues", "_zoneinfo", "math", "cmath",
@@ -53,6 +53,7 @@ MODULES = [
     "_codecs_cn", "_codecs_hk", "_codecs_iso2022", "_codecs_jp", "_codecs_kr", "_codecs_tw",
     "_multibytecodec", "unicodedata", "fcntl", "grp", "mmap", "_posixsubprocess", "resource", "select",
     "_socket", "syslog", "termios", "_posixshmem", "_multiprocessing", "_decimal", "pyexpat", "_elementtree",
+    "zlib", "_sqlite3",
 ]
 # modules whose sources include the HACL* hash library
 HACL_MODULES = ("_md5", "_sha1", "_sha2", "_sha3", "_blake2", "_hmac")
@@ -65,6 +66,13 @@ BUNDLED = {
     "pyexpat": (EXPAT_FLAGS, "LIBEXPAT_OBJS"),
     "_elementtree": (EXPAT_FLAGS, None),
 }
+# configure's other per-module flags (MODULE_<NAME>_CFLAGS), which Setup.stdlib.in leaves to the Makefile
+MODULE_FLAGS = {
+    "binascii": ["-DUSE_ZLIB_CRC32"],                # BINASCII_CFLAGS: crc32 from zlib
+    "_sqlite3": ["-I", "Modules/_sqlite"],           # LIBSQLITE3_CFLAGS
+}
+# static libraries of tools/ports linked before libc.a
+PORT_LIBS = ["libz.a", "libsqlite3.a"]
 
 CFLAGS = [
     "--target=x86_64-unknown-linux-musl", "-std=c11", "-O2", "-g0", "-nostdinc",
@@ -88,7 +96,7 @@ VALUES = {
     "SIZEOF__BOOL": "1", "ALIGNOF_LONG": "8", "ALIGNOF_MAX_ALIGN_T": "16", "ALIGNOF_SIZE_T": "8",
     "DOUBLE_IS_LITTLE_ENDIAN_IEEE754": "1", "VA_LIST_IS_ARRAY": "1", "ENABLE_IPV6": "1",
     "WITH_DOC_STRINGS": "1", "WITH_PYMALLOC": "1", "WITH_DECIMAL_CONTEXTVAR": "1", "PY_SSL_DEFAULT_CIPHERS": "1",
-    "PTHREAD_KEY_T_IS_COMPATIBLE_WITH_INT": "1", "PY_SQLITE_HAVE_SERIALIZE": None, "MAJOR_IN_SYSMACROS": "1",
+    "PTHREAD_KEY_T_IS_COMPATIBLE_WITH_INT": "1", "PY_SQLITE_HAVE_SERIALIZE": "1", "MAJOR_IN_SYSMACROS": "1",
     "HAVE_GCC_ASM_FOR_X64": "1", "HAVE_GCC_ASM_FOR_X87": "1", "HAVE_GCC_UINT128_T": "1",
     "HAVE_BUILTIN_ATOMIC": "1", "HAVE_COMPUTED_GOTOS": "1", "HAVE_DIRENT_D_TYPE": "1",
     "HAVE_STRUCT_STAT_ST_BLKSIZE": "1", "HAVE_STRUCT_STAT_ST_BLOCKS": "1", "HAVE_STRUCT_STAT_ST_RDEV": "1",
@@ -107,6 +115,8 @@ VALUES = {
     "HAVE_EXECINFO_H": None, "HAVE_BACKTRACE": None, "HAVE_DLADDR": None, "HAVE_DLADDR1": None,
     "HAVE_LINK_H": None, "HAVE_DLOPEN": None, "HAVE_GETRANDOM_SYSCALL": None, "_PYTHONFRAMEWORK": "\"\"",
     "HAVE_LARGEFILE_SUPPORT": None, "Py_ENABLE_SHARED": None, "Py_GIL_DISABLED": None,
+    # zlib has inflateCopy; SQLite has sqlite3_serialize but no extension loading (no dlopen yet)
+    "HAVE_ZLIB_COPY": "1", "PY_SQLITE_ENABLE_LOAD_EXTENSION": None,
 }
 EXTRA = """
 /* OpalineOS: musl's default thread stack (128 KiB) is too small for CPython's recursion limit */
@@ -291,7 +301,8 @@ def jobs_list(mvars):
     for name in names:
         flags, lib = BUNDLED.get(name, ([], None))
         flags = [os.path.join(SRC, f) if f.startswith("Modules/") else f for f in flags]
-        extra = ["-DPy_BUILD_CORE_BUILTIN"] + (hacl if name in HACL_MODULES else []) + flags
+        extra = ["-DPy_BUILD_CORE_BUILTIN"] + (hacl if name in HACL_MODULES else []) + flags + [
+            os.path.join(SRC, f) if f.startswith("Modules/") else f for f in MODULE_FLAGS.get(name, [])]
         need_hacl |= name in HACL_MODULES
         for s in setup[name]:
             jobs.append((os.path.join(SRC, "Modules", s), os.path.join(OBJ, "Modules", s[:-2] + ".o"), extra))
@@ -327,6 +338,7 @@ def build():
     write(rsp, "\n".join(j[1].replace("\\", "/") for j in jobs) + "\n")
     cmd = [tool("ld.lld"), "-nostdlib", "-no-pie", "-static", "-z", "max-page-size=4096", "-z", "noexecstack",
            "--gc-sections", "-o", PYTHON, os.path.join(lib, "crt1.o"), os.path.join(lib, "crti.o"), "@" + rsp,
+           *[os.path.join(lib, l) for l in PORT_LIBS],
            os.path.join(lib, "libc.a"), os.path.join(lib, "libopaline_rt.a"), os.path.join(lib, "crtn.o")]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
@@ -338,9 +350,9 @@ def build():
 # ---- the standard library ------------------------------------------------------------------
 
 # Parts of Lib/ that are not installed: the test suite (stage E7.5 adds what it needs), the Tk GUI
-# (no Tcl/Tk), modules whose C half is not built yet (ctypes: libffi; sqlite3: SQLite, stage E7.3),
-# ensurepip (bundled wheels, needs zlib) and the Windows launchers of venv.
-LIB_EXCLUDE = {"test", "idlelib", "tkinter", "turtledemo", "turtle.py", "ctypes", "sqlite3", "ensurepip",
+# (no Tcl/Tk), modules whose C half is not built yet (ctypes: libffi, stage E7.3b), ensurepip
+# (bundled wheels) and the Windows launchers of venv.
+LIB_EXCLUDE = {"test", "idlelib", "tkinter", "turtledemo", "turtle.py", "ctypes", "ensurepip",
                "__pycache__", os.path.join("venv", "scripts", "nt")}
 LIB_DEST = os.path.join(OUT, "lib", f"python{SHORT}")
 
@@ -352,7 +364,8 @@ def install_stdlib():
     import py_compile
     import shutil
     stamp = os.path.join(LIB_DEST, ".installed")
-    if os.path.isfile(stamp) and open(stamp).read() == VERSION:
+    stamp_text = f"{VERSION}\nexcluded: {sorted(LIB_EXCLUDE)}\n"    # a changed exclusion list reinstalls
+    if os.path.isfile(stamp) and open(stamp).read() == stamp_text:
         return
     if os.path.isdir(LIB_DEST):
         shutil.rmtree(LIB_DEST)
@@ -367,7 +380,7 @@ def install_stdlib():
                                 invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
     if not ok:
         sys.exit("ERROR: compiling the standard library failed")
-    write(stamp, VERSION)
+    write(stamp, stamp_text)
 
 
 # sysconfig (Lib/sysconfig/__init__.py) imports _sysconfigdata_{abiflags}_{platform}_{multiarch} from the
