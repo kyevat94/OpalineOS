@@ -49,6 +49,12 @@ struct dir_entry {
     char name[NAME_MAX + 1];
 };
 
+/* What statfs() reports (Linux struct statfs fields; sizes in blocks of `bsize` bytes). */
+struct vnode_statfs {
+    u64 type;                   /* the f_type magic number, as Linux's *_MAGIC values */
+    u64 bsize, blocks, bfree, bavail, files, ffree, namelen;
+};
+
 struct vnode_stat {
     u64 ino;
     u32 mode;                   /* type bits + permissions, as in Linux st_mode */
@@ -110,6 +116,9 @@ struct vnode_ops {
     /* poll(): the events that are true now (an open file with these flags). Without it: always
        readable and writable. A vnode with poll calls vfs_poll_notify() when they may change. */
     u32 (*poll)(struct vnode *v, u32 open_flags);
+    /* statfs()/fstatfs() of the file system holding v. Without it: a memory file system with no
+       blocks (devfs, the console). */
+    int (*statfs)(struct vnode *v, struct vnode_statfs *out);
 };
 
 struct vnode {

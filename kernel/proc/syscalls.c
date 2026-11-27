@@ -54,7 +54,7 @@ enum {
     SYS_getitimer = 36, SYS_alarm = 37, SYS_setitimer = 38,
     SYS_sendto = 44, SYS_recvfrom = 45, SYS_socketpair = 53,
     SYS_sendfile = 40, SYS_getsockname = 51, SYS_getpeername = 52, SYS_prctl = 157, SYS_preadv = 295,
-    SYS_pwritev = 296, SYS_membarrier = 324, SYS_copy_file_range = 326, SYS_preadv2 = 327, SYS_pwritev2 = 328,
+    SYS_pwritev = 296, SYS_membarrier = 324, SYS_copy_file_range = 326, SYS_statfs = 137, SYS_fstatfs = 138, SYS_preadv2 = 327, SYS_pwritev2 = 328,
     SYS_opaline_spawn = 1000,   /* spawn(path, argv): starts a program, returns its pid */
 };
 
@@ -684,6 +684,45 @@ static i64 sys_chdir(u64 path_addr) {
     struct vnode *v;
     r = vfs_lookup(path, self()->cwd, &v);
     return r < 0 ? r : set_cwd(v);
+}
+
+/* ---- statfs/fstatfs: struct statfs of Linux x86-64 (120 bytes) ---- */
+
+struct linux_statfs {
+    i64 f_type, f_bsize;
+    u64 f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    i32 f_fsid[2];
+    i64 f_namelen, f_frsize, f_flags, f_spare[4];
+};
+
+static i64 statfs_of(struct vnode *v, u64 buf) {
+    if (!user_ok(buf, sizeof(struct linux_statfs), true)) return -EFAULT;
+    /* without a statfs op (devfs, the console): a memory file system with no blocks, as Linux's
+       devtmpfs (TMPFS_MAGIC) */
+    struct vnode_statfs s = {.type = 0x01021994, .bsize = 4096, .namelen = NAME_MAX};
+    int r = v->ops->statfs ? v->ops->statfs(v, &s) : 0;
+    if (r < 0) return r;
+    *(struct linux_statfs *)buf = (struct linux_statfs){
+        .f_type = (i64)s.type, .f_bsize = (i64)s.bsize, .f_blocks = s.blocks, .f_bfree = s.bfree,
+        .f_bavail = s.bavail, .f_files = s.files, .f_ffree = s.ffree, .f_namelen = (i64)s.namelen,
+        .f_frsize = (i64)s.bsize, .f_flags = 0x20};   /* ST_VALID, which Linux always sets */
+    return 0;
+}
+
+static i64 sys_statfs(u64 path_addr, u64 buf) {
+    char path[PATH_MAX];
+    int r = copy_string(path_addr, path, sizeof path);
+    if (r < 0) return r;
+    struct vnode *v;
+    if ((r = vfs_lookup(path, self()->cwd, &v)) < 0) return r;
+    i64 res = statfs_of(v, buf);
+    vnode_put(v);
+    return res;
+}
+
+static i64 sys_fstatfs(u64 fd, u64 buf) {
+    struct file *f = get_file(fd);
+    return f ? statfs_of(f->vn, buf) : -EBADF;
 }
 
 static i64 sys_fchdir(u64 fd) {
@@ -1373,6 +1412,8 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_link:          r = sys_linkat(AT_FDCWD, a, AT_FDCWD, b, 0); break;
     case SYS_linkat:        r = sys_linkat((i64)a, b, (i64)c, d, e); break;
     case SYS_fchdir:        r = sys_fchdir(a); break;
+    case SYS_statfs:        r = sys_statfs(a, b); break;
+    case SYS_fstatfs:       r = sys_fstatfs(a, b); break;
     case SYS_lseek:         r = sys_lseek(a, (i64)b, c); break;
     case SYS_ioctl:         r = sys_ioctl(a, b, c); break;
     case SYS_readv:         r = sys_rwv(a, b, c, false); break;

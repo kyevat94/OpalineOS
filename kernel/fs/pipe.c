@@ -145,9 +145,18 @@ static void pipe_release(struct vnode *v) {
     kfree(v);
 }
 
+/* pipes and sockets live in no directory: Linux reports its pipefs and sockfs, with no blocks */
+static u32 sock_poll(struct vnode *v, u32 flags);
+
+static int pipe_statfs(struct vnode *v, struct vnode_statfs *out) {
+    *out = (struct vnode_statfs){.type = v->ops->poll == sock_poll ? 0x534F434B : 0x50495045,   /* SOCKFS_MAGIC, PIPEFS_MAGIC */
+                                 .bsize = 4096, .namelen = NAME_MAX};
+    return 0;
+}
+
 static const struct vnode_ops pipe_ops = {
     .read = pipe_read, .write = pipe_write, .stat = pipe_stat, .close = pipe_close, .release = pipe_release,
-    .poll = pipe_poll};
+    .poll = pipe_poll, .statfs = pipe_statfs};
 
 int pipe_create(struct file **read_end, struct file **write_end) {
     static u64 next_ino = 1;
@@ -238,7 +247,7 @@ static void sock_release(struct vnode *v) {
 
 static const struct vnode_ops sock_ops = {
     .read = sock_read, .write = sock_write, .stat = sock_stat, .close = sock_close, .release = sock_release,
-    .poll = sock_poll};
+    .poll = sock_poll, .statfs = pipe_statfs};
 
 int socketpair_create(struct file **a, struct file **b) {
     static u64 next_ino = 1;

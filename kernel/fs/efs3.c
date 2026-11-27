@@ -1348,7 +1348,21 @@ static int efs3_sync(struct vnode *v) {
     return LOCKED(fs, block_flush(fs->dev) ? 0 : -EIO);   /* every transaction is already on the disk */
 }
 
+/* f_type of EFS3: "EFS3" in ASCII (0x45 0x46 0x53 0x33), like Linux's magic numbers (EXT4 is
+   0xEF53); no Linux file system uses it. Inode 0 is never used, so it is not counted as a file. */
+#define EFS3_STATFS_MAGIC 0x45465333
+
+static int efs3_statfs(struct vnode *v, struct vnode_statfs *out) {
+    struct efs3 *fs = v->fs;
+    *out = (struct vnode_statfs){
+        .type = EFS3_STATFS_MAGIC, .bsize = BLOCK_SIZE, .blocks = fs->sb.block_count,
+        .bfree = fs->sb.free_blocks, .bavail = fs->sb.free_blocks,   /* no blocks reserved for root */
+        .files = fs->sb.inode_count - 1, .ffree = fs->sb.free_inodes, .namelen = NAME_MAX};
+    return 0;
+}
+
 static const struct vnode_ops efs3_ops = {
+    .statfs = efs3_statfs,
     .read = efs3_read,
     .write = efs3_write,
     .truncate = efs3_truncate,

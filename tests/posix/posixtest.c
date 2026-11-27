@@ -51,6 +51,8 @@
 #include <sys/socket.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
@@ -103,6 +105,42 @@ static void remove_tree(const char *path) {
         closedir(d);
     }
     rmdir(path);
+}
+
+/* ---- statfs (stage E7.4) ---------------------------------------------------------------- */
+
+static void test_statfs(void) {
+    printf("statfs, fstatfs:\n");
+    struct statfs a, b;
+    int r = statfs("/", &a);
+    CHECK(r == 0 && a.f_type == 0x45465333 && a.f_bsize == 4096 && a.f_frsize == 4096 && a.f_namelen == 255,
+          "statfs(\"/\"): EFS3 (f_type 0x45465333), 4096-byte blocks, names up to 255 bytes");
+    CHECK(r == 0 && a.f_blocks > 1000 && a.f_bfree > 0 && a.f_bfree <= a.f_blocks && a.f_bavail == a.f_bfree &&
+          a.f_files > 0 && a.f_ffree > 0 && a.f_ffree < a.f_files, "statfs(\"/\"): block and inode counts");
+    remove_tree("/tmp/statfs.bin");
+    int fd = open("/tmp/statfs.bin", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    static char chunk[65536];
+    memset(chunk, 'z', sizeof chunk);
+    for (int i = 0; i < 16; i++) write(fd, chunk, sizeof chunk);   /* 1 MiB: 256 blocks */
+    fsync(fd);
+    CHECK(fstatfs(fd, &b) == 0 && b.f_type == a.f_type && b.f_bfree + 256 <= a.f_bfree && b.f_ffree < a.f_ffree,
+          "fstatfs of a new 1 MiB file: 256 fewer free blocks, one fewer free inode");
+    close(fd);
+    unlink("/tmp/statfs.bin");
+    struct statvfs v;
+    CHECK(statvfs("/", &v) == 0 && v.f_bsize == 4096 && v.f_blocks == (unsigned long)a.f_blocks && v.f_namemax == 255,
+          "statvfs(\"/\") agrees");
+    int p[2];
+    CHECK(pipe(p) == 0 && fstatfs(p[0], &b) == 0 && b.f_type == 0x50495045 && b.f_blocks == 0,
+          "fstatfs of a pipe: PIPEFS_MAGIC, no blocks");
+    close(p[0]);
+    close(p[1]);
+    CHECK(statfs("/dev/null", &b) == 0 && b.f_type == 0x01021994 && b.f_bsize == 4096,
+          "statfs(\"/dev/null\"): devfs reports TMPFS_MAGIC");
+    errno = 0;
+    CHECK(statfs("/no/such/path", &b) == -1 && errno == ENOENT, "statfs of a missing path: ENOENT");
+    errno = 0;
+    CHECK(fstatfs(9999, &b) == -1 && errno == EBADF, "fstatfs of a bad descriptor: EBADF");
 }
 
 /* ---- files ---------------------------------------------------------------------------- */
@@ -2428,6 +2466,7 @@ int main(int argc, char **argv) {
     test_timers();
     test_fs_wave2();
     test_memory_performance();
+    test_statfs();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;
