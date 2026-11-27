@@ -225,7 +225,7 @@ class QemuSession:
             "$": "shift-4", "?": "shift-slash", "\t": "tab", "\b": "backspace",
             "(": "shift-9", ")": "shift-0", "'": "apostrophe", ",": "comma", "{": "shift-bracket_left",
             "}": "shift-bracket_right", "[": "bracket_left", "]": "bracket_right", "+": "shift-equal",
-            "*": "shift-8", ";": "semicolon", "&": "shift-7", "|": "shift-backslash"}
+            "*": "shift-8", ";": "semicolon", "&": "shift-7", "|": "shift-backslash", "\\": "backslash"}
 
     def __init__(self, image, log_name="serial-session.log", port=None):
         # OPALINE_MONITOR_PORT lets several checkouts run their QEMU tests at the same time
@@ -565,8 +565,73 @@ def python_test():
         os.remove(path)
 
 
+def repl_test():
+    """Stage E7.2: the interactive Python REPL (_pyrepl, TERM=linux) on the console: expressions,
+    non-ASCII text, a multi-line block, a traceback, line editing and history, Ctrl+C in a loop,
+    exit() back to the shell. No expected string occurs in the keys typed for it, so the echo of
+    the typed line cannot satisfy a check. Saves a screenshot of the session as build/repl.png."""
+    path = os.path.join(BUILD, "repl.img")
+    build.make_image(path)
+    s = QemuSession(path, log_name="serial-repl.log")
+    try:
+        if not s.wait_for("opaline:/home$ ", timeout=QEMU_TIMEOUT):
+            return False, s.text(), ["the shell prompt never appeared"]
+        problems = []
+        steps = [   # keys, expected output, timeout, then the prompt that must follow
+            ("python3\n", "Python 3.14.7", 120, ">>> "),
+            ("6*7\n", "42", 30, ">>> "),
+            ('x = "a\\u00e7\\u00e3o"\n', None, 30, ">>> "),
+            ("len(x), x.upper()\n", "(4, 'AÇÃO')", 30, ">>> "),
+            ("def f(n):\n", None, 30, "... "),
+            ("    return n*n\n\n", None, 30, ">>> "),
+            ("f(12)\n", "144", 30, ">>> "),
+            ("1/0\n", "ZeroDivisionError", 30, ">>> "),
+            # line editing: Home, Right x7 and an insertion make print(1+2) print(10+2)
+            ("print(1+2)<home>" + "<right>" * 7 + "0\n", "12", 30, ">>> "),
+            # history: Up brings back print(10+2), Left and an insertion make it print(10+20)
+            ("<up><left>0\n", "30", 30, ">>> "),
+            ("while True: pass\n\n", None, 0, None),
+            ("<ctrl-c>", "KeyboardInterrupt", 30, ">>> "),
+            ("7+8\n", "15", 30, ">>> "),
+        ]
+        for keys, expect, timeout, prompt in steps:
+            mark = len(s.text())
+            s.type(keys)
+            if expect is None and prompt is None:
+                time.sleep(2)   # the loop runs
+                continue
+            if expect and not s.wait_for(expect, timeout=timeout, start=mark):
+                problems.append(f"after typing {keys!r}: {expect!r} not printed")
+                break
+            if prompt and not s.wait_for(prompt, timeout=timeout, start=mark):
+                problems.append(f"after typing {keys!r}: the prompt {prompt!r} did not come")
+                break
+        if not problems:
+            time.sleep(1)
+            s.screenshot(os.path.join(BUILD, "repl.png"))
+            # the screen, not only COM1: the prompt is drawn in bold magenta (ESC [ 1 ; 35 m), which only
+            # the console's escape sequence support turns into that color instead of visible text
+            _, _, rgb = s.pixels()
+            if bytes([0xDD, 0xB3, 0xF5]) not in rgb:
+                problems.append("no bold magenta prompt on screen: escape sequences were not interpreted")
+            mark = len(s.text())
+            s.type("exit()\n")
+            if not s.wait_for("opaline:/home$ ", timeout=60, start=mark):
+                problems.append("exit() did not bring the shell prompt back")
+            else:
+                mark = len(s.text())
+                s.type('echo "back=$?"\n')
+                if not s.wait_for("back=0", timeout=30, start=mark):
+                    problems.append("the shell did not run a command after the REPL")
+        return not problems, s.text(), problems
+    finally:
+        s.close()
+        os.remove(path)
+
+
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
-                 ("powercut", "qemu", powercut_test), ("python", "qemu", python_test)]
+                 ("powercut", "qemu", powercut_test), ("python", "qemu", python_test),
+                 ("repl", "qemu", repl_test)]
 
 
 # ---- VirtualBox ---------------------------------------------------------

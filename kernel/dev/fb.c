@@ -53,6 +53,15 @@ void fb_scroll_up(u32 y, u32 h, u32 dy) {
     memmove(fb.base + (u64)y * fb.pitch, fb.base + (u64)(y + dy) * fb.pitch, (u64)(h - dy) * fb.pitch);
 }
 
+void fb_move(u32 dx, u32 dy, u32 sx, u32 sy, u32 w, u32 h) {
+    if (!fb.base || MAX(dx, sx) + w > fb.width || MAX(dy, sy) + h > fb.height) return;
+    for (u32 i = 0; i < h; i++) {
+        u32 row = dy > sy ? h - 1 - i : i;   /* overlapping blocks: copy away from the destination */
+        memmove(fb.base + (u64)(dy + row) * fb.pitch + (u64)dx * 4, fb.base + (u64)(sy + row) * fb.pitch + (u64)sx * 4,
+                (u64)w * 4);
+    }
+}
+
 void fb_invert(u32 x, u32 y, u32 w, u32 h) {
     if (!fb.base || x >= fb.width || y >= fb.height) return;
     w = MIN(w, fb.width - x);

@@ -40,7 +40,7 @@ static struct waitqueue child_exit_wq;     /* woken whenever a process ends */
 static struct waitqueue vfork_wq;          /* woken when a vfork child exec'd or ended */
 static struct waitqueue dethread_wq;       /* execve waits here for the other threads to end */
 
-static const char *const default_env[] = {"HOME=/home", "PATH=/apps:/system/bin", "LANG=C.UTF-8", NULL};
+static const char *const default_env[] = {"HOME=/home", "PATH=/apps:/system/bin", "LANG=C.UTF-8", "TERM=linux", NULL};
 
 static u64 new_id(void) {
     u64 f = irq_save();

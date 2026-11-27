@@ -66,8 +66,8 @@ static void handle(u8 sc) {
         case 0x50: tty_input("\x1b[B", 3); break;      /* Down */
         case 0x4D: tty_input("\x1b[C", 3); break;      /* Right */
         case 0x4B: tty_input("\x1b[D", 3); break;      /* Left */
-        case 0x47: tty_input("\x1b[H", 3); break;      /* Home */
-        case 0x4F: tty_input("\x1b[F", 3); break;      /* End */
+        case 0x47: tty_input("\x1b[1~", 4); break;     /* Home, as the Linux console (TERM=linux) */
+        case 0x4F: tty_input("\x1b[4~", 4); break;     /* End */
         case 0x53: tty_input("\x1b[3~", 4); break;     /* Delete */
         default: break;
         }
