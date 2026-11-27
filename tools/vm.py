@@ -534,7 +534,8 @@ def powercut_test():
 
 def python_test():
     """Stage E7.1: runs CPython from the shell (on a fresh disk): the version line, the smoke script
-    tests/python/smoke.py (installed as /system/tests/python/smoke.py) and the exit status. No
+    tests/python/smoke.py (installed as /system/tests/python/smoke.py) and the exit status; since
+    E7.4 the smoke script runs with both python3 (dynamic) and python3-static. No
     expected string occurs in the line typed for it, so the shell's echo cannot satisfy a check."""
     path = os.path.join(BUILD, "python.img")
     build.make_image(path)
@@ -545,7 +546,10 @@ def python_test():
         problems = []
         steps = [
             ('python3 -c "import sys; print(sys.version_info[:3], sys.prefix)"\n', "(3, 14, 7) /system", 120),
-            ("python3 /system/tests/python/smoke.py\n", "PYTHON_SMOKE_OK", 600),
+            ("python3 /system/tests/python/smoke.py dynamic\n", "PYTHON_SMOKE_OK", 600),
+            # stage E7.4: the same checks with the fallback interpreter (every module built in)
+            ('python3-static -c "import sys; print(sys.version_info[:3], sys.prefix)"\n', "(3, 14, 7) /system", 120),
+            ("python3-static /system/tests/python/smoke.py static\n", "PYTHON_SMOKE_OK", 600),
             # the shell has no ";": the exit status is read by the next line
             ('python3 -c "raise SystemExit(40+2)"\n', "opaline:/home$ ", 120),
             ('echo "rc=$?"\n', "rc=42", 30),

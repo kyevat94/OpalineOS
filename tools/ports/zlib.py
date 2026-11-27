@@ -43,7 +43,7 @@ SOURCES = ["adler32", "crc32", "deflate", "infback", "inffast", "inflate", "inft
            "compress", "uncompr", "gzclose", "gzlib", "gzread", "gzwrite"]
 CFLAGS = [
     "--target=x86_64-unknown-linux-musl", "-std=gnu11", "-O2", "-g0", "-nostdinc",
-    "-isystem", os.path.join(SYSROOT, "include"), "-fno-pic", "-fno-pie",
+    "-isystem", os.path.join(SYSROOT, "include"), "-fPIC",   # also linked into lib-dynload .so modules
     "-fno-strict-aliasing", "-ffunction-sections", "-fdata-sections", "-w",
     "-Werror=implicit-function-declaration", "-DHAVE_HIDDEN",
 ]

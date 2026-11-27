@@ -2,7 +2,8 @@
 # Copyright (C) 2026 The OpalineOS authors
 """Port of CPython (PSF license), the Python of OpalineOS.
 
-Builds a static `python3` for x86-64 Linux on musl (build/sysroot), without autoconf or make:
+Builds CPython for x86-64 Linux on musl (build/sysroot), without autoconf or make: a dynamic `python3`
+(libpython3.14.so + lib-dynload/*.so modules) and `python3-static` (every module built in):
   * the source lists come from CPython's own Makefile.pre.in and Modules/Setup*.in;
   * pyconfig.h is written here: every HAVE_<HEADER>_H / HAVE_<FUNCTION> of pyconfig.h.in is
     answered from what musl provides (the header exists in build/sysroot/include, the function
@@ -10,7 +11,7 @@ Builds a static `python3` for x86-64 Linux on musl (build/sysroot), without auto
   * generated sources (frozen modules, Modules/config.c) are produced with the host Python,
     which must be the same version (frozen code objects and .pyc files are version-specific).
 
-    python tools/ports/cpython.py      # downloads (once), verifies and builds build/cpython/python3
+    python tools/ports/cpython.py      # downloads (once), verifies and builds build/cpython/
 
 The tarball's SHA-256 matched the digest in the release's sigstore bundle
 (Python-3.14.7.tar.xz.sigstore, signed by hugo@python.org through GitHub OAuth) and the
@@ -44,8 +45,8 @@ LLVM = r"C:\Program Files\LLVM\bin"
 PREFIX = "/system"
 MULTIARCH = "x86_64-linux-musl"
 
-# Built-in modules (Modules/Setup.bootstrap.in has the ones the core needs; these come from
-# Setup.stdlib.in). Each needs only libc, except zlib, _sqlite3 and _ctypes (tools/ports/zlib.py,
+# lib-dynload modules (built in only in python3-static; Modules/Setup.bootstrap.in has the ones the
+# core needs, which are always in libpython; these come from Setup.stdlib.in). Each needs only libc, except zlib, _sqlite3 and _ctypes (tools/ports/zlib.py,
 # sqlite.py, libffi.py).
 MODULES = [
     "array", "_asyncio", "_bisect", "_csv", "_heapq", "_json", "_lsprof", "_pickle", "_queue", "_random",
@@ -77,7 +78,7 @@ PORT_LIBS = ["libz.a", "libsqlite3.a", "libffi.a"]
 
 CFLAGS = [
     "--target=x86_64-unknown-linux-musl", "-std=c11", "-O2", "-g0", "-nostdinc",
-    "-isystem", os.path.join(SYSROOT, "include"), "-fno-pic", "-fno-pie",
+    "-isystem", os.path.join(SYSROOT, "include"), "-fPIC", "-fno-semantic-interposition",
     "-fno-strict-aliasing", "-fwrapv", "-ffunction-sections", "-fdata-sections", "-w",
     "-Werror=implicit-function-declaration",
     # clang's own headers (cpuid.h, immintrin.h) after musl's, which take precedence
@@ -109,14 +110,17 @@ VALUES = {
     "HAVE_DECL_RTLD_LOCAL": "1", "HAVE_DECL_RTLD_NODELETE": "1", "HAVE_DECL_RTLD_NOLOAD": "1",
     "HAVE_DECL_RTLD_DEEPBIND": None, "HAVE_DECL_RTLD_MEMBER": None, "HAVE_CLOCK_T": "1",
     "HAVE_SSIZE_T": "1", "HAVE_LIBDL": None, "HAVE_LIBM": "1", "HAVE_STDLIB_H": "1",
-    # deliberately off: no dynamic loading yet (stage E7.4), no mimalloc (pymalloc instead), no
+    # extension modules are .so files loaded with dlopen (Python/dynload_shlib.c) and the interpreter
+    # is libpython3.14.so; python3-static is linked from the same objects (stage E7.4)
+    "HAVE_DYNAMIC_LOADING": "1", "HAVE_DLOPEN": "1", "Py_ENABLE_SHARED": "1",
+    # deliberately off: no mimalloc (pymalloc instead), no
     # epoll/ptys in the kernel yet, no perf trampoline, no stdatomic.h (clang's builtins are used)
-    "HAVE_DYNAMIC_LOADING": None, "WITH_MIMALLOC": None, "HAVE_EPOLL": None, "HAVE_EPOLL_CREATE1": None,
+    "WITH_MIMALLOC": None, "HAVE_EPOLL": None, "HAVE_EPOLL_CREATE1": None,
     "HAVE_DEV_PTMX": None, "HAVE_DEV_PTC": None, "PY_HAVE_PERF_TRAMPOLINE": None, "HAVE_STD_ATOMIC": None,
     "HAVE_EXECINFO_H": None, "HAVE_BACKTRACE": None, "HAVE_DLADDR": None, "HAVE_DLADDR1": None,
-    "HAVE_LINK_H": None, "HAVE_DLOPEN": None, "HAVE_GETRANDOM_SYSCALL": None, "_PYTHONFRAMEWORK": "\"\"",
-    "HAVE_LARGEFILE_SUPPORT": None, "Py_ENABLE_SHARED": None, "Py_GIL_DISABLED": None,
-    # zlib has inflateCopy; SQLite has sqlite3_serialize but no extension loading (no dlopen yet)
+    "HAVE_LINK_H": None, "HAVE_GETRANDOM_SYSCALL": None, "_PYTHONFRAMEWORK": "\"\"",
+    "HAVE_LARGEFILE_SUPPORT": None, "Py_GIL_DISABLED": None,
+    # zlib has inflateCopy; SQLite has sqlite3_serialize; its extension loading stays off (not ported)
     "HAVE_ZLIB_COPY": "1", "PY_SQLITE_ENABLE_LOAD_EXTENSION": None,
     # libffi 3.8 has all three (so _ctypes uses ffi_closure_alloc, not Modules/_ctypes/malloc_closure.c)
     "HAVE_FFI_PREP_CIF_VAR": "1", "HAVE_FFI_PREP_CLOSURE_LOC": "1", "HAVE_FFI_CLOSURE_ALLOC": "1",
@@ -250,13 +254,13 @@ def setup_modules():
     return mods
 
 
-def gen_config_c(names):
+def gen_config_c(names, path):
     text = open(os.path.join(SRC, "Modules", "config.c.in"), encoding="utf-8").read()
     decl = "".join(f"extern PyObject* PyInit_{n}(void);\n" for n in names)
     table = "".join(f'    {{"{n}", PyInit_{n}}},\n' for n in names)
     text = text.replace("/* -- ADDMODULE MARKER 1 -- */", decl + "/* -- ADDMODULE MARKER 1 -- */")
     text = text.replace("/* -- ADDMODULE MARKER 2 -- */", table + "/* -- ADDMODULE MARKER 2 -- */")
-    write(os.path.join(GEN, "config.c"), text)
+    write(path, text)
 
 
 # ---- compile and link --------------------------------------------------------------------
@@ -272,26 +276,50 @@ def compile_one(job):
     return f"{os.path.relpath(src, SRC)}:\n{r.stdout}{r.stderr}" if r.returncode else None
 
 
+# Every object is compiled once, with -fPIC, and linked into both interpreters:
+#   * libpython3.14.so: the core plus the Setup.bootstrap.in modules (Py_BUILD_CORE_BUILTIN); its
+#     thread-locals use the initial-exec model (libpython is loaded at startup, so its TLS is static);
+#   * lib-dynload/<module>.cpython-314-x86_64-linux-musl.so: every module of MODULES, compiled with
+#     Py_BUILD_CORE_MODULE (in 3.14 that only changes argument-clinic paths and makes
+#     _PyThreadState_GET a function call, so the same objects also work built in);
+#   * python3-static: everything, with all modules in its inittab (config_static.c).
+CORE_FLAGS = ["-DPy_BUILD_CORE", "-ftls-model=initial-exec"]
+SOABI = f"cpython-{SHORT.replace('.', '')}-{MULTIARCH}"
+LIBPYTHON_NAME = f"libpython{SHORT}.so"
+PYTHON_STATIC = os.path.join(OUT, "python3-static")
+LIBPYTHON = os.path.join(OUT, LIBPYTHON_NAME)
+DYNLOAD = os.path.join(OUT, "lib-dynload")
+# static libraries of tools/ports that each lib-dynload module links (python3-static links PORT_LIBS)
+MODULE_LIBS = {"zlib": ["libz.a"], "binascii": ["libz.a"], "_sqlite3": ["libsqlite3.a"], "_ctypes": ["libffi.a"]}
+# the HACL* objects as an archive: each hash module takes only the members it uses
+HACL_ARCHIVE = os.path.join(OBJ, "libhacl.a")
+
+
 def jobs_list(mvars):
-    core = ["Modules/getbuildinfo.o", "Modules/getpath.o", "Python/frozen.o", "Programs/python.o"]
+    """(libpython objects, bootstrap module names, {lib-dynload module: its objects}, HACL objects, all jobs)"""
+    core = ["Modules/getbuildinfo.o", "Modules/getpath.o", "Python/frozen.o"]
     for var in ("PARSER_OBJS", "OBJECT_OBJS", "PYTHON_OBJS", "MODULE_OBJS"):
         core += expand(mvars, mvars[var])
     core = [o.replace("Python/$(DYNLOADFILE)", "") for o in core]
-    core.append("Python/dynload_stub.o")
+    core.append("Python/dynload_shlib.o")
     defs = {
         "Modules/getpath.o": [f'-DPYTHONPATH=""', f'-DPREFIX="{PREFIX}"', f'-DEXEC_PREFIX="{PREFIX}"',
                               f'-DVERSION="{SHORT}"', '-DVPATH=""', '-DPLATLIBDIR="lib"', '-DPYTHONFRAMEWORK=""'],
         "Python/sysmodule.o": ['-DABIFLAGS=""', f'-DMULTIARCH="{MULTIARCH}"'],
         "Python/getplatform.o": ['-DPLATFORM="linux"'],
         "Modules/getbuildinfo.o": ['-DGITVERSION=""', '-DGITTAG=""', '-DGITBRANCH=""'],
+        "Python/dynload_shlib.o": [f'-DSOABI="{SOABI}"'],
     }
     jobs = []
     for o in dict.fromkeys(core):
         if not o or o == "Modules/config.o":
             continue
         src = os.path.join(SRC, o[:-2] + ".c")
-        jobs.append((src, os.path.join(OBJ, o), ["-DPy_BUILD_CORE"] + defs.get(o, [])))
-    jobs.append((os.path.join(GEN, "config.c"), os.path.join(OBJ, "Modules", "config.o"), ["-DPy_BUILD_CORE"]))
+        jobs.append((src, os.path.join(OBJ, o), CORE_FLAGS + defs.get(o, [])))
+    core_objs = [j[1] for j in jobs]
+    for c in ("config", "config_static"):
+        jobs.append((os.path.join(GEN, c + ".c"), os.path.join(OBJ, "Modules", c + ".o"), CORE_FLAGS))
+    jobs.append((os.path.join(SRC, "Programs", "python.c"), os.path.join(OBJ, "Programs", "python.o"), CORE_FLAGS))
 
     setup = setup_modules()
     boot = [l.split()[0] for l in open(os.path.join(SRC, "Modules", "Setup.bootstrap.in"), encoding="utf-8")
@@ -300,53 +328,104 @@ def jobs_list(mvars):
     names = boot + [m for m in MODULES if m in setup and m not in boot]
     hacl = ["-I", os.path.join(SRC, "Modules", "_hacl"), "-I", os.path.join(SRC, "Modules", "_hacl", "include"),
             "-D_BSD_SOURCE", "-D_DEFAULT_SOURCE"]
-    need_hacl = False
+    module_objs = {}
     for name in names:
         flags, lib = BUNDLED.get(name, ([], None))
         flags = [os.path.join(SRC, f) if f.startswith("Modules/") else f for f in flags]
-        extra = ["-DPy_BUILD_CORE_BUILTIN"] + (hacl if name in HACL_MODULES else []) + flags + [
+        kind = "-DPy_BUILD_CORE_BUILTIN" if name in boot else "-DPy_BUILD_CORE_MODULE"
+        extra = [kind] + (hacl if name in HACL_MODULES else []) + flags + [
             os.path.join(SRC, f) if f.startswith("Modules/") else f for f in MODULE_FLAGS.get(name, [])]
-        need_hacl |= name in HACL_MODULES
+        objs = []
         for s in setup[name]:
-            jobs.append((os.path.join(SRC, "Modules", s), os.path.join(OBJ, "Modules", s[:-2] + ".o"), extra))
+            objs.append(os.path.join(OBJ, "Modules", s[:-2] + ".o"))
+            jobs.append((os.path.join(SRC, "Modules", s), objs[-1], extra))
         for o in expand(mvars, mvars[lib]) if lib else []:
-            jobs.append((os.path.join(SRC, o[:-2] + ".c"), os.path.join(OBJ, o), ["-DPy_BUILD_CORE_BUILTIN"] + flags))
-    if need_hacl:
+            objs.append(os.path.join(OBJ, o))
+            jobs.append((os.path.join(SRC, o[:-2] + ".c"), objs[-1], [kind] + flags))
+        if name in boot:
+            core_objs += objs
+        else:
+            module_objs[name] = objs
+    hacl_objs = []
+    if any(n in HACL_MODULES for n in names):
         hdir = os.path.join(SRC, "Modules", "_hacl")
         for f in sorted(os.listdir(hdir)):
             if f.endswith(".c") and "Simd" not in f:
-                jobs.append((os.path.join(hdir, f), os.path.join(OBJ, "Modules", "_hacl", f[:-2] + ".o"), hacl))
+                hacl_objs.append(os.path.join(OBJ, "Modules", "_hacl", f[:-2] + ".o"))
+                jobs.append((os.path.join(hdir, f), hacl_objs[-1], hacl))
     jobs = [j for j in dict((j[1], j) for j in jobs).values()]
-    return names, jobs
+    return core_objs, boot, module_objs, hacl_objs, jobs
+
+
+def link(args, what):
+    r = subprocess.run([tool("ld.lld"), "-nostdlib", "-z", "max-page-size=4096", "-z", "noexecstack",
+                        "--gc-sections"] + args, capture_output=True, text=True)
+    return f"linking {what} failed:\n{r.stdout}{r.stderr}"[:6000] if r.returncode else None
+
+
+def rsp_file(name, objs):
+    rsp = os.path.join(OBJ, name + ".rsp")
+    write(rsp, "\n".join(o.replace("\\", "/") for o in objs) + "\n")
+    return "@" + rsp
 
 
 def build():
+    import shutil
     check_host()
     fetch_source()
     gen_pyconfig()
     mvars = make_vars()
     freeze(mvars)
-    names, jobs = jobs_list(mvars)
-    missing = [m for m in MODULES if m not in names]
-    gen_config_c(names)
-    print(f"  compiling {len(jobs)} objects ({len(names)} built-in modules)", flush=True)
+    core_objs, boot, module_objs, hacl_objs, jobs = jobs_list(mvars)
+    missing = [m for m in MODULES if m not in module_objs and m not in boot]
+    gen_config_c(boot, os.path.join(GEN, "config.c"))
+    gen_config_c(boot + list(module_objs), os.path.join(GEN, "config_static.c"))
+    print(f"  compiling {len(jobs)} objects ({len(boot)} modules in libpython, {len(module_objs)} in lib-dynload)",
+          flush=True)
     errors = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         errors = [e for e in pool.map(compile_one, jobs) if e]
     if errors:
         sys.exit("ERROR: CPython compilation failed:\n" + "\n".join(errors[:8]))
     lib = os.path.join(SYSROOT, "lib")
+    crt1, crti, crtn = (os.path.join(lib, n) for n in ("crt1.o", "crti.o", "crtn.o"))
     os.makedirs(OUT, exist_ok=True)
-    rsp = os.path.join(OBJ, "python.rsp")
-    write(rsp, "\n".join(j[1].replace("\\", "/") for j in jobs) + "\n")
-    cmd = [tool("ld.lld"), "-nostdlib", "-no-pie", "-static", "-z", "max-page-size=4096", "-z", "noexecstack",
-           "--gc-sections", "-o", PYTHON, os.path.join(lib, "crt1.o"), os.path.join(lib, "crti.o"), "@" + rsp,
-           *[os.path.join(lib, l) for l in PORT_LIBS],
-           os.path.join(lib, "libc.a"), os.path.join(lib, "libopaline_rt.a"), os.path.join(lib, "crtn.o")]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    if os.path.isfile(HACL_ARCHIVE):
+        os.remove(HACL_ARCHIVE)
+    r = subprocess.run([tool("llvm-ar"), "rcs", HACL_ARCHIVE] + hacl_objs, capture_output=True, text=True)
     if r.returncode:
-        sys.exit(f"ERROR: linking python3 failed:\n{r.stdout}{r.stderr}"[:6000])
-    print(f"  OK: {os.path.relpath(PYTHON, ROOT)} ({os.path.getsize(PYTHON) // 1024} KiB)"
+        sys.exit(f"ERROR: llvm-ar libhacl.a:\n{r.stdout}{r.stderr}")
+    python_o = os.path.join(OBJ, "Programs", "python.o")
+    # libpython first: python3 and the modules link against it (-z defs: no symbol is left for run time)
+    err = link(["-shared", "-z", "defs", "-soname", LIBPYTHON_NAME, "-o", LIBPYTHON,
+                rsp_file("libpython", core_objs + [os.path.join(OBJ, "Modules", "config.o")]), "-L", lib, "-lc"],
+               LIBPYTHON_NAME)
+    if err:
+        sys.exit("ERROR: " + err)
+    if os.path.isdir(DYNLOAD):
+        shutil.rmtree(DYNLOAD)
+    os.makedirs(DYNLOAD)
+    links = [
+        (["-no-pie", "--dynamic-linker", "/lib/ld-musl-x86_64.so.1", "-o", PYTHON, crt1, crti, python_o,
+          LIBPYTHON, "-L", lib, "-lc", crtn], "python3"),
+        (["-no-pie", "-static", "-o", PYTHON_STATIC, crt1, crti, python_o,
+          rsp_file("python-static", core_objs + [os.path.join(OBJ, "Modules", "config_static.o")] +
+                   [o for objs in module_objs.values() for o in objs]),
+          HACL_ARCHIVE, *[os.path.join(lib, l) for l in PORT_LIBS],
+          os.path.join(lib, "libc.a"), os.path.join(lib, "libopaline_rt.a"), crtn], "python3-static"),
+    ]
+    for name, objs in module_objs.items():
+        libs = [os.path.join(lib, l) for l in MODULE_LIBS.get(name, [])] + ([HACL_ARCHIVE] if name in HACL_MODULES else [])
+        links.append((["-shared", "-z", "defs", "-o", os.path.join(DYNLOAD, f"{name}.{SOABI}.so"), *objs, *libs,
+                       LIBPYTHON, "-L", lib, "-lc"], name))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+        errors = [e for e in pool.map(lambda a: link(*a), links) if e]
+    if errors:
+        sys.exit("ERROR: " + "\n".join(errors[:4]))
+    size = sum(os.path.getsize(os.path.join(DYNLOAD, f)) for f in os.listdir(DYNLOAD))
+    print(f"  OK: {os.path.relpath(PYTHON, ROOT)} ({os.path.getsize(PYTHON) // 1024} KiB) + {LIBPYTHON_NAME} "
+          f"({os.path.getsize(LIBPYTHON) // 1024} KiB) + {len(module_objs)} lib-dynload modules ({size // 1024} KiB); "
+          f"python3-static ({os.path.getsize(PYTHON_STATIC) // 1024} KiB)"
           + (f"; not in this CPython: {missing}" if missing else ""), flush=True)
 
 
@@ -403,7 +482,7 @@ def gen_sysconfigdata():
         config = sysconfig.parse_config_h(f)
     lib, libdest = f"{PREFIX}/lib", f"{PREFIX}/lib/python{SHORT}"
     cflags = "-O2 -fno-strict-aliasing -fwrapv -std=c11"
-    soabi = f"cpython-{SHORT.replace('.', '')}-{MULTIARCH}"
+    soabi = SOABI
     make = {
         "prefix": PREFIX, "exec_prefix": PREFIX, "host_prefix": PREFIX, "host_exec_prefix": PREFIX,
         "BINDIR": f"{PREFIX}/bin", "LIBDIR": lib, "LIBDEST": libdest, "BINLIBDEST": libdest,
@@ -417,11 +496,12 @@ def gen_sysconfigdata():
         "CC": "clang --target=x86_64-unknown-linux-musl", "CXX": "clang++ --target=x86_64-unknown-linux-musl",
         "AR": "llvm-ar", "ARFLAGS": "rcs", "LD": "ld.lld", "LINKCC": "clang --target=x86_64-unknown-linux-musl",
         "LDSHARED": "clang --target=x86_64-unknown-linux-musl -shared", "BLDSHARED": "clang --target=x86_64-unknown-linux-musl -shared",
-        "CCSHARED": "-fPIC", "OPT": "-DNDEBUG -O2", "CFLAGS": cflags, "BASECFLAGS": "-fno-strict-aliasing -fwrapv",
+        "CCSHARED": "-fPIC", "CFLAGSFORSHARED": "-fPIC", "OPT": "-DNDEBUG -O2", "CFLAGS": cflags, "BASECFLAGS": "-fno-strict-aliasing -fwrapv",
         "CONFIGURE_CFLAGS": "", "CPPFLAGS": "", "CONFIGURE_CPPFLAGS": "", "PY_CFLAGS": cflags,
-        "PY_CORE_CFLAGS": cflags + " -DPy_BUILD_CORE", "LDFLAGS": "-static", "CONFIGURE_LDFLAGS": "",
-        "PY_LDFLAGS": "-static", "LIBS": "", "LIBM": "", "LIBC": "", "SYSLIBS": "", "MODLIBS": "",
-        "LIBRARY": "", "LDLIBRARY": "", "INSTSONAME": "", "Py_ENABLE_SHARED": 0, "Py_DEBUG": 0,
+        "PY_CORE_CFLAGS": cflags + " -DPy_BUILD_CORE", "LDFLAGS": "", "CONFIGURE_LDFLAGS": "",
+        "PY_LDFLAGS": "", "LIBS": "", "LIBM": "", "LIBC": "", "SYSLIBS": "", "MODLIBS": "",
+        "LIBRARY": "", "LDLIBRARY": LIBPYTHON_NAME, "INSTSONAME": LIBPYTHON_NAME,
+        "BLDLIBRARY": f"-L. -lpython{SHORT}", "Py_ENABLE_SHARED": 1, "Py_DEBUG": 0,
         "Py_GIL_DISABLED": 0, "Py_TRACE_REFS": 0, "WITH_PYMALLOC": 1, "EXE": "", "BUILDEXE": "",
         "CONFIG_ARGS": "(tools/ports/cpython.py: no configure)", "srcdir": libdest,
     }

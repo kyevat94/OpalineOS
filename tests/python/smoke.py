@@ -211,6 +211,40 @@ def sysconfig_paths():
     assert sysconfig.get_config_var("LIBDIR") == "/system/lib"
 
 
+# ---- the two interpreters (stage E7.4): python3 = libpython3.14.so + lib-dynload, python3-static ----
+
+# the interpreter under test: "dynamic" (/system/bin/python3) or "static" (/system/bin/python3-static),
+# given by tools/vm.py as the first argument
+KIND = sys.argv[1] if len(sys.argv) > 1 else "dynamic"
+DYNLOAD = "/system/lib/python3.14/lib-dynload"
+SUFFIX = ".cpython-314-x86_64-linux-musl.so"
+# lib-dynload modules of python3 (built in in python3-static), one of each kind of library they use
+EXTENSIONS = ("zlib", "binascii", "_sqlite3", "_ctypes", "_decimal", "pyexpat", "math", "_sha2", "_socket")
+
+
+@check
+def interpreter_kind():
+    import importlib.machinery
+    import sysconfig
+    assert KIND in ("dynamic", "static"), KIND
+    assert sys.executable == "/system/bin/python3" + ("-static" if KIND == "static" else ""), sys.executable
+    # the bootstrap modules (Modules/Setup.bootstrap.in) are built in in both
+    assert {"posix", "_io", "_thread", "_datetime"} <= set(sys.builtin_module_names)
+    for name in EXTENSIONS:
+        mod = __import__(name)
+        if KIND == "static":
+            assert name in sys.builtin_module_names and not hasattr(mod, "__file__"), name
+        else:
+            assert name not in sys.builtin_module_names, name
+            assert mod.__file__ == f"{DYNLOAD}/{name}{SUFFIX}", mod.__file__
+            assert isinstance(mod.__spec__.loader, importlib.machinery.ExtensionFileLoader), mod.__spec__
+    # both read the same _sysconfigdata: the shared build (python3-static is the fallback of the same build)
+    assert sysconfig.get_config_var("Py_ENABLE_SHARED") == 1
+    assert sysconfig.get_config_var("LDLIBRARY") == "libpython3.14.so"
+    assert sysconfig.get_config_var("EXT_SUFFIX") == SUFFIX
+    assert importlib.machinery.EXTENSION_SUFFIXES[0] == SUFFIX, importlib.machinery.EXTENSION_SUFFIXES
+
+
 @check
 def decimal_arithmetic():
     import decimal
@@ -556,6 +590,7 @@ def main():
             print(f"SMOKE FAIL {fn.__name__}: {type(e).__name__}: {e}")
             traceback.print_exc(limit=4, file=sys.stdout)
     sys.stdout.flush()
+    print(f"smoke: {sys.executable} ({KIND}), {len(CHECKS)} checks")
     if failures:
         print(f"smoke: {failures} of {len(CHECKS)} checks failed")
     else:

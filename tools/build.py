@@ -11,15 +11,17 @@ Outputs (in build/):
     sysroot/        musl, the C library (tools/ports/musl.py; downloaded once), plus zlib, SQLite
                     and libffi as static libraries (tools/ports/zlib.py, sqlite.py, libffi.py;
                     downloaded once)
-    cpython/        python3 (static, on musl) and lib/python3.14, the standard library with .pyc
-                    files (tools/ports/cpython.py; downloaded once)
+    cpython/        python3 (dynamic, on musl), libpython3.14.so, lib-dynload/ (the extension modules),
+                    python3-static and lib/python3.14, the standard library with .pyc files
+                    (tools/ports/cpython.py; downloaded once)
     programs/*      system programs on musl: programs/<name>/*.c becomes <name> (static; the
                     shell is programs/sh)
     posix/*         C programs built against musl: tests/posix/<name>.c becomes <name> (dynamic,
                     through /lib/ld-musl-x86_64.so.1) and <name>-static
     root/           the tree copied into the EFS3 root partition: rootfs/ plus the programs
                     (/apps/<name>, the shell as /system/bin/sh, the C library as /lib/...,
-                    Python as /system/bin/python3 and /system/lib/python3.14, tests/python/ as
+                    Python as /system/bin/python3[-static], /system/lib/libpython3.14.so and
+                    /system/lib/python3.14, tests/python/ as
                     /system/tests/python)
     KERNEL.ELF      the kernel
     opaline.img     raw GPT disk image (512 MiB) with the EFI System Partition
@@ -256,10 +258,15 @@ def make_root_tree(programs, posix_programs=(), musl_programs=()):
         dest = os.path.join(ROOT_TREE, *SYSTEM_PROGRAMS.get(name, "apps/" + name).split("/"))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copyfile(os.path.join(PROGRAMS_BUILD, name), dest)
-    # CPython: /system/bin/python3 finds its prefix (/system) from its own location (Modules/getpath.py)
+    # CPython: /system/bin/python3 finds its prefix (/system) from its own location (Modules/getpath.py);
+    # its libpython3.14.so is in /system/lib, which /etc/ld-musl-x86_64.path (rootfs/) adds to the
+    # loader's search path; python3-static (every module built in) is the fallback
     shutil.copyfile(cpython.PYTHON, os.path.join(ROOT_TREE, "system", "bin", "python3"))
-    shutil.copytree(cpython.LIB_DEST, os.path.join(ROOT_TREE, "system", "lib", "python" + cpython.SHORT),
-                    ignore=shutil.ignore_patterns(".installed"))
+    shutil.copyfile(cpython.PYTHON_STATIC, os.path.join(ROOT_TREE, "system", "bin", "python3-static"))
+    pylib = os.path.join(ROOT_TREE, "system", "lib", "python" + cpython.SHORT)
+    shutil.copytree(cpython.LIB_DEST, pylib, ignore=shutil.ignore_patterns(".installed"))
+    shutil.copyfile(cpython.LIBPYTHON, os.path.join(ROOT_TREE, "system", "lib", cpython.LIBPYTHON_NAME))
+    shutil.copytree(cpython.DYNLOAD, os.path.join(pylib, "lib-dynload"), dirs_exist_ok=True)
     # the Python tests run inside OpalineOS (tools/vm.py python_test)
     shutil.copytree(PYTHON_TESTS_SRC, os.path.join(ROOT_TREE, "system", "tests", "python"))
 
