@@ -193,7 +193,9 @@ def build():
             jobs.append((os.path.relpath(os.path.join(rt_dir, f), SRC), "rt/" + f[:-2], True, ["-O2"], out))
             rt_objs.append(out)
 
-    print(f"  compiling {len(jobs)} objects", flush=True)
+    stale = sum(1 for job in jobs if not (os.path.isfile(job[4]) and
+                                          os.path.getmtime(job[4]) >= os.path.getmtime(os.path.join(SRC, job[0]))))
+    print(f"  compiling {stale} of {len(jobs)} objects (the others are up to date)", flush=True)
     errors = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         for err in pool.map(compile_one, jobs):

@@ -310,22 +310,49 @@ def build_test_extension(src):
                                "-L", os.path.join(SYSROOT, "lib"), "-lc", "-o", out], quiet=True)
 
 
+def up_to_date(out, inputs):
+    """True if out exists and is newer than every input and than this script (whose flags it was
+    built with); inputs None (unknown, e.g. no dependency file yet) means stale."""
+    if inputs is None or not os.path.isfile(out):
+        return False
+    t = os.path.getmtime(out)
+    return all(os.path.isfile(i) and os.path.getmtime(i) <= t for i in inputs + [os.path.abspath(__file__)])
+
+
+def depfile_inputs(depfile):
+    """The source and headers listed in a clang -MMD dependency file ("obj: src hdr ... \\" lines),
+    or None if there is none yet. The repository path has no spaces, so no escapes to undo."""
+    if not os.path.isfile(depfile):
+        return None
+    with open(depfile, encoding="utf-8") as f:
+        text = f.read()
+    _, _, deps = text.partition(": ")   # "D:\..." has no ": ", the target separator does
+    return [d for d in deps.split() if d != "\\"]
+
+
 def build_kernel():
     clang = tool("clang", LLVM_DIRS)
     ld = tool("ld.lld", LLVM_DIRS)
     nasm = tool("nasm", NASM_DIRS)
     kdir = os.path.join(ROOT, "kernel")
-    objs = []
+    objs, stale = [], False
     for src in sources(kdir, ".asm"):
         obj = obj_path(src, "kernel")
         os.makedirs(os.path.dirname(obj), exist_ok=True)
-        run([nasm, "-f", "elf64", "-o", obj, src])
+        if not up_to_date(obj, [src]):
+            run([nasm, "-f", "elf64", "-o", obj, src])
+            stale = True
         objs.append(obj)
     for src in sources(kdir, ".c"):
         obj = obj_path(src, "kernel")
         os.makedirs(os.path.dirname(obj), exist_ok=True)
-        run([clang] + KERNEL_CFLAGS + ["-c", src, "-o", obj])
+        if not up_to_date(obj, depfile_inputs(obj + ".d")):
+            run([clang] + KERNEL_CFLAGS + ["-MMD", "-MF", obj + ".d", "-c", src, "-o", obj])
+            stale = True
         objs.append(obj)
+    if not stale and up_to_date(KERNEL, objs + [os.path.join(kdir, "linker.ld")]):
+        print("  kernel up to date", flush=True)
+        return
     run([ld, "-nostdlib", "-static", "-z", "max-page-size=4096", "-z", "noexecstack",
          "-T", os.path.join(kdir, "linker.ld"), "-o", KERNEL] + objs)
 
