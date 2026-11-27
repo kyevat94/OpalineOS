@@ -438,12 +438,22 @@ def build():
 
 # ---- the standard library ------------------------------------------------------------------
 
-# Parts of Lib/ that are not installed: the test suite (stage E7.5 adds what it needs), the Tk GUI
-# (no Tcl/Tk), ensurepip (bundled wheels) and the Windows launchers of venv. ctypes is installed (stage
-# E7.4): python3 has dlopen; in python3-static `import ctypes` raises OSError, as ctypes/__init__.py
-# runs `pythonapi = PyDLL(None)` and musl's static dlopen() always fails.
-LIB_EXCLUDE = {"test", "idlelib", "tkinter", "turtledemo", "turtle.py", "ensurepip",
-               "__pycache__", os.path.join("venv", "scripts", "nt")}
+# Parts of Lib/ that are not installed: the Tk GUI (no Tcl/Tk), ensurepip (bundled wheels) and the
+# Windows launchers of venv. ctypes is installed (stage E7.4): python3 has dlopen; in python3-static
+# `import ctypes` raises OSError, as ctypes/__init__.py runs `pythonapi = PyDLL(None)` and musl's static
+# dlopen() always fails. The test package is installed (stage E7.5: CPython's own regression tests run
+# inside OpalineOS, tools/vm.py cpython_test) without the tests of what OpalineOS cannot have or does not
+# install (Tk, IDLE, ensurepip wheels, C API tests needing _testcapi and a C compiler, gdb, DTrace, the
+# PEG generator and Tools/) and their large data files.
+LIB_EXCLUDE = {"idlelib", "tkinter", "turtledemo", "turtle.py", "ensurepip",
+               "__pycache__", os.path.join("venv", "scripts", "nt")} | {
+    os.path.join("test", name) for name in (
+        "test_tkinter", "test_ttk", "tkinterdata", "test_idle.py", "test_ttk_textonly.py", "wheeldata",
+        "test_ensurepip.py", "test_capi", "test_cext", "test_cppext", "test_gdb", "dtracedata",
+        "test_peg_generator", "test_tools", "crashers", "leakers", "test_free_threading",
+        "NormalizationTest-3.2.0.txt", "levenshtein_examples.json")}
+# Files of the test package that are deliberately invalid Python (what CPython's `make install` skips)
+COMPILEALL_SKIP = r"[/\\](bad_coding|badsyntax|bad_getattr)|[/\\]tokenizedata[/\\]bad|[/\\]site-packages[/\\]"
 LIB_DEST = os.path.join(OUT, "lib", f"python{SHORT}")
 
 
@@ -467,6 +477,7 @@ def install_stdlib():
     shutil.copytree(lib, LIB_DEST, ignore=ignore)
     os.makedirs(os.path.join(LIB_DEST, "lib-dynload"), exist_ok=True)   # getpath's exec_prefix landmark
     ok = compileall.compile_dir(LIB_DEST, quiet=2, ddir=f"{PREFIX}/lib/python{SHORT}", workers=os.cpu_count() or 4,
+                                rx=re.compile(COMPILEALL_SKIP),
                                 invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
     if not ok:
         sys.exit("ERROR: compiling the standard library failed")
