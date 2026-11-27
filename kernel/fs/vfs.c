@@ -444,6 +444,11 @@ int vfs_open(const char *path, struct vnode *cwd, u32 flags, u32 mode, struct fi
         vnode_put(v);
         return -ENOTDIR;
     }
+    if (v->type == VN_SOCKET) {   /* a socket's name: only connect() uses it (Linux) */
+        vnode_put(v);
+        return -ENXIO;
+    }
+    if (v->type == VN_FIFO) return fifo_open(v, flags, out);
     if ((flags & O_TRUNC) && acc != O_RDONLY && v->type == VN_FILE && v->ops->truncate) {
         r = v->ops->truncate(v, 0);
         if (r < 0) {
@@ -543,6 +548,54 @@ int vfs_mkdir(const char *path, struct vnode *cwd, u32 mode) {
     vnode_put(parent);
     if (r == 0) vnode_put(v);
     return r;
+}
+
+/* A new inode of `type` (VN_FILE, VN_FIFO, VN_SOCKET) at `path`, as mknod: like symlink, "name/"
+   asks for a directory, so it fails (EEXIST or ENOENT). out: the new vnode, or NULL to drop it. */
+static int make_node(const char *path, struct vnode *cwd, int type, u32 mode, struct vnode **out) {
+    struct vnode *parent, *v;
+    char name[NAME_MAX + 1];
+    u32 len;
+    bool slash;
+    int r = lookup_parent(path, cwd, &parent, name, &len, &slash);
+    if (r < 0) return r;
+    if (slash) {
+        r = must_be_dir(parent, name, len) == -ENOENT ? -ENOENT : -EEXIST;
+        vnode_put(parent);
+        return r;
+    }
+    struct vnode_attr attr;
+    r = may(parent, MAY_WRITE | MAY_EXEC, false);
+    if (r == 0) r = new_attr(parent, type, mode, &attr);
+    if (r == 0 && type == VN_CHARDEV) {   /* device files: EEXIST first, then EPERM (no devices on EFS3) */
+        r = parent->ops->lookup(parent, name, len, &v) == 0 ? -EEXIST : -EPERM;
+        if (r == -EEXIST) vnode_put(v);
+    }
+    if (r == 0) r = parent->ops->create ? parent->ops->create(parent, name, len, type, &attr, &v) : -EPERM;
+    vnode_put(parent);
+    if (r == 0) {
+        if (out) *out = v;
+        else vnode_put(v);
+    }
+    return r;
+}
+
+int vfs_mknod(const char *path, struct vnode *cwd, u32 mode) {
+    switch (mode & S_IFMT) {
+    case 0:
+    case S_IFREG: return make_node(path, cwd, VN_FILE, mode, NULL);
+    case S_IFIFO: return make_node(path, cwd, VN_FIFO, mode, NULL);
+    case S_IFSOCK: return make_node(path, cwd, VN_SOCKET, mode, NULL);
+    case S_IFCHR:
+    case S_IFBLK: return make_node(path, cwd, VN_CHARDEV, mode, NULL);
+    case S_IFDIR: return -EPERM;   /* as Linux: mkdir makes directories */
+    default: return -EINVAL;
+    }
+}
+
+int vfs_mksock(const char *path, struct vnode *cwd, u32 mode, struct vnode **out) {
+    int r = make_node(path, cwd, VN_SOCKET, mode, out);
+    return r == -EEXIST ? -EADDRINUSE : r;
 }
 
 /* The last name in `path` is "." or ".." (trailing slashes aside). */

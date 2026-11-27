@@ -40,6 +40,8 @@
 #define FT_FILE 1
 #define FT_DIR  2
 #define FT_SYMLINK 3
+#define FT_FIFO 5      /* a named pipe (S_IFIFO, no data) */
+#define FT_SOCK 6      /* a socket's name (S_IFSOCK, no data) */
 
 struct efs3_super {
     char magic[4];
@@ -769,7 +771,8 @@ static struct vnode *get_vnode(struct efs3 *fs, u32 ino) {
     if (!inode_get(fs, ino, &in)) return NULL;
     struct vnode *v = kcalloc(1, sizeof *v);
     if (!v) return NULL;
-    v->type = (in.mode & S_IFMT) == S_IFDIR ? VN_DIR : (in.mode & S_IFMT) == S_IFLNK ? VN_SYMLINK : VN_FILE;
+    u16 t = in.mode & S_IFMT;
+    v->type = t == S_IFDIR ? VN_DIR : t == S_IFLNK ? VN_SYMLINK : t == S_IFIFO ? VN_FIFO : t == S_IFSOCK ? VN_SOCKET : VN_FILE;
     v->refs = 1;
     v->ino = ino;
     v->ops = &efs3_ops;
@@ -904,7 +907,10 @@ static int end_and_reap(struct efs3 *fs, int r) {
         _r;                           \
     })
 
-static u8 file_type(u16 mode) { return (mode & S_IFMT) == S_IFDIR ? FT_DIR : (mode & S_IFMT) == S_IFLNK ? FT_SYMLINK : FT_FILE; }
+static u8 file_type(u16 mode) {
+    u16 t = mode & S_IFMT;
+    return t == S_IFDIR ? FT_DIR : t == S_IFLNK ? FT_SYMLINK : t == S_IFIFO ? FT_FIFO : t == S_IFSOCK ? FT_SOCK : FT_FILE;
+}
 
 static i64 do_read(struct efs3 *fs, struct vnode *v, u64 off, void *buf, u64 len) {
     struct efs3_inode in;
@@ -961,6 +967,46 @@ static int efs3_truncate(struct vnode *v, u64 size) {
     return r < 0 ? r : e;
 }
 
+/*
+ * fallocate(): gives [off, off + len) zeroed blocks (holes filled; alloc_block zeroes them); `grow`
+ * (mode 0) makes the file at least off + len long. One piece of the range, in one transaction. If
+ * the disk fills up, the file still covers every block it got (fsck counts blocks up to the size).
+ */
+static int do_fallocate(struct efs3 *fs, struct vnode *v, u64 off, u64 len, bool grow) {
+    struct efs3_inode in;
+    if (!inode_get(fs, (u32)v->ino, &in)) return -EIO;
+    u64 first = off / BLOCK_SIZE, end = ALIGN_UP(off + len, BLOCK_SIZE) / BLOCK_SIZE, fb = first;
+    while (fb < end && bmap(fs, &in, fb, true)) fb++;
+    u64 covered = fb == end ? off + len : fb > first ? fb * BLOCK_SIZE : 0;
+    if (grow && covered > in.size) {
+        in.size = covered;
+        stamp(&in, true);
+    }
+    if (!inode_put(fs, (u32)v->ino, &in)) return -EIO;
+    return fb == end ? 0 : -ENOSPC;
+}
+
+/* FALLOC_FL_KEEP_SIZE only inside the file: blocks past its end would be outside what truncation and
+   fsck look at, so a range reaching past it is -EOPNOTSUPP. Pieces of 256 KiB, as for write. */
+static int efs3_fallocate(struct vnode *v, int mode, u64 off, u64 len) {
+    struct efs3 *fs = v->fs;
+    if (v->type != VN_FILE) return -ENODEV;
+    if (off + len > ((u64)12 + PTRS + (u64)PTRS * PTRS) * BLOCK_SIZE) return -EFBIG;   /* what bmap maps */
+    bool keep = mode & FALLOC_FL_KEEP_SIZE;
+    if (keep) {
+        struct efs3_inode in;
+        if (!LOCKED(fs, inode_get(fs, (u32)v->ino, &in))) return -EIO;
+        if (off + len > in.size) return -EOPNOTSUPP;
+    }
+    for (u64 done = 0; done < len;) {
+        u64 n = MIN(len - done, 256 * KiB);
+        int r = TX(fs, do_fallocate(fs, v, off + done, n, !keep));
+        if (r < 0) return r;
+        done += n;
+    }
+    return 0;
+}
+
 static int do_lookup(struct efs3 *fs, struct vnode *dir, const char *name, u32 len, struct vnode **out) {
     struct efs3_inode d;
     if (!inode_get(fs, (u32)dir->ino, &d)) return -EIO;
@@ -1011,12 +1057,14 @@ static int do_create(struct efs3 *fs, struct vnode *dir, const char *name, u32 l
         bwrite(fs, b, data);
         in.size = BLOCK_SIZE;
     } else {
-        in.mode = (u16)(S_IFREG | (attr->mode & 07777));
+        /* a regular file, or a named pipe or socket (an inode with no data) */
+        u16 kind = type == VN_FIFO ? S_IFIFO : type == VN_SOCKET ? S_IFSOCK : S_IFREG;
+        in.mode = (u16)(kind | (attr->mode & 07777));
         in.links = 1;
     }
     if (!inode_put(fs, ino, &in)) return -EIO;
     if (!inode_get(fs, (u32)dir->ino, &d)) return -EIO;   /* re-read: allocation touched the cache */
-    r = dir_add(fs, (u32)dir->ino, &d, name, len, ino, type == VN_DIR ? FT_DIR : FT_FILE);
+    r = dir_add(fs, (u32)dir->ino, &d, name, len, ino, file_type(in.mode));
     if (r < 0) {
         destroy_inode(fs, ino, &in);
         return r;
@@ -1195,7 +1243,8 @@ static int do_readdir(struct efs3 *fs, struct vnode *dir, u64 *cookie, struct di
         pos += r->rec_len;
         if (!r->ino) continue;
         out->ino = r->ino;
-        out->type = r->type == FT_DIR ? VN_DIR : r->type == FT_SYMLINK ? VN_SYMLINK : VN_FILE;
+        out->type = r->type == FT_DIR ? VN_DIR : r->type == FT_SYMLINK ? VN_SYMLINK : r->type == FT_FIFO ? VN_FIFO
+                  : r->type == FT_SOCK ? VN_SOCKET : VN_FILE;
         out->name_len = r->name_len;
         memcpy(out->name, r->name, r->name_len);
         out->name[r->name_len] = 0;
@@ -1366,6 +1415,7 @@ static const struct vnode_ops efs3_ops = {
     .read = efs3_read,
     .write = efs3_write,
     .truncate = efs3_truncate,
+    .fallocate = efs3_fallocate,
     .lookup = efs3_lookup,
     .create = efs3_create,
     .remove = efs3_remove,

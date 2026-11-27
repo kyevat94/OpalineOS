@@ -53,6 +53,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
@@ -2542,6 +2543,174 @@ static void test_e75_syscalls(void) {
     unlink("/tmp/e75-link");
 }
 
+/* Named pipes, socket names, mknod and fallocate (stage E7.5, before AF_UNIX sockets). A named pipe
+   and a socket name are left in /tmp on purpose (removed at the next run), for the host fsck of the
+   persistence test. */
+static void on_alarm_noop(int sig) { (void)sig; }
+
+static int dir_type_of(const char *dir, const char *name) {
+    DIR *d = opendir(dir);
+    int t = -1;
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+        if (!strcmp(e->d_name, name)) t = e->d_type;
+    if (d) closedir(d);
+    return t;
+}
+
+static void test_special_files(void) {
+    printf("-- E7.5 named pipes, socket names, mknod, fallocate\n");
+    const char *fifo = "/tmp/e75-fifo", *sock = "/tmp/e75-sock", *reg = "/tmp/e75-mknod", *fal = "/tmp/e75-falloc";
+    const char *keep_fifo = "/tmp/e75-keep-fifo", *keep_sock = "/tmp/e75-keep-sock";
+    unlink(fifo); unlink(sock); unlink(reg); unlink(fal); unlink(keep_fifo); unlink(keep_sock);
+    struct stat st;
+
+    CHECK(mkfifo(fifo, 0644) == 0, "mkfifo");
+    CHECK(stat(fifo, &st) == 0 && S_ISFIFO(st.st_mode) && (st.st_mode & 0777) == (0644 & ~umask(022)),
+          "stat: S_ISFIFO, mode & ~umask");
+    umask(022);
+    CHECK(dir_type_of("/tmp", "e75-fifo") == DT_FIFO, "readdir: DT_FIFO");
+    errno = 0;
+    CHECK(mkfifo(fifo, 0644) == -1 && errno == EEXIST, "mkfifo on an existing name: EEXIST");
+
+    /* a writer and a reader in two processes: the reader's open waits for the writer */
+    int status = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        usleep(100000);   /* the parent's open waits meanwhile */
+        int w = open(fifo, O_WRONLY);
+        if (w < 0 || write(w, "hello fifo", 10) != 10) _exit(1);
+        close(w);
+        _exit(0);
+    }
+    int r = open(fifo, O_RDONLY);
+    char buf[64] = {0};
+    ssize_t n = r >= 0 ? read(r, buf, sizeof buf) : -1;
+    ssize_t eof = r >= 0 ? read(r, buf + 32, 8) : -1;
+    CHECK(r >= 0 && n == 10 && !memcmp(buf, "hello fifo", 10), "FIFO: a reader gets what a writer process wrote");
+    CHECK(eof == 0, "FIFO: end of file once the writer closed");
+    CHECK(fstat(r, &st) == 0 && S_ISFIFO(st.st_mode), "fstat of an open FIFO: S_ISFIFO");
+    CHECK(lseek(r, 0, SEEK_SET) == -1 && errno == ESPIPE, "lseek on a FIFO: ESPIPE");
+    close(r);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "the writer process exited 0");
+
+    /* the writer's open waits for a reader too */
+    pid = fork();
+    if (pid == 0) {
+        usleep(100000);
+        int rr = open(fifo, O_RDONLY);
+        char b[8];
+        _exit(rr >= 0 && read(rr, b, 8) == 3 && !memcmp(b, "abc", 3) ? 0 : 1);
+    }
+    int w = open(fifo, O_WRONLY);
+    CHECK(w >= 0 && write(w, "abc", 3) == 3, "FIFO: O_WRONLY open waits for a reader, then writes");
+    if (w >= 0) close(w);
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "the reader process read it");
+
+    /* O_NONBLOCK */
+    errno = 0;
+    CHECK(open(fifo, O_WRONLY | O_NONBLOCK) == -1 && errno == ENXIO, "O_WRONLY|O_NONBLOCK without a reader: ENXIO");
+    r = open(fifo, O_RDONLY | O_NONBLOCK);
+    CHECK(r >= 0, "O_RDONLY|O_NONBLOCK opens without a writer");
+    CHECK(r >= 0 && read(r, buf, 8) == 0, "  and reads end of file (no writer)");
+    w = open(fifo, O_WRONLY | O_NONBLOCK);
+    CHECK(w >= 0, "O_WRONLY|O_NONBLOCK with a reader opens");
+    errno = 0;
+    CHECK(r >= 0 && read(r, buf, 8) == -1 && errno == EAGAIN, "  an empty FIFO with a writer: EAGAIN");
+    CHECK(w >= 0 && write(w, "xy", 2) == 2 && read(r, buf, 8) == 2, "  data goes through");
+    struct pollfd pf = {.fd = r, .events = POLLIN};
+    write(w, "z", 1);
+    CHECK(poll(&pf, 1, 0) == 1 && (pf.revents & POLLIN), "poll: POLLIN on the read end");
+    close(w);
+    close(r);
+    signal(SIGPIPE, SIG_IGN);
+    int rw = open(fifo, O_RDWR);
+    CHECK(rw >= 0 && write(rw, "q", 1) == 1 && read(rw, buf, 1) == 1 && buf[0] == 'q', "O_RDWR never waits, reads its own data");
+    close(rw);
+    r = open(fifo, O_RDONLY | O_NONBLOCK);
+    w = open(fifo, O_WRONLY | O_NONBLOCK);
+    close(r);
+    errno = 0;
+    CHECK(w >= 0 && write(w, "x", 1) == -1 && errno == EPIPE, "writing with no reader left: EPIPE");
+    close(w);
+    signal(SIGPIPE, SIG_DFL);
+
+    /* an open interrupted by a signal fails with EINTR (no SA_RESTART) */
+    struct sigaction sa = {0}, old;
+    sa.sa_handler = on_alarm_noop;
+    sigaction(SIGALRM, &sa, &old);
+    alarm(1);
+    errno = 0;
+    CHECK(open(fifo, O_RDONLY) == -1 && errno == EINTR, "a waiting FIFO open is interrupted by a signal: EINTR");
+    sigaction(SIGALRM, &old, NULL);
+
+    CHECK(unlink(fifo) == 0 && stat(fifo, &st) == -1 && errno == ENOENT, "unlink of a FIFO");
+
+    /* mknod */
+    CHECK(mknod(reg, S_IFREG | 0600, 0) == 0 && stat(reg, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0,
+          "mknod S_IFREG: an empty regular file");
+    errno = 0;
+    CHECK(mknod(reg, S_IFREG | 0600, 0) == -1 && errno == EEXIST, "mknod on an existing name: EEXIST");
+    unlink(reg);
+    CHECK(mknod(reg, 0600, 0) == 0 && stat(reg, &st) == 0 && S_ISREG(st.st_mode), "mknod type 0: a regular file");
+    unlink(reg);
+    errno = 0;
+    CHECK(mknod("/tmp/e75-chr", S_IFCHR | 0600, makedev(1, 3)) == -1 && errno == EPERM, "mknod S_IFCHR: EPERM");
+    errno = 0;
+    CHECK(mknod("/tmp/no-such-dir/x", S_IFIFO | 0600, 0) == -1 && errno == ENOENT, "mknod in a missing directory: ENOENT");
+    pid = fork();
+    if (pid == 0) {   /* an ordinary user may not write in / */
+        if (setuid(1000) != 0) _exit(2);
+        _exit(mknod("/e75-fifo", S_IFIFO | 0600, 0) == -1 && errno == EACCES ? 0 : 1);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "mknod without write permission: EACCES");
+
+    /* a socket's name */
+    CHECK(mknod(sock, S_IFSOCK | 0755, 0) == 0, "mknod S_IFSOCK");
+    CHECK(stat(sock, &st) == 0 && S_ISSOCK(st.st_mode), "stat: S_ISSOCK");
+    CHECK(dir_type_of("/tmp", "e75-sock") == DT_SOCK, "readdir: DT_SOCK");
+    errno = 0;
+    CHECK(open(sock, O_RDONLY) == -1 && errno == ENXIO, "open of a socket name: ENXIO");
+    CHECK(unlink(sock) == 0, "unlink of a socket name");
+
+    /* fallocate */
+    int fd = open(fal, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0 && write(fd, "abc", 3) == 3, "a file to fallocate");
+    CHECK(fallocate(fd, 0, 0, 20000) == 0 && fstat(fd, &st) == 0 && st.st_size == 20000, "fallocate grows the file");
+    char *z = calloc(1, 20000);
+    int zeros = pread(fd, z, 20000, 0) == 20000 && !memcmp(z, "abc", 3);
+    for (int i = 3; i < 20000 && zeros; i++)
+        if (z[i]) zeros = 0;
+    CHECK(zeros, "  with zeros after the old data");
+    CHECK(fallocate(fd, 0, 0, 100) == 0 && fstat(fd, &st) == 0 && st.st_size == 20000, "fallocate inside: no shrink");
+    CHECK(fallocate(fd, FALLOC_FL_KEEP_SIZE, 4096, 8192) == 0 && fstat(fd, &st) == 0 && st.st_size == 20000,
+          "FALLOC_FL_KEEP_SIZE keeps the size");
+    errno = 0;
+    CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 && errno == EOPNOTSUPP,
+          "FALLOC_FL_PUNCH_HOLE: EOPNOTSUPP");
+    errno = 0;
+    CHECK(fallocate(fd, 0, -1, 10) == -1 && errno == EINVAL, "fallocate with a negative offset: EINVAL");
+    errno = 0;
+    CHECK(fallocate(fd, 0, 0, 0) == -1 && errno == EINVAL, "fallocate of 0 bytes: EINVAL");
+    CHECK(posix_fallocate(fd, 30000, 1000) == 0 && fstat(fd, &st) == 0 && st.st_size == 31000, "posix_fallocate");
+    close(fd);
+    fd = open(fal, O_RDONLY);
+    errno = 0;
+    CHECK(fallocate(fd, 0, 0, 10) == -1 && errno == EBADF, "fallocate on a read-only descriptor: EBADF");
+    close(fd);
+    int p[2];
+    pipe(p);
+    errno = 0;
+    CHECK(fallocate(p[1], 0, 0, 10) == -1 && errno == ESPIPE, "fallocate on a pipe: ESPIPE");
+    close(p[0]);
+    close(p[1]);
+    unlink(fal);
+
+    /* left on the disk for the host fsck */
+    CHECK(mkfifo(keep_fifo, 0600) == 0 && mknod(keep_sock, S_IFSOCK | 0600, 0) == 0, "a named pipe and a socket name stay");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -2623,6 +2792,7 @@ int main(int argc, char **argv) {
     test_memory_performance();
     test_statfs();
     test_e75_syscalls();
+    test_special_files();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

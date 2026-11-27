@@ -29,7 +29,7 @@ On-disk format (little endian, 4 KiB blocks; kernel/fs/efs3.c is the other imple
                  1970 UTC; images from before stage SE1 have zero there: root, 1970)
     directory:   records that cover every byte of each data block:
                  inode u32 (0 = free), rec_len u16 (multiple of 4), name_len u8,
-                 type u8 (1 file, 2 directory, 3 symbolic link), name (UTF-8, NFC, no '/' or NUL,
+                 type u8 (1 file, 2 directory, 3 symbolic link, 5 named pipe, 6 socket), name (UTF-8, NFC, no '/' or NUL,
                  1..255 bytes). Several entries may name the same file (hard links).
     symbolic link: an inode with mode 0xA000 | 0777 whose first data block holds the target path
                  (size = its length, at most 4095 bytes)
@@ -56,6 +56,8 @@ ROOT_INODE = 1
 S_IFDIR, S_IFREG = 0x4000, 0x8000
 FT_FILE, FT_DIR, FT_SYMLINK = 1, 2, 3
 S_IFLNK = 0xA000
+FT_FIFO, FT_SOCK = 5, 6            # named pipes and socket names: inodes without data (mknod, bind)
+S_IFIFO, S_IFSOCK = 0x1000, 0xC000
 JOURNAL_BLOCKS = 256
 
 SUPER_FMT = "<4s14I32s16sII"
@@ -393,7 +395,7 @@ class Efs3:
             for name, child, ftype in entries[2:]:
                 child_path = path.rstrip("/") + "/" + name
                 kind = self.inode(child)["mode"] & 0xF000
-                expected = FT_DIR if kind == S_IFDIR else FT_SYMLINK if kind == S_IFLNK else FT_FILE
+                expected = {S_IFDIR: FT_DIR, S_IFLNK: FT_SYMLINK, S_IFIFO: FT_FIFO, S_IFSOCK: FT_SOCK}.get(kind, FT_FILE)
                 if ftype != expected:
                     errors.append(f"{child_path}: entry type {ftype}, inode type {expected}")
                 if ftype == FT_DIR:
@@ -405,6 +407,8 @@ class Efs3:
                     used_inodes.add(child)
                     cino = self.inode(child)
                     mark_blocks(child, cino, child_path)
+                    if kind in (S_IFIFO, S_IFSOCK) and (cino["size"] or any(cino["direct"]) or cino["ind"] or cino["dind"]):
+                        errors.append(f"{child_path}: a named pipe or socket with data")
                     if kind == S_IFLNK and not 0 < cino["size"] < BLOCK:
                         errors.append(f"{child_path}: symbolic link of {cino['size']} bytes")
             if ino["links"] != 2 + subdirs:

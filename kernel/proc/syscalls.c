@@ -671,7 +671,8 @@ static i64 sys_getdents64(u64 fd, u64 buf, u64 len) {
         *(u64 *)rec = de->ino;
         *(i64 *)(rec + 8) = (i64)cookie;
         *(u16 *)(rec + 16) = (u16)reclen;
-        rec[18] = de->type == VN_DIR ? 4 : de->type == VN_CHARDEV ? 2 : de->type == VN_PIPE ? 1
+        rec[18] = de->type == VN_DIR ? 4 : de->type == VN_CHARDEV ? 2 : de->type == VN_PIPE || de->type == VN_FIFO ? 1
+                : de->type == VN_SOCKET ? 12
                 : de->type == VN_SYMLINK ? 10 : 8;   /* DT_* */
         memcpy(rec + 19, de->name, de->name_len);
         memset(rec + 19 + de->name_len, 0, reclen - 19 - de->name_len);
@@ -774,6 +775,32 @@ static i64 path_call(i64 dirfd, u64 path_addr, int op, u64 mode) {
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
     if (op == 0) return vfs_mkdir(path, dir, (u32)mode);
     return vfs_remove(path, dir, op == 1);
+}
+
+/* mknod(at): regular files, named pipes and socket names; no device files (vfs_mknod) */
+static i64 sys_mknodat(i64 dirfd, u64 path_addr, u64 mode) {
+    char path[PATH_MAX];
+    int r = copy_string(path_addr, path, sizeof path);
+    if (r < 0) return r;
+    struct vnode *dir = NULL;
+    if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
+    return vfs_mknod(path, dir, (u32)mode);
+}
+
+/* fallocate(fd, mode, offset, len): mode 0 or FALLOC_FL_KEEP_SIZE on a regular file (efs3), in
+   Linux's order of checks; punching holes and the other modes are EOPNOTSUPP */
+static i64 sys_fallocate(u64 fd, u64 mode, i64 offset, i64 len) {
+    struct file *f = get_file(fd);
+    if (!f) return -EBADF;
+    if (offset < 0 || len <= 0) return -EINVAL;
+    if (mode & ~(u64)FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
+    if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (f->vn->type == VN_PIPE) return -ESPIPE;
+    if (f->vn->type == VN_DIR) return -EISDIR;
+    if (f->vn->type != VN_FILE) return -ENODEV;
+    if (offset + len < 0) return -EFBIG;
+    if (!f->vn->ops->fallocate) return -EOPNOTSUPP;
+    return f->vn->ops->fallocate(f->vn, (int)mode, (u64)offset, (u64)len);
 }
 
 static i64 sys_renameat(i64 olddir, u64 old_addr, i64 newdir, u64 new_addr) {
@@ -1616,6 +1643,9 @@ int syscall_dispatch(struct interrupt_frame *f) {
     }
     case SYS_getdents64:    r = sys_getdents64(a, b, c); break;
     case SYS_fadvise64:     r = sys_fadvise64(a, (i64)b, (i64)c, d); break;
+    case SYS_fallocate:     r = sys_fallocate(a, b, (i64)c, (i64)d); break;
+    case SYS_mknod:         r = sys_mknodat(AT_FDCWD, a, b); break;
+    case SYS_mknodat:       r = sys_mknodat((i64)a, b, c); break;
     /* memory */
     case SYS_mmap:          r = sys_mmap(a, b, c, d, (i64)e, g); break;
     case SYS_munmap:        r = mm_unmap(p->mm, a, b); break;

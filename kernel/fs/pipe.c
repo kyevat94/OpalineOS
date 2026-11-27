@@ -180,6 +180,140 @@ int pipe_create(struct file **read_end, struct file **write_end) {
 }
 
 /*
+ * Named pipes (fifo(7)). A FIFO inode (VN_FIFO) opens as one pipe vnode that all its openers share:
+ * made by the first open, kept in node->fifo, freed when the last open file closes. Its stat and
+ * attributes are the inode's. An O_RDONLY open waits until a writer opens, an O_WRONLY one until a
+ * reader opens (with O_NONBLOCK: a reader goes on at once, a writer fails with -ENXIO); O_RDWR never
+ * waits. As in Linux, a waiting opener counts the opens of the other side, so a writer that opens and
+ * closes at once still lets it go. The wait ends with -EINTR on a signal (SA_RESTART restarts open).
+ */
+struct fifo {
+    struct pipe p;              /* first: pipe_read and pipe_write take the vnode's priv as a pipe */
+    struct vnode *node;         /* the FIFO inode (referenced) */
+    u64 r_opens, w_opens;       /* opens for reading / writing so far */
+};
+
+static void fifo_close(struct vnode *v, u32 flags) {
+    struct pipe *p = v->priv;
+    u32 acc = flags & O_ACCMODE;
+    u64 f = irq_save();
+    if (acc != O_WRONLY) p->readers--;
+    if (acc != O_RDONLY) p->writers--;
+    irq_restore(f);
+    waitqueue_wake_all(&p->wait);
+    vfs_poll_notify();
+}
+
+static u32 fifo_poll(struct vnode *v, u32 flags) {
+    u32 acc = flags & O_ACCMODE;
+    if (acc != O_RDWR) return pipe_poll(v, flags);
+    return (pipe_poll(v, O_RDONLY) & POLLIN) | (pipe_poll(v, O_WRONLY) & POLLOUT);   /* itself a reader and a writer */
+}
+
+static int fifo_stat(struct vnode *v, struct vnode_stat *st) {
+    struct vnode *node = ((struct fifo *)v->priv)->node;
+    return node->ops->stat(node, st);
+}
+
+static int fifo_setattr(struct vnode *v, const struct vnode_attr *a) {
+    struct vnode *node = ((struct fifo *)v->priv)->node;
+    return node->ops->setattr ? node->ops->setattr(node, a) : -EPERM;
+}
+
+static int fifo_statfs(struct vnode *v, struct vnode_statfs *out) {
+    struct vnode *node = ((struct fifo *)v->priv)->node;
+    return node->ops->statfs ? node->ops->statfs(node, out) : pipe_statfs(v, out);
+}
+
+/* The last reference goes with interrupts off, in the same section that unhooks it from the inode,
+   so fifo_open never finds a pipe vnode on its way out. */
+static void fifo_put(struct vnode *v) {
+    struct fifo *fi = v->priv;
+    u64 f = irq_save();
+    bool last = __atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0;
+    if (last) fi->node->fifo = NULL;
+    irq_restore(f);
+    if (!last) return;
+    vnode_put(fi->node);
+    kfree(fi);
+    kfree(v);
+}
+
+static const struct vnode_ops fifo_ops = {
+    .read = pipe_read, .write = pipe_write, .stat = fifo_stat, .setattr = fifo_setattr, .close = fifo_close,
+    .put = fifo_put, .poll = fifo_poll, .statfs = fifo_statfs};
+
+int fifo_open(struct vnode *node, u32 flags, struct file **out) {
+    struct fifo *fresh = kcalloc(1, sizeof *fresh);
+    struct vnode *fv = kcalloc(1, sizeof *fv);
+    if (!fresh || !fv) {
+        kfree(fresh);
+        kfree(fv);
+        vnode_put(node);
+        return -ENOMEM;
+    }
+    u32 acc = flags & O_ACCMODE;
+    bool nb = flags & O_NONBLOCK;
+    u64 f = irq_save();
+    struct vnode *v = node->fifo;
+    bool made = !v;
+    if (made) {   /* the first opener: the new pipe vnode takes over its reference to the inode */
+        fresh->node = node;
+        fv->type = VN_PIPE;
+        fv->ino = node->ino;
+        fv->ops = &fifo_ops;
+        fv->fs = node->fs;
+        fv->priv = fresh;
+        node->fifo = v = fv;
+    }
+    struct fifo *fi = v->priv;
+    struct pipe *p = &fi->p;
+    if (acc == O_WRONLY && nb && p->readers == 0) {   /* no reader: nothing to wait for */
+        if (made) node->fifo = NULL;
+        irq_restore(f);
+        kfree(fresh);
+        kfree(fv);
+        vnode_put(node);
+        return -ENXIO;
+    }
+    __atomic_add_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);   /* the open file's */
+    if (acc != O_WRONLY) {
+        p->readers++;
+        fi->r_opens++;
+    }
+    if (acc != O_RDONLY) {
+        p->writers++;
+        fi->w_opens++;
+    }
+    u64 seen_r = fi->r_opens, seen_w = fi->w_opens;
+    int err = 0;
+    if (acc == O_RDONLY && !nb)
+        while (p->writers == 0 && fi->w_opens == seen_w && !err)
+            if (waitqueue_wait_intr(&p->wait) < 0) err = -EINTR;
+    if (acc == O_WRONLY)
+        while (p->readers == 0 && fi->r_opens == seen_r && !err)
+            if (waitqueue_wait_intr(&p->wait) < 0) err = -EINTR;
+    if (err) {   /* interrupted: as if it never opened */
+        if (acc != O_WRONLY) p->readers--;
+        if (acc != O_RDONLY) p->writers--;
+    }
+    irq_restore(f);
+    if (!made) {   /* the pipe vnode was there: this reference to the inode is not needed */
+        kfree(fresh);
+        kfree(fv);
+        vnode_put(node);
+    }
+    waitqueue_wake_all(&p->wait);   /* openers waiting for this side */
+    vfs_poll_notify();
+    if (err) {
+        vnode_put(v);
+        return err;
+    }
+    *out = file_new(v, flags);
+    return *out ? 0 : -ENOMEM;
+}
+
+/*
  * socketpair(AF_UNIX, SOCK_STREAM): two connected stream sockets, made of two rings (one per
  * direction) with the pipe semantics above: a read waits for data and returns 0 once the peer is
  * closed; a write waits for room and fails with -EPIPE (and SIGPIPE) once the peer is closed.

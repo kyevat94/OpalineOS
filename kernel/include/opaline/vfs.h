@@ -24,7 +24,9 @@
 #define PATH_MAX  1024
 #define MAX_FDS   64
 
-enum vnode_type { VN_FILE = 1, VN_DIR, VN_CHARDEV, VN_PIPE, VN_SYMLINK, VN_SOCKET };
+/* VN_FIFO: a named pipe's inode (opening it gives a VN_PIPE file, kernel/fs/pipe.c); VN_SOCKET: a
+   socket, or a socket's inode in a directory (which cannot be opened) */
+enum vnode_type { VN_FILE = 1, VN_DIR, VN_CHARDEV, VN_PIPE, VN_SYMLINK, VN_SOCKET, VN_FIFO };
 
 /* Linux open() flags */
 #define O_ACCMODE   0x0003
@@ -119,7 +121,10 @@ struct vnode_ops {
     /* statfs()/fstatfs() of the file system holding v. Without it: a memory file system with no
        blocks (devfs, the console). */
     int (*statfs)(struct vnode *v, struct vnode_statfs *out);
+    /* fallocate() on a regular file: mode 0 or FALLOC_FL_KEEP_SIZE (already checked) */
+    int (*fallocate)(struct vnode *v, int mode, u64 offset, u64 len);
 };
+#define FALLOC_FL_KEEP_SIZE 1
 
 struct vnode {
     int type;
@@ -132,6 +137,7 @@ struct vnode {
     struct vnode *covers;       /* for a mounted root: the directory it is mounted on */
     struct vnode *cache_next;   /* used by the file system's vnode cache */
     struct memobj *memobj;      /* page cache while the file has shared mappings (opaline/uvm.h) */
+    struct vnode *fifo;         /* a VN_FIFO while open: the pipe vnode its openers share (pipe.c) */
 };
 
 /* An open file (shared by dup'ed descriptors). */
@@ -183,6 +189,12 @@ int vfs_rename(const char *old_path, const char *new_path, struct vnode *cwd);
 int vfs_stat(const char *path, struct vnode *cwd, struct vnode_stat *out);
 int vfs_lstat(const char *path, struct vnode *cwd, struct vnode_stat *out);   /* a link itself */
 int vfs_symlink(const char *target, const char *path, struct vnode *cwd);
+/* mknod(): `mode` holds the type (S_IFREG or 0, S_IFIFO, S_IFSOCK; S_IFCHR and S_IFBLK fail with
+   -EPERM, even for root: EFS3 has no device files) and the permission bits (umask applied). */
+int vfs_mknod(const char *path, struct vnode *cwd, u32 mode);
+/* A socket's inode at `path` (permission bits `mode`, umask applied) for bind(): *out is the new
+   inode's vnode, referenced. -EADDRINUSE if the path exists; otherwise the errors of mknod. */
+int vfs_mksock(const char *path, struct vnode *cwd, u32 mode, struct vnode **out);
 int vfs_readlink(const char *path, struct vnode *cwd, char *buf, u32 size);
 /* A hard link `new_path` to `old_path` (follow: a symbolic link old_path is resolved first). */
 int vfs_link(const char *old_path, struct vnode *old_cwd, const char *new_path, struct vnode *new_cwd, bool follow);
@@ -204,6 +216,9 @@ extern u32 efs3_step_blocks;   /* blocks one transaction of a big truncation fre
 void efs3_info(struct vnode *root, u64 *total_blocks, u64 *free_blocks, char *label, u32 label_size);
 struct vnode *devfs_init(void);
 int pipe_create(struct file **read_end, struct file **write_end);
+/* Opens a named pipe (a VN_FIFO, whose reference it takes over) as fifo(7) says: every opener shares
+   one pipe; O_RDONLY waits for a writer, O_WRONLY for a reader (-ENXIO with O_NONBLOCK). */
+int fifo_open(struct vnode *node, u32 flags, struct file **out);
 /* socketpair(AF_UNIX, SOCK_STREAM) and send/recv on its ends (kernel/fs/pipe.c) */
 int socketpair_create(struct file **a, struct file **b);
 i64 socket_transfer(struct file *f, void *buf, u64 len, bool send, bool dontwait, bool nosignal);
