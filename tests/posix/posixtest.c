@@ -36,6 +36,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +61,7 @@
 #include <sys/times.h>
 #include <sched.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <grp.h>
@@ -2711,6 +2713,177 @@ static void test_special_files(void) {
     CHECK(mkfifo(keep_fifo, 0600) == 0 && mknod(keep_sock, S_IFSOCK | 0600, 0) == 0, "a named pipe and a socket name stay");
 }
 
+/* E7.5: AF_UNIX stream sockets (unix(7)): socket, bind to a path or an abstract name, listen,
+   accept, connect, shutdown, the names, poll; and a server and a client in two processes */
+static socklen_t unix_name(struct sockaddr_un *a, const char *path) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    strcpy(a->sun_path, path);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
+}
+
+static void test_unix_sockets(void) {
+    printf("-- E7.5 AF_UNIX stream sockets\n");
+    const char *path = "/tmp/e75-usock", *path2 = "/tmp/e75-usock2", *plain = "/tmp/e75-uplain";
+    unlink(path);
+    unlink(path2);
+    unlink(plain);
+    struct sockaddr_un a, b, n;
+    socklen_t alen = unix_name(&a, path), len;
+    struct stat st;
+    char buf[64];
+
+    errno = 0;
+    CHECK(socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == EAFNOSUPPORT, "socket(AF_INET): EAFNOSUPPORT");
+    errno = 0;
+    CHECK(socket(AF_UNIX, SOCK_STREAM, 7) == -1 && errno == EPROTONOSUPPORT, "socket with protocol 7: EPROTONOSUPPORT");
+    errno = 0;
+    CHECK(socket(AF_UNIX, 15, 0) == -1 && errno == EINVAL, "socket with a bad type: EINVAL");
+    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(l >= 0 && (fcntl(l, F_GETFD) & FD_CLOEXEC), "socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC)");
+    CHECK(fstat(l, &st) == 0 && S_ISSOCK(st.st_mode), "fstat: S_IFSOCK");
+    errno = 0;
+    CHECK(listen(l, 4) == -1 && errno == EINVAL, "listen on an unbound socket: EINVAL");
+    errno = 0;
+    CHECK(bind(l, (struct sockaddr *)&a, 1) == -1 && errno == EINVAL, "bind with addrlen 1: EINVAL");
+    CHECK(bind(l, (struct sockaddr *)&a, alen) == 0, "bind to a path");
+    CHECK(stat(path, &st) == 0 && S_ISSOCK(st.st_mode), "bind made a socket inode");
+    socklen_t blen = unix_name(&b, path2);
+    errno = 0;
+    CHECK(bind(l, (struct sockaddr *)&b, blen) == -1 && errno == EINVAL, "bind of a bound socket: EINVAL");
+    int l2 = socket(AF_UNIX, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(bind(l2, (struct sockaddr *)&a, alen) == -1 && errno == EADDRINUSE, "bind to a used path: EADDRINUSE");
+    len = sizeof b;
+    CHECK(getsockname(l, (struct sockaddr *)&b, &len) == 0 && len == alen && !strcmp(b.sun_path, path),
+          "getsockname: the bound path");
+    CHECK(listen(l, 4) == 0, "listen");
+    struct pollfd pf = {l, POLLIN, 0};
+    CHECK(poll(&pf, 1, 0) == 0, "poll: a listener with nothing pending is not readable");
+    int fl = fcntl(l, F_GETFL);
+    fcntl(l, F_SETFL, fl | O_NONBLOCK);
+    errno = 0;
+    CHECK(accept(l, NULL, NULL) == -1 && errno == EAGAIN, "non-blocking accept: EAGAIN");
+    fcntl(l, F_SETFL, fl);
+
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(send(c, "x", 1, MSG_NOSIGNAL) == -1 && errno == ENOTCONN, "send before connect: ENOTCONN");
+    socklen_t nlen = unix_name(&n, "/tmp/e75-nothing-here");
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&n, nlen) == -1 && errno == ENOENT, "connect to no file: ENOENT");
+    close(open(plain, O_CREAT | O_WRONLY, 0644));
+    nlen = unix_name(&n, plain);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&n, nlen) == -1 && errno == ECONNREFUSED, "connect to a regular file: ECONNREFUSED");
+    unlink(plain);
+    mknod(plain, S_IFSOCK | 0644, 0);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&n, nlen) == -1 && errno == ECONNREFUSED,
+          "connect to a socket name nothing is bound to: ECONNREFUSED");
+    unlink(plain);
+    CHECK(connect(c, (struct sockaddr *)&a, alen) == 0, "connect");
+    pf.revents = 0;
+    CHECK(poll(&pf, 1, 0) == 1 && (pf.revents & POLLIN), "poll: a pending connection makes the listener readable");
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&a, alen) == -1 && errno == EISCONN, "connect again: EISCONN");
+    len = sizeof b;
+    memset(&b, 0x55, sizeof b);
+    int s = accept4(l, (struct sockaddr *)&b, &len, SOCK_CLOEXEC);
+    CHECK(s >= 0 && len == 2 && b.sun_family == AF_UNIX && (fcntl(s, F_GETFD) & FD_CLOEXEC),
+          "accept4: an unnamed client (address length 2), SOCK_CLOEXEC");
+    len = sizeof b;
+    CHECK(getpeername(c, (struct sockaddr *)&b, &len) == 0 && len == alen && !strcmp(b.sun_path, path),
+          "getpeername of the client: the listener's path");
+    len = sizeof b;
+    CHECK(getsockname(s, (struct sockaddr *)&b, &len) == 0 && len == alen && !strcmp(b.sun_path, path),
+          "getsockname of the accepted socket: the listener's path");
+    len = sizeof b;
+    errno = 0;
+    CHECK(getpeername(l, (struct sockaddr *)&b, &len) == -1 && errno == ENOTCONN, "getpeername of a listener: ENOTCONN");
+    CHECK(write(c, "ping", 4) == 4 && read(s, buf, sizeof buf) == 4 && !memcmp(buf, "ping", 4), "client to server");
+    CHECK(send(s, "pong!", 5, 0) == 5 && recv(c, buf, 2, MSG_PEEK) == 2 && recv(c, buf, 5, MSG_WAITALL) == 5 &&
+              !memcmp(buf, "pong!", 5), "server to client, MSG_PEEK, MSG_WAITALL");
+    CHECK(shutdown(c, SHUT_WR) == 0 && read(s, buf, sizeof buf) == 0, "shutdown(SHUT_WR): end of file for the peer");
+    CHECK(send(s, "x", 1, 0) == 1 && recv(c, buf, sizeof buf, 0) == 1, "the other direction still works");
+    errno = 0;
+    CHECK(send(c, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE, "send after SHUT_WR: EPIPE");
+    errno = 0;
+    CHECK(shutdown(c, 7) == -1 && errno == EINVAL, "shutdown with a bad how: EINVAL");
+    close(s);
+    CHECK(recv(c, buf, sizeof buf, 0) == 0, "recv after the peer closed: end of file");
+    pf = (struct pollfd){c, POLLIN | POLLRDHUP, 0};
+    CHECK(poll(&pf, 1, 0) == 1 && (pf.revents & POLLHUP) && (pf.revents & POLLRDHUP), "poll: POLLHUP and POLLRDHUP");
+    close(c);
+
+    /* a server and a client in two processes */
+    pid_t pid = fork();
+    if (pid == 0) {
+        int k = socket(AF_UNIX, SOCK_STREAM, 0);
+        char r[8] = {0};
+        int ok = connect(k, (struct sockaddr *)&a, alen) == 0 && write(k, "hello", 5) == 5 &&
+                 recv(k, r, 5, MSG_WAITALL) == 5 && !memcmp(r, "HELLO", 5);
+        close(k);
+        _exit(ok ? 0 : 1);
+    }
+    s = accept(l, NULL, NULL);
+    int got = 0, r;
+    while (s >= 0 && got < 5 && (r = (int)read(s, buf + got, (size_t)(5 - got))) > 0) got += r;
+    for (int i = 0; i < got; i++) buf[i] = (char)(buf[i] - 'a' + 'A');
+    CHECK(got == 5 && write(s, buf, 5) == 5 && read(s, buf, sizeof buf) == 0,
+          "fork: accept, echo both ways, end of file when the client closes");
+    int status = -1;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "fork: the client saw the reply");
+    close(s);
+
+    /* an abstract name, and autobind */
+    struct sockaddr_un ab = {.sun_family = AF_UNIX};
+    memcpy(ab.sun_path, "\0e75-abstract", 13);
+    socklen_t ablen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 13);
+    int al = socket(AF_UNIX, SOCK_STREAM, 0), ac = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(bind(al, (struct sockaddr *)&ab, ablen) == 0 && listen(al, 1) == 0, "bind to an abstract name, listen");
+    errno = 0;
+    CHECK(bind(l2, (struct sockaddr *)&ab, ablen) == -1 && errno == EADDRINUSE, "an abstract name in use: EADDRINUSE");
+    int as = -1;
+    CHECK(connect(ac, (struct sockaddr *)&ab, ablen) == 0 && (as = accept(al, NULL, NULL)) >= 0 && write(ac, "ab", 2) == 2 &&
+              read(as, buf, sizeof buf) == 2, "connect to an abstract name, accept, a round trip");
+    len = sizeof b;
+    CHECK(getpeername(ac, (struct sockaddr *)&b, &len) == 0 && len == ablen && !memcmp(b.sun_path, ab.sun_path, 13),
+          "getpeername: the abstract name");
+    close(as);
+    close(ac);
+    close(al);
+    sa_family_t fam = AF_UNIX;
+    len = sizeof b;
+    CHECK(bind(l2, (struct sockaddr *)&fam, sizeof fam) == 0 && getsockname(l2, (struct sockaddr *)&b, &len) == 0 &&
+              len == offsetof(struct sockaddr_un, sun_path) + 6 && b.sun_path[0] == 0,
+          "bind with the family alone: an automatic abstract name");
+    close(l2);
+
+    /* the name stays after close, and unlink removes it */
+    close(l);
+    CHECK(stat(path, &st) == 0 && S_ISSOCK(st.st_mode), "the socket file stays after close");
+    c = socket(AF_UNIX, SOCK_STREAM, 0);
+    errno = 0;
+    CHECK(connect(c, (struct sockaddr *)&a, alen) == -1 && errno == ECONNREFUSED, "connect after the listener closed: ECONNREFUSED");
+    close(c);
+    CHECK(unlink(path) == 0 && stat(path, &st) == -1 && errno == ENOENT, "unlink removes the socket file");
+
+    /* a listener closed with a connection not accepted: the client sees ECONNRESET */
+    l = socket(AF_UNIX, SOCK_STREAM, 0);
+    c = socket(AF_UNIX, SOCK_STREAM, 0);
+    blen = unix_name(&b, path2);
+    bind(l, (struct sockaddr *)&b, blen);
+    listen(l, 0);
+    CHECK(connect(c, (struct sockaddr *)&b, blen) == 0, "connect with backlog 0 (one pending connection fits)");
+    close(l);
+    errno = 0;
+    CHECK(recv(c, buf, sizeof buf, 0) == -1 && errno == ECONNRESET, "the listener closed before accept: ECONNRESET");
+    CHECK(recv(c, buf, sizeof buf, 0) == 0, "then end of file");
+    close(c);
+    unlink(path2);
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -2793,6 +2966,7 @@ int main(int argc, char **argv) {
     test_statfs();
     test_e75_syscalls();
     test_special_files();
+    test_unix_sockets();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

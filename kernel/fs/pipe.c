@@ -145,12 +145,10 @@ static void pipe_release(struct vnode *v) {
     kfree(v);
 }
 
-/* pipes and sockets live in no directory: Linux reports its pipefs and sockfs, with no blocks */
-static u32 sock_poll(struct vnode *v, u32 flags);
-
+/* pipes live in no directory: Linux reports its pipefs, with no blocks */
 static int pipe_statfs(struct vnode *v, struct vnode_statfs *out) {
-    *out = (struct vnode_statfs){.type = v->ops->poll == sock_poll ? 0x534F434B : 0x50495045,   /* SOCKFS_MAGIC, PIPEFS_MAGIC */
-                                 .bsize = 4096, .namelen = NAME_MAX};
+    (void)v;
+    *out = (struct vnode_statfs){.type = 0x50495045, .bsize = 4096, .namelen = NAME_MAX};   /* PIPEFS_MAGIC */
     return 0;
 }
 
@@ -311,117 +309,4 @@ int fifo_open(struct vnode *node, u32 flags, struct file **out) {
     }
     *out = file_new(v, flags);
     return *out ? 0 : -ENOMEM;
-}
-
-/*
- * socketpair(AF_UNIX, SOCK_STREAM): two connected stream sockets, made of two rings (one per
- * direction) with the pipe semantics above: a read waits for data and returns 0 once the peer is
- * closed; a write waits for room and fails with -EPIPE (and SIGPIPE) once the peer is closed.
- * There are no addresses and no listening sockets (socket(), bind() and connect() are not
- * implemented).
- */
-struct sockpair {
-    struct pipe ring[2];   /* ring[i]: what end i reads */
-    int ends;              /* vnodes not yet released */
-};
-
-struct sockend {
-    struct sockpair *pair;
-    struct pipe *in, *out;
-};
-
-static i64 sock_read(struct vnode *v, u64 off, void *out, u64 n) {
-    (void)off;
-    return ring_read(((struct sockend *)v->priv)->in, out, n);
-}
-
-static i64 sock_write(struct vnode *v, u64 off, const void *in, u64 n) {
-    (void)off;
-    return ring_write(((struct sockend *)v->priv)->out, in, n, true);
-}
-
-static int sock_stat(struct vnode *v, struct vnode_stat *st) {
-    memset(st, 0, sizeof *st);
-    st->ino = v->ino;
-    st->mode = 0xC000 | 0777;   /* S_IFSOCK, as Linux shows a socketpair */
-    st->links = 1;
-    return 0;
-}
-
-static void sock_close(struct vnode *v, u32 flags) {
-    (void)flags;
-    struct sockend *e = v->priv;
-    u64 f = irq_save();
-    e->in->readers--;
-    e->out->writers--;
-    irq_restore(f);
-    waitqueue_wake_all(&e->in->wait);
-    waitqueue_wake_all(&e->out->wait);
-    vfs_poll_notify();
-}
-
-static u32 sock_poll(struct vnode *v, u32 flags) {
-    (void)flags;
-    struct sockend *e = v->priv;
-    u32 r = e->in->len ? POLLIN : 0;
-    if (e->in->writers == 0) r |= POLLIN | POLLHUP;                   /* the peer is gone: reads see EOF */
-    if (e->out->readers == 0 || e->out->len == 0) r |= POLLOUT;      /* as for a pipe: a whole 4 KiB fits */
-    return r;
-}
-
-static void sock_release(struct vnode *v) {
-    struct sockend *e = v->priv;
-    u64 f = irq_save();
-    bool last = --e->pair->ends == 0;
-    irq_restore(f);
-    if (last) kfree(e->pair);
-    kfree(e);
-    kfree(v);
-}
-
-static const struct vnode_ops sock_ops = {
-    .read = sock_read, .write = sock_write, .stat = sock_stat, .close = sock_close, .release = sock_release,
-    .poll = sock_poll, .statfs = pipe_statfs};
-
-int socketpair_create(struct file **a, struct file **b) {
-    static u64 next_ino = 1;
-    struct sockpair *pair = kcalloc(1, sizeof *pair);
-    struct sockend *e[2] = {kcalloc(1, sizeof(struct sockend)), kcalloc(1, sizeof(struct sockend))};
-    struct vnode *v[2] = {kcalloc(1, sizeof(struct vnode)), kcalloc(1, sizeof(struct vnode))};
-    if (!pair || !e[0] || !e[1] || !v[0] || !v[1]) {
-        kfree(pair);
-        for (int i = 0; i < 2; i++) {
-            kfree(e[i]);
-            kfree(v[i]);
-        }
-        return -ENOMEM;
-    }
-    pair->ends = 2;
-    for (int i = 0; i < 2; i++) {
-        pair->ring[i].readers = pair->ring[i].writers = 1;
-        e[i]->pair = pair;
-        e[i]->in = &pair->ring[i];
-        e[i]->out = &pair->ring[1 - i];
-        v[i]->type = VN_SOCKET;
-        v[i]->refs = 1;
-        v[i]->ino = next_ino++;
-        v[i]->ops = &sock_ops;
-        v[i]->priv = e[i];
-    }
-    *a = file_new(v[0], O_RDWR);
-    *b = file_new(v[1], O_RDWR);
-    if (!*a || !*b) return -ENOMEM;
-    return 0;
-}
-
-/* send() and recv() on a socket: `dontwait` (MSG_DONTWAIT) makes this one call non-blocking,
-   `nosignal` (MSG_NOSIGNAL) keeps a send to a closed peer from raising SIGPIPE. */
-i64 socket_transfer(struct file *f, void *buf, u64 len, bool send, bool dontwait, bool nosignal) {
-    struct sockend *e = f->vn->priv;
-    struct thread *t = thread_current();
-    bool nb = t->io_nonblock;
-    t->io_nonblock = (f->flags & O_NONBLOCK) || dontwait;
-    i64 r = send ? ring_write(e->out, buf, len, !nosignal) : ring_read(e->in, buf, len);
-    t->io_nonblock = nb;
-    return r;
 }

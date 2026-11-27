@@ -16,6 +16,7 @@
 #include <opaline/cred.h>
 #include <opaline/errno.h>
 #include <opaline/mm.h>
+#include <opaline/net.h>
 #include <opaline/power.h>
 #include <opaline/proc.h>
 #include <opaline/sched.h>
@@ -52,7 +53,8 @@ enum {
     SYS_select = 23, SYS_pselect6 = 270,
     SYS_link = 86, SYS_symlink = 88, SYS_linkat = 265, SYS_symlinkat = 266,
     SYS_getitimer = 36, SYS_alarm = 37, SYS_setitimer = 38,
-    SYS_sendto = 44, SYS_recvfrom = 45, SYS_socketpair = 53,
+    SYS_sendto = 44, SYS_recvfrom = 45, SYS_socketpair = 53, SYS_socket = 41, SYS_connect = 42, SYS_accept = 43,
+    SYS_shutdown = 48, SYS_bind = 49, SYS_listen = 50, SYS_accept4 = 288,
     SYS_sendfile = 40, SYS_getsockname = 51, SYS_getpeername = 52, SYS_prctl = 157, SYS_preadv = 295,
     SYS_pwritev = 296, SYS_membarrier = 324, SYS_copy_file_range = 326, SYS_statfs = 137, SYS_fstatfs = 138, SYS_preadv2 = 327, SYS_pwritev2 = 328,
     SYS_times = 100, SYS_mknod = 133, SYS_sched_get_priority_max = 146, SYS_sched_get_priority_min = 147,
@@ -493,27 +495,77 @@ static i64 sys_pipe2(u64 fds_addr, u64 flags) {
     return 0;
 }
 
-/* socketpair(AF_UNIX, SOCK_STREAM [| SOCK_NONBLOCK | SOCK_CLOEXEC], 0, fds): the only kind of socket */
-#define AF_UNIX 1
-#define SOCK_STREAM 1
-#define SOCK_TYPE_MASK 0xF
-#define MSG_DONTWAIT 0x40
-#define MSG_NOSIGNAL 0x4000
+/* ---- sockets (AF_UNIX only: kernel/net/unix.c) ------------------------------------ */
 
-static i64 sys_socketpair(u64 domain, u64 type, u64 protocol, u64 fds_addr) {
+/* The socket file of fd: -EBADF, or -ENOTSOCK for another file */
+static int get_sock(u64 fd, struct file **out) {
+    struct file *f = get_file(fd);
+    if (!f) return -EBADF;
+    if (f->vn->type != VN_SOCKET) return -ENOTSOCK;
+    *out = f;
+    return 0;
+}
+
+/* A socket address from the user (move_addr_to_kernel): at most a sockaddr_storage, else -EINVAL */
+static int get_sockaddr(u64 addr, u64 len, struct sock_addr *out) {
+    if ((u32)len > SOCKADDR_MAX) return -EINVAL;
+    memset(out, 0, sizeof *out);
+    out->len = (u32)len;
+    if (len && !user_ok(addr, len, false)) return -EFAULT;
+    memcpy(out->data, (const void *)addr, len);
+    return 0;
+}
+
+/* Where an address goes back to the user (move_addr_to_user): *len_addr, read first, must not be
+   negative; at most that many bytes are copied, and *len_addr gets the address's full length. */
+static int check_addr_out(u64 addr, u64 len_addr, int *len) {
+    if (!user_ok(len_addr, 4, true)) return -EFAULT;
+    *len = *(const int *)len_addr;
+    if (*len < 0) return -EINVAL;
+    if (*len && !user_ok(addr, (u64)*len, true)) return -EFAULT;
+    return 0;
+}
+
+static void put_addr(u64 addr, u64 len_addr, int len, const struct sock_addr *a) {
+    memcpy((void *)addr, a->data, MIN((u64)len, (u64)a->len));
+    *(int *)len_addr = (int)a->len;
+}
+
+/* socket() and socketpair(): the flags, then the family (only AF_UNIX: EAFNOSUPPORT), then the type
+   (past SOCK_PACKET: EINVAL) and the protocol (0 or PF_UNIX), in Linux's order */
+static int sock_type(u64 domain, u64 type, u64 protocol) {
+    if (type & ~(u64)(SOCK_TYPE_MASK | SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
     if (domain != AF_UNIX) return -EAFNOSUPPORT;
-    if (type & ~(u64)(SOCK_TYPE_MASK | O_CLOEXEC | O_NONBLOCK)) return -EINVAL;
-    if ((type & SOCK_TYPE_MASK) != SOCK_STREAM) return -EOPNOTSUPP;   /* no datagram sockets yet */
-    if (protocol != 0) return -EPROTONOSUPPORT;
+    if ((type & SOCK_TYPE_MASK) >= SOCK_MAX) return -EINVAL;
+    if (protocol != 0 && protocol != AF_UNIX) return -EPROTONOSUPPORT;
+    return (int)(type & SOCK_TYPE_MASK);
+}
+
+static i64 sys_socket(u64 domain, u64 type, u64 protocol) {
+    int t = sock_type(domain, type, protocol);
+    if (t < 0) return t;
+    struct file *f;
+    int e = unix_socket(t, &f);
+    if (e < 0) return e;
+    if (type & SOCK_NONBLOCK) f->flags |= O_NONBLOCK;
+    int fd = install(f, 0, type & SOCK_CLOEXEC);
+    if (fd < 0) file_put(f);
+    return fd;
+}
+
+/* socketpair(AF_UNIX, SOCK_STREAM [| SOCK_NONBLOCK | SOCK_CLOEXEC], 0, fds) */
+static i64 sys_socketpair(u64 domain, u64 type, u64 protocol, u64 fds_addr) {
+    int t = sock_type(domain, type, protocol);
+    if (t < 0) return t;
     if (!user_ok(fds_addr, 8, true)) return -EFAULT;
     struct file *x, *y;
-    int e = socketpair_create(&x, &y);
+    int e = unix_socketpair(t, &x, &y);
     if (e < 0) return e;
-    if (type & O_NONBLOCK) {
+    if (type & SOCK_NONBLOCK) {
         x->flags |= O_NONBLOCK;
         y->flags |= O_NONBLOCK;
     }
-    bool cloexec = type & O_CLOEXEC;
+    bool cloexec = type & SOCK_CLOEXEC;
     int a = install(x, 0, cloexec);
     int b = a >= 0 ? install(y, 0, cloexec) : -EMFILE;
     if (b < 0) {
@@ -527,36 +579,91 @@ static i64 sys_socketpair(u64 domain, u64 type, u64 protocol, u64 fds_addr) {
     return 0;
 }
 
-/* sendto/recvfrom on a connected socket: no addresses (sendto with one: -EISCONN; recvfrom
-   reports an unnamed peer, length 0); the flags MSG_DONTWAIT and MSG_NOSIGNAL */
-static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrlen, bool send) {
-    struct file *f = get_file(fd);
-    if (!f) return -EBADF;
-    if (f->vn->type != VN_SOCKET) return -ENOTSOCK;
-    if (flags & ~(u64)(MSG_DONTWAIT | MSG_NOSIGNAL)) return -EOPNOTSUPP;
-    if (send && addr) return -EISCONN;
-    if (!send && addr && addrlen) {
-        if (!user_ok(addrlen, 4, true)) return -EFAULT;
-        *(u32 *)addrlen = 0;
-    }
-    if (!user_ok(buf, len, !send)) return -EFAULT;
-    return socket_transfer(f, (void *)buf, len, send, flags & MSG_DONTWAIT, flags & MSG_NOSIGNAL);
+static i64 sys_bind(u64 fd, u64 addr, u64 len) {
+    struct file *f;
+    struct sock_addr a;
+    int e = get_sock(fd, &f);
+    if (!e) e = get_sockaddr(addr, len, &a);
+    return e ? e : unix_bind(f, &a);
 }
 
-/* getsockname/getpeername: both ends of a socketpair are unnamed AF_UNIX sockets, whose address
-   is the family alone (Linux reports length 2, sizeof(sa_family_t)); at most *len bytes are copied */
-static i64 sys_getname(u64 fd, u64 addr, u64 len_addr) {
-    struct file *f = get_file(fd);
-    if (!f) return -EBADF;
-    if (f->vn->type != VN_SOCKET) return -ENOTSOCK;
-    if (!user_ok(len_addr, 4, true)) return -EFAULT;
-    int len = *(const int *)len_addr;
-    if (len < 0) return -EINVAL;
-    u16 family = AF_UNIX;
-    u64 n = MIN((u64)len, sizeof family);
-    if (n && !user_ok(addr, n, true)) return -EFAULT;
-    memcpy((void *)addr, &family, n);
-    *(int *)len_addr = (int)sizeof family;
+static i64 sys_connect(u64 fd, u64 addr, u64 len) {
+    struct file *f;
+    struct sock_addr a;
+    int e = get_sock(fd, &f);
+    if (!e) e = get_sockaddr(addr, len, &a);
+    return e ? e : unix_connect(f, &a);
+}
+
+static i64 sys_listen(u64 fd, u64 backlog) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    return e ? e : unix_listen(f, (int)backlog);
+}
+
+static i64 sys_shutdown(u64 fd, u64 how) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    return e ? e : unix_shutdown(f, (int)how);
+}
+
+/* accept/accept4: the new socket gets SOCK_NONBLOCK and SOCK_CLOEXEC from flags; addr (if given)
+   the client's address. With no free descriptor the call fails before taking a connection. */
+static i64 sys_accept4(u64 fd, u64 addr, u64 len_addr, u64 flags) {
+    if (flags & ~(u64)(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
+    struct file *f;
+    int e = get_sock(fd, &f);
+    if (e) return e;
+    int len = 0;
+    if (addr && (e = check_addr_out(addr, len_addr, &len))) return e;
+    int fd_free = install(f, 0, false);   /* is there a descriptor for it? */
+    if (fd_free < 0) return fd_free;
+    self()->fds[fd_free] = NULL;
+    struct file *nf;
+    struct sock_addr peer;
+    e = unix_accept(f, &nf, &peer);
+    if (e) return e;
+    if (flags & SOCK_NONBLOCK) nf->flags |= O_NONBLOCK;
+    int r = install(nf, 0, flags & SOCK_CLOEXEC);
+    if (r < 0) {
+        file_put(nf);
+        return r;
+    }
+    if (addr) put_addr(addr, len_addr, len, &peer);
+    return r;
+}
+
+/* sendto/recvfrom with the flags MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK and MSG_WAITALL (MSG_OOB:
+   EOPNOTSUPP). A stream socket takes no address (sendto with one: EISCONN when connected,
+   EOPNOTSUPP otherwise); recvfrom reports the sender's address (length 0 if unnamed). */
+static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrlen, bool send) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    if (e) return e;
+    int alen = 0;
+    bool want_addr = !send && addr && addrlen;
+    if (want_addr && (e = check_addr_out(addr, addrlen, &alen))) return e;
+    if (send && addr && (u32)addrlen > SOCKADDR_MAX) return -EINVAL;
+    if (!user_ok(buf, len, !send)) return -EFAULT;
+    if (send) return unix_send(f, (const void *)buf, len, (int)flags, addr && addrlen);
+    struct sock_addr from;
+    i64 r = unix_recv(f, (void *)buf, len, (int)flags, &from);
+    if (r >= 0 && want_addr) put_addr(addr, addrlen, alen, &from);
+    return r;
+}
+
+/* getsockname/getpeername: the bound name (a path, an abstract name), or for an unnamed socket the
+   family alone (length 2, as Linux); getpeername without a peer: ENOTCONN */
+static i64 sys_getname(u64 fd, u64 addr, u64 len_addr, bool peer) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    if (e) return e;
+    int len;
+    if ((e = check_addr_out(addr, len_addr, &len))) return e;
+    struct sock_addr a;
+    e = unix_getname(f, peer, &a);
+    if (e) return e;
+    put_addr(addr, len_addr, len, &a);
     return 0;
 }
 
@@ -1596,8 +1703,15 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_socketpair:    r = sys_socketpair(a, b, c, d); break;
     case SYS_sendto:        r = sys_sendrecv(a, b, c, d, e, g, true); break;
     case SYS_recvfrom:      r = sys_sendrecv(a, b, c, d, e, g, false); break;
-    case SYS_getsockname:   r = sys_getname(a, b, c); break;
-    case SYS_getpeername:   r = sys_getname(a, b, c); break;
+    case SYS_getsockname:   r = sys_getname(a, b, c, false); break;
+    case SYS_getpeername:   r = sys_getname(a, b, c, true); break;
+    case SYS_socket:        r = sys_socket(a, b, c); break;
+    case SYS_bind:          r = sys_bind(a, b, c); break;
+    case SYS_listen:        r = sys_listen(a, b); break;
+    case SYS_accept:        r = sys_accept4(a, b, c, 0); break;
+    case SYS_accept4:       r = sys_accept4(a, b, c, d); break;
+    case SYS_connect:       r = sys_connect(a, b, c); break;
+    case SYS_shutdown:      r = sys_shutdown(a, b); break;
     case SYS_preadv:        r = (i64)d < 0 ? -EINVAL : sys_prwv(a, b, c, (i64)d, 0, false); break;
     case SYS_pwritev:       r = (i64)d < 0 ? -EINVAL : sys_prwv(a, b, c, (i64)d, 0, true); break;
     case SYS_preadv2:       r = sys_prwv(a, b, c, (i64)d, g, false); break;

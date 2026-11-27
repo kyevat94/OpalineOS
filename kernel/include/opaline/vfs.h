@@ -219,9 +219,7 @@ int pipe_create(struct file **read_end, struct file **write_end);
 /* Opens a named pipe (a VN_FIFO, whose reference it takes over) as fifo(7) says: every opener shares
    one pipe; O_RDONLY waits for a writer, O_WRONLY for a reader (-ENXIO with O_NONBLOCK). */
 int fifo_open(struct vnode *node, u32 flags, struct file **out);
-/* socketpair(AF_UNIX, SOCK_STREAM) and send/recv on its ends (kernel/fs/pipe.c) */
-int socketpair_create(struct file **a, struct file **b);
-i64 socket_transfer(struct file *f, void *buf, u64 len, bool send, bool dontwait, bool nosignal);
+/* sockets: opaline/net.h */
 struct vnode *tty_vnode(void);
 void powercut_test(u64 cut_after);              /* kernel/fs/powercut.c */
 void tty_set_foreground(u64 sid, u64 pgid);    /* job control (stage SE1) */
