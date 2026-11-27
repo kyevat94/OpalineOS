@@ -2884,6 +2884,156 @@ static void test_unix_sockets(void) {
     unlink(path2);
 }
 
+static void test_unix_messages(void) {
+    printf("-- E7.5 AF_UNIX datagram and seqpacket sockets\n");
+    const char *pa = "/tmp/e75-dga", *pb = "/tmp/e75-dgb", *pc = "/tmp/e75-dgc", *ps = "/tmp/e75-seq";
+    unlink(pa);
+    unlink(pb);
+    unlink(pc);
+    unlink(ps);
+    struct sockaddr_un a, b, c, s, from;
+    socklen_t alen = unix_name(&a, pa), blen = unix_name(&b, pb), clen = unix_name(&c, pc), slen = unix_name(&s, ps);
+    socklen_t flen;
+    char buf[256];
+
+    /* datagrams between two bound sockets, and from an unnamed one */
+    int x = socket(AF_UNIX, SOCK_DGRAM, 0), y = socket(AF_UNIX, SOCK_DGRAM, 0), u = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(x >= 0 && y >= 0 && u >= 0 && bind(x, (struct sockaddr *)&a, alen) == 0 && bind(y, (struct sockaddr *)&b, blen) == 0,
+          "socket(AF_UNIX, SOCK_DGRAM) and bind");
+    CHECK(sendto(x, "hello", 5, 0, (struct sockaddr *)&b, blen) == 5, "sendto a bound datagram socket");
+    memset(&from, 0, sizeof from);
+    flen = sizeof from;
+    CHECK(recvfrom(y, buf, sizeof buf, 0, (struct sockaddr *)&from, &flen) == 5 && !memcmp(buf, "hello", 5) &&
+              flen == alen && !strcmp(from.sun_path, pa),
+          "recvfrom: the datagram and the sender's name");
+    memset(&from, 0, sizeof from);
+    flen = sizeof from;
+    CHECK(sendto(y, "back", 4, 0, (struct sockaddr *)&a, alen) == 4 &&
+              recvfrom(x, buf, sizeof buf, 0, (struct sockaddr *)&from, &flen) == 4 && !memcmp(buf, "back", 4) &&
+              flen == blen && !strcmp(from.sun_path, pb),
+          "and the other way");
+    flen = sizeof from;
+    CHECK(sendto(u, "u", 1, 0, (struct sockaddr *)&b, blen) == 1 &&
+              recvfrom(y, buf, sizeof buf, 0, (struct sockaddr *)&from, &flen) == 1 && flen == 0,
+          "from an unnamed socket: address length 0");
+    CHECK(sendto(x, "one", 3, 0, (struct sockaddr *)&b, blen) == 3 && sendto(x, "three", 5, 0, (struct sockaddr *)&b, blen) == 5 &&
+              recv(y, buf, sizeof buf, 0) == 3 && recv(y, buf + 3, sizeof buf - 3, 0) == 5 && !memcmp(buf, "onethree", 8),
+          "message boundaries are kept");
+    sendto(x, "truncated", 9, 0, (struct sockaddr *)&b, blen);
+    errno = 0;
+    CHECK(recv(y, buf, 4, 0) == 4 && !memcmp(buf, "trun", 4) && recv(y, buf, sizeof buf, MSG_DONTWAIT) == -1 && errno == EAGAIN,
+          "a short buffer takes the start, the rest is discarded");
+    sendto(x, "truncated", 9, 0, (struct sockaddr *)&b, blen);
+    CHECK(recv(y, buf, 4, MSG_TRUNC) == 9, "MSG_TRUNC: the datagram's real length");
+
+    int z = socket(AF_UNIX, SOCK_DGRAM, 0);
+    bind(z, (struct sockaddr *)&c, clen);
+    close(z);
+    errno = 0;
+    CHECK(sendto(x, "z", 1, 0, (struct sockaddr *)&c, clen) == -1 && errno == ECONNREFUSED, "sendto a name whose socket closed: ECONNREFUSED");
+    static char big[256 << 10];
+    errno = 0;
+    CHECK(sendto(x, big, sizeof big, 0, (struct sockaddr *)&b, blen) == -1 && errno == EMSGSIZE,
+          "a datagram bigger than the send buffer: EMSGSIZE");
+    errno = 0;
+    CHECK(send(u, "n", 1, 0) == -1 && errno == ENOTCONN, "send with no address and no peer: ENOTCONN");
+    int queued = 0;
+    for (int i = 0; i < 11; i++) queued += sendto(x, "q", 1, MSG_DONTWAIT, (struct sockaddr *)&b, blen) == 1;
+    errno = 0;
+    CHECK(queued == 11 && sendto(x, "q", 1, MSG_DONTWAIT, (struct sockaddr *)&b, blen) == -1 && errno == EAGAIN,
+          "11 datagrams queue, then MSG_DONTWAIT: EAGAIN (max_dgram_qlen 10)");
+    while (recv(y, buf, sizeof buf, MSG_DONTWAIT) > 0) {}
+
+    /* connected datagram sockets */
+    CHECK(connect(y, (struct sockaddr *)&a, alen) == 0, "connect a datagram socket");
+    errno = 0;
+    CHECK(sendto(u, "p", 1, 0, (struct sockaddr *)&b, blen) == -1 && errno == EPERM, "sendto a socket connected to another: EPERM");
+    CHECK(send(y, "c", 1, 0) == 1 && recv(x, buf, sizeof buf, 0) == 1 && buf[0] == 'c', "send on it goes to its peer");
+    struct sockaddr unspec = {.sa_family = AF_UNSPEC};
+    CHECK(connect(y, &unspec, sizeof unspec) == 0 && sendto(u, "p", 1, 0, (struct sockaddr *)&b, blen) == 1 &&
+              recv(y, buf, sizeof buf, 0) == 1,
+          "connect(AF_UNSPEC) disconnects it");
+    close(x);
+    close(y);
+    close(u);
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && send(sv[0], "ab", 2, 0) == 2 && send(sv[0], "c", 1, 0) == 1 &&
+              recv(sv[1], buf, sizeof buf, 0) == 2 && recv(sv[1], buf, sizeof buf, 0) == 1 && buf[0] == 'c',
+          "socketpair(SOCK_DGRAM): two messages");
+    close(sv[0]);
+    close(sv[1]);
+
+    /* seqpacket: a server and a client in another process */
+    int l = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    CHECK(l >= 0 && bind(l, (struct sockaddr *)&s, slen) == 0 && listen(l, 4) == 0, "socket(SOCK_SEQPACKET), bind and listen");
+    int lone = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    errno = 0;
+    CHECK(send(lone, "x", 1, MSG_NOSIGNAL) == -1 && errno == ENOTCONN, "send on an unconnected seqpacket socket: ENOTCONN");
+    close(lone);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int cfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+        char r[16];
+        int ok = connect(cfd, (struct sockaddr *)&s, slen) == 0 && send(cfd, "first", 5, 0) == 5 && send(cfd, "second", 6, 0) == 6 &&
+                 recv(cfd, r, sizeof r, 0) == 3 && !memcmp(r, "ack", 3);
+        close(cfd);
+        _exit(ok ? 0 : 1);
+    }
+    int sfd = accept(l, NULL, NULL);
+    char r1[16], r2[16];
+    ssize_t n1 = recv(sfd, r1, sizeof r1, 0), n2 = recv(sfd, r2, sizeof r2, 0);
+    CHECK(n1 == 5 && n2 == 6 && !memcmp(r1, "first", 5) && !memcmp(r2, "second", 6), "seqpacket: message boundaries are kept");
+    send(sfd, "ack", 3, 0);
+    int status = -1;
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "seqpacket: the client connected, sent, and got the reply");
+    CHECK(recv(sfd, r1, sizeof r1, 0) == 0, "seqpacket: end of file after the peer closed");
+    close(sfd);
+    close(l);
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0 && send(sv[0], "xyz", 3, 0) == 3 && send(sv[0], "w", 1, 0) == 1 &&
+              recv(sv[1], buf, 2, 0) == 2 && recv(sv[1], buf, sizeof buf, 0) == 1 && buf[0] == 'w',
+          "socketpair(SOCK_SEQPACKET): boundaries kept, a short read discards the rest");
+    close(sv[0]);
+    CHECK(recv(sv[1], buf, sizeof buf, 0) == 0, "  then end of file once the peer closed");
+    close(sv[1]);
+
+    /* a big stream transfer between processes */
+    enum { BIG = 1 << 20 };
+    char *out = malloc(BIG), *in = malloc(BIG);
+    for (long i = 0; i < BIG; i++) out[i] = (char)(i * 7 + (i >> 12));
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pid = fork();
+    if (pid == 0) {
+        close(sv[1]);
+        for (long off = 0; off < BIG;) {
+            ssize_t w = write(sv[0], out + off, (size_t)(BIG - off));
+            if (w <= 0) _exit(1);
+            off += w;
+        }
+        _exit(0);
+    }
+    close(sv[0]);
+    long got = 0;
+    ssize_t r;
+    while (got < BIG && (r = read(sv[1], in + got, (size_t)(BIG - got))) > 0) got += r;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    status = -1;
+    waitpid(pid, &status, 0);
+    long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000L;
+    CHECK(got == BIG && !memcmp(in, out, BIG) && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "a 1 MiB stream transfer between processes is byte-exact");
+    printf("  1 MiB over a stream socket: %ld us\n", us);
+    close(sv[1]);
+    free(out);
+    free(in);
+    unlink(pa);
+    unlink(pb);
+    unlink(pc);
+    unlink(ps);
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -2967,6 +3117,7 @@ int main(int argc, char **argv) {
     test_e75_syscalls();
     test_special_files();
     test_unix_sockets();
+    test_unix_messages();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

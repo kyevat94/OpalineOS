@@ -2,23 +2,29 @@
  * Copyright (C) 2026 The OpalineOS authors */
 /*
  * AF_UNIX sockets (unix(7)): socket, socketpair, bind (a path or an abstract name), listen, accept,
- * connect, shutdown, send/recv and poll, as Linux's net/unix/af_unix.c does them. SOCK_STREAM only
- * so far; SOCK_DGRAM and SOCK_SEQPACKET (their message queue), sendmsg/recvmsg with SCM_RIGHTS and
- * SCM_CREDENTIALS, and the socket options come next and slot in where the type is looked at.
+ * connect, shutdown, send/recv and poll, as Linux's net/unix/af_unix.c does them, for SOCK_STREAM,
+ * SOCK_DGRAM and SOCK_SEQPACKET. sendmsg/recvmsg with SCM_RIGHTS and SCM_CREDENTIALS, and the socket
+ * options come next.
  *
  * One struct usock per socket. An open socket's vnode holds one reference, a connected peer holds
  * one (s->peer), and a listener's backlog holds one for each connection not yet accepted (an
  * "embryo": the server side, made by connect() at once, with no vnode until accept() gives it one).
  * When a socket's vnode goes (usock_release, Linux's unix_release_sock), it leaves the bound-name
- * table, its peer can no longer send or receive (both directions shut down; ECONNRESET if data was
- * left unread or the connection was never accepted), the embryos on its backlog are released the
- * same way, and it drops its reference to the peer (the peer's reference to it goes when the peer
- * goes): no cycle is left.
+ * table, a stream or seqpacket peer can no longer send or receive (both directions shut down;
+ * ECONNRESET if data was left unread or the connection was never accepted), the embryos on its
+ * backlog are released the same way, and it drops its reference to the peer (the peer's reference
+ * to it goes when the peer goes): no cycle is left. A datagram socket connected to one that closed
+ * finds it closed at its next send (ECONNREFUSED) and is disconnected then.
+ *
+ * Every socket has one receive queue of messages (struct umsg, Linux's skbs on sk_receive_queue),
+ * whatever its type: a datagram or seqpacket send queues one message and a recv takes one; a stream
+ * send queues its bytes in messages of up to 32 KiB and a recv reads across them. A sender waits for
+ * room while the receiver's queue holds its sndbuf's worth of bytes (and a datagram sender, too,
+ * while a receiver not connected back to it holds more than max_dgram_qlen messages).
  *
  * Everything below is changed with interrupts off (one CPU), and user memory is only touched with
- * them on, through a kernel bounce buffer (as kernel/fs/pipe.c does): a user access may fault and
- * sleep. A stream socket's receive queue is a 4 KiB byte ring, with the pipe semantics socketpair
- * had: a write of up to 4 KiB goes whole (non-blocking: whole or -EAGAIN), a bigger one in pieces.
+ * them on: a message is filled before it is queued and emptied after it is taken off the queue
+ * (or through a bounce buffer for a stream read or a peek), as a user access may fault and sleep.
  */
 #include <opaline/cred.h>
 #include <opaline/errno.h>
@@ -30,7 +36,9 @@
 #include <opaline/string.h>
 #include <opaline/vfs.h>
 
-#define UNIX_RING 4096
+#define UNIX_SNDBUF 212992     /* SO_SNDBUF and SO_RCVBUF: Linux's net.core.wmem_default */
+#define UNIX_CHUNK 32768       /* a stream send queues messages of at most this, a recv copies as much */
+#define UNIX_DGRAM_QLEN 10     /* net.unix.max_dgram_qlen */
 
 #define RCV_SHUTDOWN 1
 #define SEND_SHUTDOWN 2
@@ -43,13 +51,26 @@ struct sock_cred {   /* what SO_PEERCRED reports: the process and its effective 
     u32 uid, gid;
 };
 
+/* A queued message: its data, and who sent it */
+struct umsg {
+    struct umsg *next;
+    u32 len;                     /* bytes of data */
+    u32 off;                     /* a stream message: the bytes recv has taken already */
+    u32 size;                    /* what it counts against the receiver's queue */
+    struct sock_addr from;       /* the sender's bound name (len 0: unnamed), as recvfrom reports it */
+    struct sock_cred cred;       /* the sender's process and real ids (SCM_CREDENTIALS) */
+    struct file **fds;           /* descriptors passed with it (SCM_RIGHTS; none yet) */
+    u32 nfds;
+    u8 data[];
+};
+
 struct usock {
-    int type;                    /* SOCK_STREAM */
+    int type;                    /* SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET */
     int state;                   /* US_*; bound or not is addr.len != 0 */
     int refs;
     struct usock *peer;          /* connected to (referenced); kept after the peer closes */
-    u8 *rx;                      /* receive queue: a byte ring for a stream socket */
-    u32 rx_head, rx_len;
+    struct umsg *q_head, *q_tail;   /* the receive queue */
+    u32 q_len, q_bytes;          /* its messages, and the sum of their sizes */
     u32 shutdown;                /* RCV_SHUTDOWN | SEND_SHUTDOWN */
     int so_error;                /* a pending error (ECONNRESET), reported once */
     struct usock *bl_head, *bl_tail, *bl_next;   /* listener: connections not yet accepted */
@@ -72,17 +93,56 @@ static u16 family_of(const struct sock_addr *a) { return (u16)(a->data[0] | a->d
 
 static struct usock *usock_new(int type) {
     struct usock *s = kcalloc(1, sizeof *s);
-    u8 *rx = kmalloc(UNIX_RING);
-    if (!s || !rx) {
-        kfree(s);
-        kfree(rx);
-        return NULL;
-    }
+    if (!s) return NULL;
     s->type = type;
     s->refs = 1;
-    s->rx = rx;
-    s->sndbuf = s->rcvbuf = UNIX_RING;
+    s->sndbuf = s->rcvbuf = UNIX_SNDBUF;
     return s;
+}
+
+/* A message of len bytes from s (the data still to be filled in), with s's name and credentials */
+static struct umsg *msg_new(const struct usock *s, u64 len) {
+    struct umsg *m = kmalloc(sizeof *m + len);
+    if (!m) return NULL;
+    const struct cred *cr = cred_current();
+    m->next = NULL;
+    m->len = (u32)len;
+    m->off = 0;
+    m->size = (u32)(sizeof *m + len);
+    m->from = s->addr;
+    m->cred = (struct sock_cred){.pid = thread_current()->process->pid, .uid = cr->uid, .gid = cr->gid};
+    m->fds = NULL;
+    m->nfds = 0;
+    return m;
+}
+
+/* Frees a list of messages (interrupts on: passed descriptors will be put here) */
+static void msg_free(struct umsg *m) {
+    while (m) {
+        struct umsg *n = m->next;
+        kfree(m);
+        m = n;
+    }
+}
+
+/* The receive queue (interrupts off) */
+static void q_push(struct usock *s, struct umsg *m) {
+    m->next = NULL;
+    if (s->q_tail) s->q_tail->next = m;
+    else s->q_head = m;
+    s->q_tail = m;
+    s->q_len++;
+    s->q_bytes += m->size;
+}
+
+static struct umsg *q_pop(struct usock *s) {
+    struct umsg *m = s->q_head;
+    s->q_head = m->next;
+    if (!s->q_head) s->q_tail = NULL;
+    s->q_len--;
+    s->q_bytes -= m->size;
+    m->next = NULL;
+    return m;
 }
 
 static void usock_put(struct usock *s) {
@@ -90,7 +150,7 @@ static void usock_put(struct usock *s) {
     bool last = --s->refs == 0;
     irq_restore(f);
     if (!last) return;
-    kfree(s->rx);
+    msg_free(s->q_head);
     kfree(s);
 }
 
@@ -140,8 +200,9 @@ static void usock_release(struct usock *s, bool embryo) {
     s->peer = NULL;
     s->bl_head = s->bl_tail = NULL;
     s->bl_len = 0;
-    bool unread = s->rx_len != 0;
-    s->rx_len = 0;
+    struct umsg *unread = s->q_head;
+    s->q_head = s->q_tail = NULL;
+    s->q_len = s->q_bytes = 0;
     s->state = US_CLOSED;
     s->shutdown = SHUTDOWN_MASK;
     if (peer && (s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET)) {
@@ -152,6 +213,7 @@ static void usock_release(struct usock *s, bool embryo) {
     waitqueue_wake_all(&s->wait);
     if (peer) waitqueue_wake_all(&peer->wait);
     vfs_poll_notify();
+    msg_free(unread);
     while (queue) {   /* connections never accepted: their clients see ECONNRESET */
         struct usock *e = queue;
         queue = e->bl_next;
@@ -164,15 +226,47 @@ static void usock_release(struct usock *s, bool embryo) {
 
 /* ---- the socket's vnode ---------------------------------------------------------- */
 
-/* A stream socket's receive ring. recv: as Linux's unix_stream_read_generic. Waits (unless
-   io_nonblock) until something can be read, then takes what is there, up to len; MSG_WAITALL waits
-   for all of len, MSG_PEEK leaves the data in the queue. End of file once the receive side is shut
-   down and the ring is empty; a pending error (ECONNRESET) is reported once before that. */
+/* unix_validate_addr: longer than the family, at most a sockaddr_un, and AF_UNIX */
+static int check_addr(const struct sock_addr *a) {
+    if (a->len <= 2 || a->len > UNIX_ADDR_MAX || family_of(a) != AF_UNIX) return -EINVAL;
+    return 0;
+}
+
+/* unix_find_other: the socket bound to the name a (already checked), referenced. A path must name
+   a socket inode the caller may write (-ENOENT, -EACCES...); another file, or one no socket is bound
+   to: -ECONNREFUSED; a socket of another type: -EPROTOTYPE. */
+static int find_other(const struct sock_addr *a, int type, struct usock **out) {
+    struct vnode *v = NULL;
+    if (a->data[2]) {
+        int err = vfs_lookup((const char *)a->data + 2, thread_current()->process->cwd, &v);
+        if (err) return err;
+        err = vfs_permission(v, MAY_WRITE);
+        if (!err && v->type != VN_SOCKET) err = -ECONNREFUSED;
+        if (err) {
+            vnode_put(v);
+            return err;
+        }
+    }
+    u64 fl = irq_save();
+    struct usock *o = v ? find_path(v) : find_abstract(a);
+    int err = !o ? -ECONNREFUSED : o->type != type ? -EPROTOTYPE : 0;
+    if (!err) o->refs++;
+    irq_restore(fl);
+    vnode_put(v);
+    *out = err ? NULL : o;
+    return err;
+}
+
+/* A stream recv: as Linux's unix_stream_read_generic. Waits (unless io_nonblock) until something
+   can be read, then takes what is queued, across messages, up to len; MSG_WAITALL waits for all of
+   len, MSG_PEEK leaves the data in the queue. End of file once the receive side is shut down and
+   the queue is empty; a pending error (ECONNRESET) is reported once before that. */
 static i64 stream_recv(struct usock *s, void *out, u64 len, int flags, struct sock_addr *from) {
     if (from) from->len = 0;
     bool peek = flags & MSG_PEEK, nb = thread_current()->io_nonblock;
     u64 target = (flags & MSG_WAITALL) && !peek ? len : 1;
-    u8 *bounce = len ? kmalloc(MIN(len, (u64)UNIX_RING)) : NULL;
+    u64 cap = MIN(len, (u64)UNIX_CHUNK);
+    u8 *bounce = len ? kmalloc(cap) : NULL;
     if (len && !bounce) return -ENOMEM;
     u64 done = 0;
     i64 err = 0;
@@ -183,7 +277,7 @@ static i64 stream_recv(struct usock *s, void *out, u64 len, int flags, struct so
             err = -EINVAL;
             break;
         }
-        while (s->rx_len == 0 && done < len) {
+        while (!s->q_head && done < len) {
             if (done >= target) break;
             if (s->so_error) {
                 err = -s->so_error;
@@ -200,14 +294,26 @@ static i64 stream_recv(struct usock *s, void *out, u64 len, int flags, struct so
                 break;
             }
         }
-        u64 got = err ? 0 : MIN(MIN(len - done, (u64)UNIX_RING), (u64)s->rx_len);
-        for (u64 i = 0; i < got; i++) bounce[i] = s->rx[(s->rx_head + i) % UNIX_RING];
-        if (got && !peek) {
-            s->rx_head = (u32)((s->rx_head + got) % UNIX_RING);
-            s->rx_len -= (u32)got;
+        u64 want = err ? 0 : MIN(len - done, cap), got = 0;
+        struct umsg *dead = NULL;
+        for (struct umsg *m = s->q_head; m && got < want;) {
+            u32 n = (u32)MIN((u64)(m->len - m->off), want - got);
+            memcpy(bounce + got, m->data + m->off, n);
+            got += n;
+            if (peek) {
+                m = m->next;
+                continue;
+            }
+            m->off += n;
+            if (m->off < m->len) break;
+            struct umsg *x = q_pop(s);   /* m, read to its end */
+            x->next = dead;
+            dead = x;
+            m = s->q_head;
         }
         if (got && from && !from->len && s->peer && s->peer->addr.len) *from = s->peer->addr;
         irq_restore(f);
+        msg_free(dead);
         if (!got) break;
         memcpy((u8 *)out + done, bounce, got);
         done += got;
@@ -221,17 +327,25 @@ static i64 stream_recv(struct usock *s, void *out, u64 len, int flags, struct so
     return done ? (i64)done : err;
 }
 
-/* send: into the peer's ring (unix_stream_sendmsg). -ENOTCONN without a peer, -EPIPE (and SIGPIPE
-   unless MSG_NOSIGNAL, if nothing was sent) once either side shut it down or the peer closed. */
+/* A stream send (unix_stream_sendmsg): into the peer's queue, in messages of up to 32 KiB, each
+   waiting (unless io_nonblock: -EAGAIN, or the bytes sent so far) while the peer holds sndbuf bytes.
+   -ENOTCONN without a peer, -EPIPE (and SIGPIPE unless MSG_NOSIGNAL, if nothing was sent) once
+   either side shut it down or the peer closed. */
 static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
     bool nb = thread_current()->io_nonblock;
-    u8 *bounce = kmalloc(MAX(MIN(len, (u64)UNIX_RING), (u64)1));
-    if (!bounce) return -ENOMEM;
     u64 done = 0;
     i64 err = 0;
     do {
-        u64 want = MIN(len - done, (u64)UNIX_RING);   /* small writes go in one piece */
-        memcpy(bounce, (const u8 *)in + done, want);
+        u64 want = MIN(len - done, (u64)UNIX_CHUNK);
+        struct umsg *m = NULL;
+        if (want) {   /* filled before it is queued */
+            m = msg_new(s, want);
+            if (!m) {
+                err = -ENOMEM;
+                break;
+            }
+            memcpy(m->data, (const u8 *)in + done, want);
+        }
         u64 f = irq_save();
         struct usock *o;
         for (;;) {
@@ -244,13 +358,8 @@ static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
                 err = -EPIPE;
                 break;
             }
-            u64 room = UNIX_RING - o->rx_len;
-            if (room >= want) break;
-            if (nb) {   /* a small write goes whole or not at all; a big one takes what fits */
-                if (len - done > UNIX_RING && room) {
-                    want = room;
-                    break;
-                }
+            if (!want || o->q_bytes < s->sndbuf) break;
+            if (nb) {
                 err = -EAGAIN;
                 break;
             }
@@ -261,26 +370,171 @@ static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
         }
         if (err) {
             irq_restore(f);
+            msg_free(m);
             struct thread *t = thread_current();
             if (err == -EPIPE && !done && !(flags & MSG_NOSIGNAL) && t->process->user) signal_send_thread(t, SIGPIPE);
             break;
         }
-        for (u64 i = 0; i < want; i++) o->rx[(o->rx_head + o->rx_len + i) % UNIX_RING] = bounce[i];
-        o->rx_len += (u32)want;
+        if (m) q_push(o, m);
         done += want;
         irq_restore(f);
         waitqueue_wake_all(&o->wait);
         vfs_poll_notify();
     } while (done < len);
-    kfree(bounce);
     return done ? (i64)done : err;
 }
 
-/* The type's send and receive (SOCK_DGRAM and SOCK_SEQPACKET slot in here) */
-static i64 sock_send(struct usock *s, const void *in, u64 len, int flags) { return stream_send(s, in, len, flags); }
+/* A datagram send (unix_dgram_sendmsg), and a seqpacket one (unix_seqpacket_sendmsg: a pending
+   error first, then -ENOTCONN unless connected; the address is ignored). One message, to `to` or
+   else the peer, in Linux's order of checks: the address (-EINVAL), the size (-EMSGSIZE), no
+   receiver (-ENOTCONN); then the receiver: closed (-ECONNREFUSED, and a datagram socket connected
+   to it is disconnected; seqpacket: -EPIPE), connected to another socket (-EPERM), its receive side
+   shut down (-EPIPE), its queue full (wait, or -EAGAIN). The socket's own SEND_SHUTDOWN is not
+   looked at, as in Linux. */
+static i64 dgram_send(struct usock *s, const void *in, u64 len, const struct sock_addr *to) {
+    if (s->type == SOCK_SEQPACKET) {
+        u64 f = irq_save();
+        int e = s->so_error;
+        s->so_error = 0;
+        if (!e && s->state != US_CONNECTED) e = ENOTCONN;
+        irq_restore(f);
+        if (e) return -e;
+        to = NULL;
+    } else if (to && check_addr(to)) return -EINVAL;
+    if (len > s->sndbuf - 32) return -EMSGSIZE;
+    struct usock *o = NULL;
+    if (to) {
+        int e = find_other(to, s->type, &o);
+        if (e) return e;
+    } else {
+        u64 f = irq_save();
+        o = s->peer;
+        if (o) o->refs++;
+        irq_restore(f);
+        if (!o) return -ENOTCONN;
+    }
+    struct umsg *m = msg_new(s, len);
+    if (!m) {
+        usock_put(o);
+        return -ENOMEM;
+    }
+    memcpy(m->data, in, len);
+    bool nb = thread_current()->io_nonblock;
+    struct usock *drop = NULL;   /* the peer reference a disconnect gives up */
+    i64 err = 0;
+    u64 f = irq_save();
+    for (;;) {
+        if (o->state == US_CLOSED) {
+            if (s->type == SOCK_SEQPACKET) err = -EPIPE;
+            else {
+                err = -ECONNREFUSED;
+                if (s->peer == o) {
+                    s->peer = NULL;
+                    s->state = US_UNCONNECTED;
+                    drop = o;
+                }
+            }
+            break;
+        }
+        if (o->peer && o->peer != s) {
+            err = -EPERM;
+            break;
+        }
+        if (o->shutdown & RCV_SHUTDOWN) {
+            err = -EPIPE;
+            break;
+        }
+        if (o->q_bytes < s->sndbuf && (o->peer == s || o->q_len <= UNIX_DGRAM_QLEN)) break;
+        if (nb) {
+            err = -EAGAIN;
+            break;
+        }
+        if (waitqueue_wait_intr(&o->wait) < 0) {
+            err = -EINTR;
+            break;
+        }
+    }
+    if (!err) {
+        q_push(o, m);
+        m = NULL;
+    }
+    irq_restore(f);
+    msg_free(m);
+    if (!err) {
+        waitqueue_wake_all(&o->wait);
+        vfs_poll_notify();
+    }
+    if (drop) usock_put(drop);
+    usock_put(o);
+    return err ? err : (i64)len;
+}
+
+/* A datagram or seqpacket recv (unix_dgram_recvmsg; seqpacket: -ENOTCONN unless connected): one
+   message, waiting for one unless io_nonblock. What does not fit in len is discarded (MSG_PEEK:
+   left in the queue); the result is the bytes copied, or with MSG_TRUNC the message's length. *from
+   gets the sender's bound name (len 0 if unnamed). End of file (0) with the receive side shut down
+   and the queue empty; a pending error is reported once before that. */
+static i64 dgram_recv(struct usock *s, void *out, u64 len, int flags, struct sock_addr *from) {
+    if (from) from->len = 0;
+    bool peek = flags & MSG_PEEK, nb = thread_current()->io_nonblock;
+    u8 *bounce = NULL;
+    if (peek && len) {
+        bounce = kmalloc(MIN(len, (u64)UNIX_SNDBUF));
+        if (!bounce) return -ENOMEM;
+    }
+    struct umsg *m = NULL;
+    u64 real = 0, n = 0;
+    i64 err = 0;
+    u64 f = irq_save();
+    for (;;) {
+        if (s->type == SOCK_SEQPACKET && s->state != US_CONNECTED) {
+            err = -ENOTCONN;
+            break;
+        }
+        if (s->q_head) break;
+        if (s->so_error) {
+            err = -s->so_error;
+            s->so_error = 0;
+            break;
+        }
+        if (s->shutdown & RCV_SHUTDOWN) break;
+        if (nb) {
+            err = -EAGAIN;
+            break;
+        }
+        if (waitqueue_wait_intr(&s->wait) < 0) {
+            err = -EINTR;
+            break;
+        }
+    }
+    if (!err && s->q_head) {
+        real = s->q_head->len;
+        n = MIN(len, real);
+        if (from) *from = s->q_head->from;
+        if (peek) memcpy(bounce, s->q_head->data, n);
+        else m = q_pop(s);
+    }
+    irq_restore(f);
+    if (!err) {
+        memcpy(out, m ? m->data : bounce, n);
+        if (m) {   /* room for the senders */
+            msg_free(m);
+            waitqueue_wake_all(&s->wait);
+            vfs_poll_notify();
+        }
+    }
+    kfree(bounce);
+    if (err) return err;
+    return (i64)((flags & MSG_TRUNC) ? real : n);
+}
+
+/* The type's send and receive. to: sendto()'s address (NULL: none). */
+static i64 sock_send(struct usock *s, const void *in, u64 len, int flags, const struct sock_addr *to) {
+    return s->type == SOCK_STREAM ? stream_send(s, in, len, flags) : dgram_send(s, in, len, to);
+}
 
 static i64 sock_recv(struct usock *s, void *out, u64 len, int flags, struct sock_addr *from) {
-    return stream_recv(s, out, len, flags, from);
+    return s->type == SOCK_STREAM ? stream_recv(s, out, len, flags, from) : dgram_recv(s, out, len, flags, from);
 }
 
 static i64 unix_vn_read(struct vnode *v, u64 off, void *out, u64 n) {
@@ -290,7 +544,7 @@ static i64 unix_vn_read(struct vnode *v, u64 off, void *out, u64 n) {
 
 static i64 unix_vn_write(struct vnode *v, u64 off, const void *in, u64 n) {
     (void)off;
-    return sock_send(v->priv, in, n, 0);
+    return sock_send(v->priv, in, n, 0, NULL);
 }
 
 static int unix_vn_stat(struct vnode *v, struct vnode_stat *st) {
@@ -301,9 +555,10 @@ static int unix_vn_stat(struct vnode *v, struct vnode_stat *st) {
     return 0;
 }
 
-/* unix_poll: a listener is readable with a connection pending; a stream socket that is not
-   connected reports POLLHUP; writable when the peer's ring is empty (a whole 4 KiB fits) or the
-   peer can no longer take data (the write fails at once). */
+/* unix_poll and unix_dgram_poll: a listener is readable with a connection pending; a stream or
+   seqpacket socket that is not connected reports POLLHUP; writable when a send would not wait: the
+   peer's queue has room (a datagram peer not connected back: at most max_dgram_qlen messages), or
+   the peer can no longer take data (the send fails at once), or there is no peer. */
 static u32 unix_vn_poll(struct vnode *v, u32 flags) {
     (void)flags;
     struct usock *s = v->priv;
@@ -315,10 +570,12 @@ static u32 unix_vn_poll(struct vnode *v, u32 flags) {
     if (s->state == US_LISTENING) {
         if (s->bl_len) m |= POLLIN;
     } else {
-        if (s->rx_len) m |= POLLIN;
-        if (s->state != US_CONNECTED) m |= POLLHUP;
+        if (s->q_head) m |= POLLIN;
+        if (s->type != SOCK_DGRAM && s->state != US_CONNECTED) m |= POLLHUP;
         struct usock *o = s->peer;
-        if (!o || o->state == US_CLOSED || (o->shutdown & RCV_SHUTDOWN) || o->rx_len == 0) m |= POLLOUT;
+        if (!o || o->state == US_CLOSED || (o->shutdown & RCV_SHUTDOWN) ||
+            (o->q_bytes < s->sndbuf && (s->type != SOCK_DGRAM || o->peer == s || o->q_len <= UNIX_DGRAM_QLEN)))
+            m |= POLLOUT;
     }
     irq_restore(f);
     return m;
@@ -362,14 +619,14 @@ static int unix_file(struct usock *s, struct file **out) {
 /* ---- the calls ------------------------------------------------------------------- */
 
 int unix_socket(int type, struct file **out) {
-    if (type != SOCK_STREAM) return -ESOCKTNOSUPPORT;   /* SOCK_DGRAM, SOCK_SEQPACKET: not yet */
+    if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET) return -ESOCKTNOSUPPORT;
     struct usock *s = usock_new(type);
     if (!s) return -ENOMEM;
     return unix_file(s, out);
 }
 
 int unix_socketpair(int type, struct file **a, struct file **b) {
-    if (type != SOCK_STREAM) return -ESOCKTNOSUPPORT;
+    if (type != SOCK_STREAM && type != SOCK_DGRAM && type != SOCK_SEQPACKET) return -ESOCKTNOSUPPORT;
     struct usock *x = usock_new(type), *y = usock_new(type);
     if (!x || !y) {
         if (x) usock_put(x);
@@ -391,12 +648,6 @@ int unix_socketpair(int type, struct file **a, struct file **b) {
     e = unix_file(x, a);
     if (e) file_put(*b);
     return e;
-}
-
-/* unix_validate_addr: longer than the family, at most a sockaddr_un, and AF_UNIX */
-static int check_addr(const struct sock_addr *a) {
-    if (a->len <= 2 || a->len > UNIX_ADDR_MAX || family_of(a) != AF_UNIX) return -EINVAL;
-    return 0;
 }
 
 /* bind(): a path makes a socket inode there (-EADDRINUSE if the path exists); sun_path ends at its
@@ -524,9 +775,40 @@ int unix_accept(struct file *f, struct file **out, struct sock_addr *peer) {
    file or one no socket is bound to: -ECONNREFUSED), an abstract name a bound socket. The listener's
    server-side socket is made now and queued on its backlog; with the backlog full, connect waits
    for room (interruptible), or fails with -EAGAIN if the socket is O_NONBLOCK. */
+/* connect() on a datagram socket (unix_dgram_connect): sets the default peer, which must not be
+   connected to another socket (-EPERM); AF_UNSPEC disconnects. */
+static int dgram_connect(struct usock *s, const struct sock_addr *a) {
+    struct usock *o = NULL, *old = NULL;
+    int err = 0;
+    if (a->len < 2) return -EINVAL;
+    if (family_of(a) != AF_UNSPEC) {
+        err = check_addr(a);
+        if (!err) err = find_other(a, s->type, &o);
+        if (err) return err;
+    }
+    u64 fl = irq_save();
+    if (!o) {
+        old = s->peer;
+        s->peer = NULL;
+        s->state = US_UNCONNECTED;
+    } else if (o->state == US_CLOSED) err = -ECONNREFUSED;
+    else if (o->peer && o->peer != s) err = -EPERM;
+    else {
+        old = s->peer;
+        s->peer = o;   /* takes over the reference */
+        o = NULL;
+        s->state = US_CONNECTED;
+    }
+    irq_restore(fl);
+    if (o) usock_put(o);
+    if (old) usock_put(old);
+    return err;
+}
+
 int unix_connect(struct file *f, const struct sock_addr *a) {
     struct usock *s = sock_of(f);
     if (!s) return -ENOTSOCK;
+    if (s->type == SOCK_DGRAM) return dgram_connect(s, a);
     int err = check_addr(a);
     if (err) return err;
     struct vnode *v = NULL;
@@ -636,15 +918,15 @@ int unix_getname(struct file *f, bool peer, struct sock_addr *out) {
     return t ? 0 : -ENOTCONN;
 }
 
-i64 unix_send(struct file *f, const void *buf, u64 len, int flags, bool has_addr) {
+i64 unix_send(struct file *f, const void *buf, u64 len, int flags, const struct sock_addr *to) {
     struct usock *s = sock_of(f);
     if (!s) return -ENOTSOCK;
     if (flags & MSG_OOB) return -EOPNOTSUPP;
-    if (has_addr) return s->state == US_CONNECTED ? -EISCONN : -EOPNOTSUPP;   /* a stream socket */
+    if (to && s->type == SOCK_STREAM) return s->state == US_CONNECTED ? -EISCONN : -EOPNOTSUPP;
     struct thread *t = thread_current();
     bool nb = t->io_nonblock;
     t->io_nonblock = (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
-    i64 r = sock_send(s, buf, len, flags);
+    i64 r = sock_send(s, buf, len, flags, to);
     t->io_nonblock = nb;
     return r;
 }

@@ -28,6 +28,7 @@
 
 #define MSG_OOB 0x1
 #define MSG_PEEK 0x2
+#define MSG_TRUNC 0x20
 #define MSG_DONTWAIT 0x40
 #define MSG_WAITALL 0x100
 #define MSG_NOSIGNAL 0x4000
@@ -62,9 +63,9 @@ int unix_accept(struct file *f, struct file **out, struct sock_addr *peer);
 int unix_connect(struct file *f, const struct sock_addr *a);
 int unix_shutdown(struct file *f, int how);
 int unix_getname(struct file *f, bool peer, struct sock_addr *out);
-/* send/recv with MSG_* flags; has_addr: sendto() named an address. *from (may be NULL) gets the
+/* send/recv with MSG_* flags; to: sendto()'s address (NULL: none). *from (may be NULL) gets the
    sender's address (len 0 if unnamed or nothing was received). */
-i64 unix_send(struct file *f, const void *buf, u64 len, int flags, bool has_addr);
+i64 unix_send(struct file *f, const void *buf, u64 len, int flags, const struct sock_addr *to);
 i64 unix_recv(struct file *f, void *buf, u64 len, int flags, struct sock_addr *from);
 
 #endif

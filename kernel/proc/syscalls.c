@@ -633,8 +633,8 @@ static i64 sys_accept4(u64 fd, u64 addr, u64 len_addr, u64 flags) {
     return r;
 }
 
-/* sendto/recvfrom with the flags MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK and MSG_WAITALL (MSG_OOB:
-   EOPNOTSUPP). A stream socket takes no address (sendto with one: EISCONN when connected,
+/* sendto/recvfrom with the flags MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC and MSG_WAITALL
+   (MSG_OOB: EOPNOTSUPP). A stream socket takes no address (sendto with one: EISCONN when connected,
    EOPNOTSUPP otherwise); recvfrom reports the sender's address (length 0 if unnamed). */
 static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrlen, bool send) {
     struct file *f;
@@ -643,10 +643,11 @@ static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrl
     int alen = 0;
     bool want_addr = !send && addr && addrlen;
     if (want_addr && (e = check_addr_out(addr, addrlen, &alen))) return e;
-    if (send && addr && (u32)addrlen > SOCKADDR_MAX) return -EINVAL;
-    if (!user_ok(buf, len, !send)) return -EFAULT;
-    if (send) return unix_send(f, (const void *)buf, len, (int)flags, addr && addrlen);
     struct sock_addr from;
+    bool to = send && addr && addrlen;
+    if (to && (e = get_sockaddr(addr, addrlen, &from))) return e;
+    if (!user_ok(buf, len, !send)) return -EFAULT;
+    if (send) return unix_send(f, (const void *)buf, len, (int)flags, to ? &from : NULL);
     i64 r = unix_recv(f, (void *)buf, len, (int)flags, &from);
     if (r >= 0 && want_addr) put_addr(addr, addrlen, alen, &from);
     return r;
