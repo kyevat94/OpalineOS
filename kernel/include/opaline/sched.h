@@ -95,6 +95,9 @@ struct process {
     /* interval timers (stage SE4, kernel/proc/itimer.c): kept across execve, not inherited by fork */
     struct itimer itimers[3];
     u32 membarrier;           /* MEMBARRIER_CMD_REGISTER_* done (stage E7.3): kept by fork, cleared by execve */
+    /* CPU time for times() (stage E7.5), in timer ticks: its own (counted by itimer_tick, user or
+       kernel mode) and that of the children it collected with wait */
+    u64 utime, stime, cutime, cstime;
     struct process *itimer_next;   /* list of processes whose ITIMER_REAL runs */
     struct process *all_next;
     struct process *reap_next;   /* temporary list while a parent ends */

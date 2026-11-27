@@ -56,6 +56,8 @@
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
+#include <sys/times.h>
+#include <sched.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -2396,6 +2398,150 @@ static void test_memory_performance(void) {
     free(buf);
 }
 
+/* ---- stage E7.5: system calls CPython's test suite found missing ---- */
+
+static void burn_cpu_ms(long ms) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    volatile unsigned long x = 0;
+    do {
+        for (int i = 0; i < 10000; i++) x += (unsigned long)i;
+        clock_gettime(CLOCK_MONOTONIC, &b);
+    } while ((b.tv_sec - a.tv_sec) * 1000L + (b.tv_nsec - a.tv_nsec) / 1000000L < ms);
+}
+
+static void test_e75_syscalls(void) {
+    printf("-- E7.5 system calls (execveat, times, waitid, sched_*, fadvise, fchmodat2)\n");
+    char *sargv[] = {(char *)self_path, "spawn-child", NULL};
+    char before[512], after[512];
+    CHECK(getcwd(before, sizeof before) != NULL, "getcwd before the fexecve test");
+
+    /* fexecve (execveat with AT_EMPTY_PATH) in a fork child that changed its directory: the child
+       runs the program, and the parent's directory stays (regrtest saw "cwd was modified" when the
+       fexecve failed and the child carried on running the tests) */
+    int fd = open(self_path, O_RDONLY | O_CLOEXEC);
+    int status = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        chdir("/");
+        fexecve(fd, sargv, environ);
+        _exit(42);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 9,
+          "fexecve (execveat AT_EMPTY_PATH) runs the open file");
+    CHECK(getcwd(after, sizeof after) && !strcmp(before, after), "the parent's directory is unchanged");
+    close(fd);
+
+    /* execveat with a directory descriptor and a relative name */
+    char dir[256];
+    snprintf(dir, sizeof dir, "%s", self_path);
+    char *slash = strrchr(dir, '/');
+    const char *base = slash ? slash + 1 : dir;
+    if (slash) *slash = 0;
+    int dfd = open(slash ? (dir[0] ? dir : "/") : ".", O_RDONLY | O_DIRECTORY);
+    pid = fork();
+    if (pid == 0) {
+        syscall(SYS_execveat, dfd, base, sargv, environ, 0);
+        _exit(42);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 9,
+          "execveat(dirfd, relative name) runs it");
+    close(dfd);
+    unlink("/tmp/e75-link");
+    symlink(self_path, "/tmp/e75-link");
+    errno = 0;
+    CHECK(syscall(SYS_execveat, AT_FDCWD, "/tmp/e75-link", sargv, environ, AT_SYMLINK_NOFOLLOW) == -1 && errno == ELOOP,
+          "execveat AT_SYMLINK_NOFOLLOW on a link: ELOOP");
+    errno = 0;
+    CHECK(syscall(SYS_execveat, AT_FDCWD, "/tmp/e75-link", sargv, environ, 0x8) == -1 && errno == EINVAL,
+          "execveat with an unknown flag: EINVAL");
+
+    /* times(): own CPU time, and a collected child's */
+    struct tms t0, t1;
+    clock_t c0 = times(&t0);
+    burn_cpu_ms(60);
+    clock_t c1 = times(&t1);
+    CHECK(c0 != (clock_t)-1 && c1 > c0 && (t1.tms_utime + t1.tms_stime) - (t0.tms_utime + t0.tms_stime) >= 3,
+          "times() counts the process's CPU time");
+    pid = fork();
+    if (pid == 0) {
+        burn_cpu_ms(60);
+        _exit(0);
+    }
+    waitpid(pid, &status, 0);
+    times(&t1);
+    CHECK(t1.tms_cutime + t1.tms_cstime - (t0.tms_cutime + t0.tms_cstime) >= 3, "times() counts a collected child's time");
+
+    /* waitid */
+    pid = fork();
+    if (pid == 0) _exit(5);
+    siginfo_t si;
+    memset(&si, 0xAA, sizeof si);
+    CHECK(waitid(P_PID, pid, &si, WEXITED | WNOWAIT) == 0 && si.si_signo == SIGCHLD && si.si_pid == pid &&
+              si.si_code == CLD_EXITED && si.si_status == 5 && si.si_uid == getuid(),
+          "waitid(P_PID, WEXITED|WNOWAIT) fills the siginfo");
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 5,
+          "after WNOWAIT the child is still waitable");
+    pid = fork();
+    if (pid == 0) {
+        for (;;) pause();
+    }
+    memset(&si, 0xAA, sizeof si);
+    CHECK(waitid(P_PID, pid, &si, WEXITED | WNOHANG) == 0 && si.si_pid == 0, "waitid WNOHANG with a running child: si_pid 0");
+    kill(pid, SIGKILL);
+    CHECK(waitid(P_ALL, 0, &si, WEXITED) == 0 && si.si_pid == pid && si.si_code == CLD_KILLED && si.si_status == SIGKILL,
+          "waitid(P_ALL): a killed child gives CLD_KILLED");
+    errno = 0;
+    CHECK(waitid(P_ALL, 0, &si, WNOHANG) == -1 && errno == EINVAL, "waitid without WEXITED/WSTOPPED/WCONTINUED: EINVAL");
+    errno = 0;
+    CHECK(waitid(P_ALL, 0, &si, WEXITED) == -1 && errno == ECHILD, "waitid with no children: ECHILD");
+
+    /* scheduling */
+    CHECK(sched_get_priority_max(SCHED_FIFO) == 99 && sched_get_priority_min(SCHED_FIFO) == 1 &&
+              sched_get_priority_max(SCHED_RR) == 99 && sched_get_priority_max(SCHED_OTHER) == 0 &&
+              sched_get_priority_min(SCHED_OTHER) == 0,
+          "sched_get_priority_max/min");
+    errno = 0;
+    CHECK(sched_get_priority_max(77) == -1 && errno == EINVAL, "sched_get_priority_max of an unknown policy: EINVAL");
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(0, &set);
+    CHECK(sched_setaffinity(0, sizeof set, &set) == 0, "sched_setaffinity to CPU 0");
+    CPU_ZERO(&set);
+    CPU_SET(5, &set);
+    errno = 0;
+    CHECK(sched_setaffinity(0, sizeof set, &set) == -1 && errno == EINVAL, "sched_setaffinity without CPU 0: EINVAL");
+
+    /* posix_fadvise */
+    fd = open("/tmp/e75-advise", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int pp[2];
+    pipe(pp);
+    CHECK(posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL) == 0, "posix_fadvise on a file");
+    CHECK(posix_fadvise(fd, 0, 0, 77) == EINVAL, "posix_fadvise with bad advice: EINVAL");
+    CHECK(posix_fadvise(pp[0], 0, 0, POSIX_FADV_NORMAL) == ESPIPE, "posix_fadvise on a pipe: ESPIPE");
+    CHECK(posix_fadvise(999, 0, 0, POSIX_FADV_NORMAL) == EBADF, "posix_fadvise on a bad descriptor: EBADF");
+    close(pp[0]);
+    close(pp[1]);
+    close(fd);
+
+    /* fchmodat2 (452) */
+    struct stat st;
+    CHECK(syscall(452, AT_FDCWD, "/tmp/e75-advise", 0600, AT_SYMLINK_NOFOLLOW) == 0 && stat("/tmp/e75-advise", &st) == 0 &&
+              (st.st_mode & 07777) == 0600,
+          "fchmodat2 AT_SYMLINK_NOFOLLOW on a file");
+    errno = 0;
+    CHECK(syscall(452, AT_FDCWD, "/tmp/e75-link", 0600, AT_SYMLINK_NOFOLLOW) == -1 && errno == EOPNOTSUPP,
+          "fchmodat2 AT_SYMLINK_NOFOLLOW on a link: EOPNOTSUPP");
+    errno = 0;
+    CHECK(syscall(452, AT_FDCWD, "/tmp/e75-advise", 0600, 0x2) == -1 && errno == EINVAL, "fchmodat2 with a bad flag: EINVAL");
+    fd = open("/tmp/e75-advise", O_RDONLY);
+    CHECK(syscall(452, fd, "", 0640, AT_EMPTY_PATH) == 0 && fstat(fd, &st) == 0 && (st.st_mode & 07777) == 0640,
+          "fchmodat2 AT_EMPTY_PATH on a descriptor");
+    close(fd);
+    unlink("/tmp/e75-advise");
+    unlink("/tmp/e75-link");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -2476,6 +2622,7 @@ int main(int argc, char **argv) {
     test_fs_wave2();
     test_memory_performance();
     test_statfs();
+    test_e75_syscalls();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

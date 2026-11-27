@@ -70,9 +70,13 @@ struct process *process_spawn_path(const char *path, const char *const *argv, st
 /* Waits for a process started by the kernel (parent NULL), frees it, returns its exit
    code (128 + signal if a signal killed it). */
 int process_wait(struct process *p);
-/* wait4() for user processes: waits for a child of `parent` (pid -1 = any, 0 = own group, < -1 = that
-   group). options: WNOHANG 1, WUNTRACED 2 (report stopped children), WCONTINUED 8. */
-i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options);
+/* wait4() and waitid() for user processes: waits for a child of `parent` (pid -1 = any, 0 = own group,
+   < -1 = that group). options: WNOHANG 1, WUNTRACED/WSTOPPED 2 (report stopped children), WAIT_EXITED
+   (report ended ones; wait4 always sets it), WCONTINUED 8, WAIT_NOWAIT (leave the child waitable).
+   *uid: the child's real user id. */
+#define WAIT_EXITED 4
+#define WAIT_NOWAIT 0x01000000
+i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options, u32 *uid);
 
 /* Job control: process groups, sessions, signals to a group. */
 i64 process_setpgid(u64 pid, u64 pgid);
@@ -94,8 +98,15 @@ NORETURN void process_exit(int code);
 NORETURN void thread_exit_user(int code);
 /* clone(), fork() and vfork(): returns the new thread id or -errno. */
 i64 process_clone(struct interrupt_frame *f, u64 flags, u64 stack, u64 parent_tid, u64 child_tid, u64 tls);
-/* execve() with the arguments already in kernel memory. 0 (the frame now starts the program) or -errno. */
-int process_execve(struct interrupt_frame *f, const char *path, const char *const *argv, const char *const *envp);
+/* execve() with the arguments already in kernel memory. 0 (the frame now starts the program) or -errno.
+   `at` (NULL for execve): execveat's directory for a relative path (NULL: the current one), the open
+   file to run instead of a path (AT_EMPTY_PATH), and AT_SYMLINK_NOFOLLOW (a link fails with -ELOOP). */
+struct exec_at {
+    struct vnode *dir, *file;
+    bool nofollow;
+};
+int process_execve(struct interrupt_frame *f, const char *path, const struct exec_at *at, const char *const *argv,
+                   const char *const *envp);
 
 struct process *process_by_pid(u64 pid);       /* NULL if none (or a zombie) */
 struct thread *thread_by_tid(u64 tid);

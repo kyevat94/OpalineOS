@@ -304,12 +304,22 @@ static int build_stack(struct mm *mm, const char *path, const char *const *argv,
  * `cred` comes in as the caller's and goes out as the program's: a set-user-id or
  * set-group-id file runs with its owner's (or group's) effective id.
  */
-static int exec_image(struct mm *mm, const char *path, struct vnode *cwd, const char *const *argv,
-                      const char *const *envp, struct cred *cred, u64 *entry, u64 *sp) {
+static int exec_image(struct mm *mm, const char *path, struct vnode *cwd, const struct exec_at *at,
+                      const char *const *argv, const char *const *envp, struct cred *cred, u64 *entry, u64 *sp) {
     /* one lookup: the file checked is the file loaded, even if the path changes meanwhile */
     struct vnode *v;
-    int err = vfs_lookup(path, cwd, &v);
+    int err = 0;
+    if (at && at->file) {   /* execveat(fd, "", AT_EMPTY_PATH): the open file itself */
+        v = at->file;
+        vnode_ref(v);
+    } else {
+        err = at && at->nofollow ? vfs_lookup_nofollow(path, cwd, &v) : vfs_lookup(path, cwd, &v);
+    }
     if (err < 0) return err;
+    if (v->type == VN_SYMLINK) {   /* execveat with AT_SYMLINK_NOFOLLOW named a link (as Linux) */
+        vnode_put(v);
+        return -ELOOP;
+    }
     struct vnode_stat st;
     err = v->ops->stat(v, &st);
     if (err == 0 && (st.mode & S_IFMT) != S_IFREG) err = -EACCES;
@@ -383,7 +393,7 @@ struct process *process_spawn_path(const char *path, const char *const *argv, st
         return NULL;
     }
     u64 entry, sp;
-    *error = exec_image(mm, path, parent ? parent->cwd : NULL, argv, NULL, &p->cred, &entry, &sp);
+    *error = exec_image(mm, path, parent ? parent->cwd : NULL, NULL, argv, NULL, &p->cred, &entry, &sp);
     if (*error < 0) {
         mm_put(mm);
         close_files(p);
@@ -411,7 +421,8 @@ struct process *process_spawn_path(const char *path, const char *const *argv, st
     return p;
 }
 
-int process_execve(struct interrupt_frame *f, const char *path, const char *const *argv, const char *const *envp) {
+int process_execve(struct interrupt_frame *f, const char *path, const struct exec_at *at, const char *const *argv,
+                   const char *const *envp) {
     struct thread *t = thread_current();
     struct process *p = t->process;
     if (p->exec_thread) return -EAGAIN;   /* another thread is already in execve */
@@ -419,7 +430,7 @@ int process_execve(struct interrupt_frame *f, const char *path, const char *cons
     if (!mm) return -ENOMEM;
     u64 entry, sp;
     struct cred cred = p->cred;
-    int err = exec_image(mm, path, p->cwd, argv, envp, &cred, &entry, &sp);
+    int err = exec_image(mm, path, at && at->dir ? at->dir : p->cwd, at, argv, envp, &cred, &entry, &sp);
     if (err < 0) {
         mm_put(mm);
         return err;
@@ -459,8 +470,10 @@ int process_execve(struct interrupt_frame *f, const char *path, const char *cons
     irq_restore(fl);
     mm_put(old);   /* a vfork parent may still use it */
 
-    set_name(p->name, sizeof p->name, base_name(path));
-    set_name(t->name, sizeof t->name, base_name(path));
+    if (!(at && at->file)) {   /* by descriptor: no name to take, the old one stays */
+        set_name(p->name, sizeof p->name, base_name(path));
+        set_name(t->name, sizeof t->name, base_name(path));
+    }
     p->membarrier = 0;   /* a new program starts unregistered */
     for (int i = 0; i < PROCESS_MAX_FDS; i++)
         if (p->fds[i] && (p->fd_flags[i] & 1)) {   /* FD_CLOEXEC */
@@ -693,7 +706,8 @@ static bool wait_matches(const struct process *c, const struct process *parent, 
     return true;
 }
 
-i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options) {
+i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options, u32 *uid) {
+    bool keep = options & WAIT_NOWAIT;   /* waitid's WNOWAIT: report, but leave it waitable */
     u64 f = irq_save();
     struct process *found;
     int report = 0;
@@ -705,15 +719,23 @@ i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options
             if (!wait_matches(c, parent, pid)) continue;
             any = true;
             if (c->state == PROCESS_ZOMBIE) {
+                if (!(options & WAIT_EXITED)) continue;
                 found = c;
-                c->parent = NULL;   /* collected: no other wait finds it */
+                if (keep) {
+                    report = 3;
+                    *status = wait_status(c);
+                } else {
+                    c->parent = NULL;   /* collected: no other wait finds it */
+                }
+                *uid = c->cred.uid;
                 break;
             }
             if ((c->report == 1 && (options & 2)) || (c->report == 2 && (options & 8))) {
                 found = c;          /* stopped (WUNTRACED) or continued (WCONTINUED): told once */
                 report = c->report;
                 *status = report == 1 ? 0x7F | (c->stop_sig << 8) : 0xFFFF;
-                c->report = 0;
+                *uid = c->cred.uid;
+                if (!keep) c->report = 0;
                 break;
             }
         }
@@ -736,6 +758,8 @@ i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options
     i64 r = (i64)found->pid;
     if (report) return r;
     *status = wait_status(found);
+    parent->cutime += found->utime + found->cutime;   /* times(): a collected child's CPU time */
+    parent->cstime += found->stime + found->cstime;
     process_put(found);
     sched_free_dead();
     return r;

@@ -160,6 +160,8 @@ void itimer_tick(u64 now, struct process *p, bool user_mode) {
         signal_send_process(r, SIGALRM);
     }
     if (!p || !p->user || p->state != PROCESS_ALIVE) return;
+    if (user_mode) p->utime++;
+    else p->stime++;
     count_tick(p, ITIMER_PROF);
     if (user_mode) count_tick(p, ITIMER_VIRTUAL);
 }

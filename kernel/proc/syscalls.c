@@ -55,6 +55,9 @@ enum {
     SYS_sendto = 44, SYS_recvfrom = 45, SYS_socketpair = 53,
     SYS_sendfile = 40, SYS_getsockname = 51, SYS_getpeername = 52, SYS_prctl = 157, SYS_preadv = 295,
     SYS_pwritev = 296, SYS_membarrier = 324, SYS_copy_file_range = 326, SYS_statfs = 137, SYS_fstatfs = 138, SYS_preadv2 = 327, SYS_pwritev2 = 328,
+    SYS_times = 100, SYS_mknod = 133, SYS_sched_get_priority_max = 146, SYS_sched_get_priority_min = 147,
+    SYS_sched_setaffinity = 203, SYS_fadvise64 = 221, SYS_waitid = 247, SYS_mknodat = 259, SYS_fallocate = 285,
+    SYS_execveat = 322, SYS_fchmodat2 = 452,
     SYS_opaline_spawn = 1000,   /* spawn(path, argv): starts a program, returns its pid */
 };
 
@@ -987,10 +990,36 @@ static int copy_vec(u64 addr, struct str_vec *v, const char ***out) {
     return 0;
 }
 
-static i64 run_program(struct interrupt_frame *f, u64 path_addr, u64 argv_addr, u64 envp_addr, bool spawn) {
+/* execve, execveat (dirfd + path; AT_EMPTY_PATH with "" runs the open file dirfd, AT_SYMLINK_NOFOLLOW
+   makes a final link fail with ELOOP) and opaline_spawn (path only) */
+static i64 run_program(struct interrupt_frame *f, i64 dirfd, u64 path_addr, u64 argv_addr, u64 envp_addr,
+                       u64 at_flags, bool spawn) {
+    if (at_flags & ~(u64)(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return -EINVAL;
     char path[PATH_MAX];
     int r = copy_string(path_addr, path, sizeof path);
     if (r < 0) return r;
+    struct exec_at at = {.nofollow = at_flags & AT_SYMLINK_NOFOLLOW};
+    if (!path[0]) {   /* "" names dirfd itself, with AT_EMPTY_PATH (else ENOENT, as for any empty path) */
+        if (!(at_flags & AT_EMPTY_PATH)) return -ENOENT;
+        struct file *df = get_file((u64)dirfd);
+        if (!df) return -EBADF;
+        at.file = df->vn;
+        /* AT_EXECFN, as Linux: /dev/fd/N */
+        static const char prefix[] = "/dev/fd/";
+        memcpy(path, prefix, sizeof prefix - 1);
+        char digits[24];
+        int n = 0;
+        u64 fdn = (u64)dirfd;
+        do digits[n++] = (char)('0' + fdn % 10); while ((fdn /= 10));
+        u64 at_pos = sizeof prefix - 1;
+        while (n) path[at_pos++] = digits[--n];
+        path[at_pos] = 0;
+    } else if (path[0] != '/' && (r = at_dir(dirfd, &at.dir)) < 0) {
+        return r;
+    }
+    /* referenced until the end: copying the arguments may sleep, and another thread may close dirfd */
+    if (at.file) vnode_ref(at.file);
+    if (at.dir) vnode_ref(at.dir);
     struct str_vec v = {kmalloc(ARGS_BYTES_MAX), 0, kmalloc((ARGV_MAX + 2) * sizeof(char *)), 0};
     i64 result = -ENOMEM;
     const char **argv = NULL, **envp = NULL;
@@ -1004,11 +1033,13 @@ static i64 run_program(struct interrupt_frame *f, u64 path_addr, u64 argv_addr, 
             struct process *child = process_spawn_path(path, argv, self(), (int)envp_addr & SPAWN_FOREGROUND, &err);
             result = child ? (i64)child->pid : err;
         } else {
-            result = process_execve(f, path, argv, envp);
+            result = process_execve(f, path, &at, argv, envp);
         }
     }
     kfree(v.buf);
     kfree(v.ptrs);
+    if (at.file) vnode_put(at.file);
+    if (at.dir) vnode_put(at.dir);
     return result;
 }
 
@@ -1016,9 +1047,99 @@ static i64 sys_wait4(i64 pid, u64 status_addr, u64 options) {
     if (status_addr && !user_ok(status_addr, 4, true)) return -EFAULT;
     int status = 0;
     if (options & ~(u64)(1 | 2 | 8 | 0x40000000 /* __WNOTHREAD */)) return -EINVAL;
-    i64 r = process_wait_child(self(), pid, &status, options);
+    u32 uid;
+    i64 r = process_wait_child(self(), pid, &status, options | WAIT_EXITED, &uid);
     if (r > 0 && status_addr) *(int *)status_addr = status;
     return r;
+}
+
+/* waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2 (id 0: the caller's group);
+   one of WEXITED 4, WSTOPPED 2, WCONTINUED 8 is needed; WNOHANG 1, WNOWAIT. The siginfo_t (128 bytes):
+   si_signo SIGCHLD, si_code CLD_*, si_pid, si_uid, si_status; all zero if WNOHANG found nothing.
+   rusage is filled with zeros (no resource accounting). */
+static i64 sys_waitid(u64 idtype, i64 id, u64 info, u64 options, u64 rusage) {
+    const u64 allowed = 1 | 2 | 4 | 8 | WAIT_NOWAIT | 0x20000000 /* __WALL */ | 0x40000000 /* __WNOTHREAD */ |
+                        0x80000000 /* __WCLONE */;
+    if ((options & ~allowed) || !(options & (2 | 4 | 8))) return -EINVAL;
+    i64 pid;
+    if (idtype == 0) pid = -1;
+    else if (idtype == 1) {
+        if (id <= 0) return -EINVAL;
+        pid = id;
+    } else if (idtype == 2) {
+        if (id < 0) return -EINVAL;
+        pid = id == 0 ? 0 : -id;
+    } else {
+        return -EINVAL;
+    }
+    if (info && !user_ok(info, 128, true)) return -EFAULT;
+    if (rusage && !user_ok(rusage, 144, true)) return -EFAULT;
+    int status = 0;
+    u32 uid = 0;
+    i64 r = process_wait_child(self(), pid, &status, options, &uid);
+    if (r < 0) return r;
+    if (rusage) memset((void *)rusage, 0, 144);
+    if (!info) return 0;
+    memset((void *)info, 0, 128);
+    if (r == 0) return 0;   /* WNOHANG and nothing to report */
+    int code, value;
+    if ((status & 0xFF) == 0x7F) code = 5, value = (status >> 8) & 0xFF;          /* CLD_STOPPED */
+    else if (status == 0xFFFF) code = 6, value = SIGCONT;                          /* CLD_CONTINUED */
+    else if (status & 0x7F) code = status & 0x80 ? 3 : 2, value = status & 0x7F;  /* CLD_DUMPED, CLD_KILLED */
+    else code = 1, value = (status >> 8) & 0xFF;                                   /* CLD_EXITED */
+    i32 *si = (i32 *)info;
+    si[0] = SIGCHLD;
+    si[2] = code;
+    si[4] = (i32)r;
+    si[5] = (i32)uid;
+    si[6] = value;
+    return 0;
+}
+
+/* times(): the CPU time of the process and of the children it collected, in clock ticks (100 per
+   second, the AT_CLKTCK given to programs); returns the ticks since boot */
+static i64 sys_times(u64 buf) {
+    struct process *p = self();
+    const u64 div = TIMER_HZ / 100;
+    if (buf) {
+        if (!user_ok(buf, 32, true)) return -EFAULT;
+        i64 *t = (i64 *)buf;
+        t[0] = (i64)(p->utime / div);
+        t[1] = (i64)(p->stime / div);
+        t[2] = (i64)(p->cutime / div);
+        t[3] = (i64)(p->cstime / div);
+    }
+    return (i64)(sched_ticks() / div);
+}
+
+/* sched_get_priority_max/min: SCHED_OTHER 0, BATCH 3, IDLE 5 and DEADLINE 6 have only priority 0;
+   SCHED_FIFO 1 and SCHED_RR 2 go from 1 to 99 (as Linux) */
+static i64 sys_sched_priority(u64 policy, bool max) {
+    switch (policy) {
+    case 0: case 3: case 5: case 6: return 0;
+    case 1: case 2: return max ? 99 : 1;
+    default: return -EINVAL;
+    }
+}
+
+/* sched_setaffinity: there is one CPU, so the mask must contain CPU 0 (Linux: EINVAL for a mask with
+   no online CPU); the process stays where it is */
+static i64 sys_sched_setaffinity(u64 pid, u64 len, u64 mask) {
+    if (pid && !thread_by_tid(pid)) return -ESRCH;
+    if (len == 0) return -EINVAL;
+    if (!user_ok(mask, 1, false)) return -EFAULT;
+    return *(const u8 *)mask & 1 ? 0 : -EINVAL;
+}
+
+/* fadvise64(fd, offset, len, advice): a hint, so nothing to do once it is valid (POSIX_FADV_NORMAL 0 ..
+   NOREUSE 5); ESPIPE on a pipe, as Linux */
+static i64 sys_fadvise64(u64 fd, i64 offset, i64 len, u64 advice) {
+    (void)offset;
+    struct file *f = get_file(fd);
+    if (!f) return -EBADF;
+    if (f->vn->type == VN_PIPE) return -ESPIPE;
+    if (len < 0 || advice > 5) return -EINVAL;
+    return 0;
 }
 
 static bool may_signal(struct process *p);
@@ -1252,10 +1373,17 @@ static i64 sys_attr(i64 dirfd, u64 path_addr, u64 flags, int op, u64 a, u64 b, u
         char path[PATH_MAX];
         r = copy_string(path_addr, path, sizeof path);
         if (r < 0) return r;
-        struct vnode *dir = NULL;
-        if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
-        r = nofollow ? vfs_lookup_nofollow(path, dir, &v) : vfs_lookup(path, dir, &v);
-        if (r < 0) return r;
+        if (!path[0] && (flags & AT_EMPTY_PATH)) {   /* "" with AT_EMPTY_PATH: dirfd itself */
+            struct file *f = dirfd == AT_FDCWD ? NULL : get_file((u64)dirfd);
+            if (dirfd != AT_FDCWD && !f) return -EBADF;
+            v = f ? f->vn : self()->cwd;
+            vnode_ref(v);
+        } else {
+            struct vnode *dir = NULL;
+            if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
+            r = nofollow ? vfs_lookup_nofollow(path, dir, &v) : vfs_lookup(path, dir, &v);
+            if (r < 0) return r;
+        }
     }
     if (op == 'm' && v->type == VN_SYMLINK) {   /* a link has no mode of its own (as Linux) */
         vnode_put(v);
@@ -1471,7 +1599,10 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_unlinkat:      r = path_call((i64)a, b, c & AT_REMOVEDIR ? 1 : 2, 0); break;
     case SYS_chmod:         r = sys_attr(AT_FDCWD, a, 0, 'm', b, 0, 0); break;
     case SYS_fchmod:        r = sys_attr((i64)a, 0, AT_EMPTY_PATH, 'm', b, 0, 0); break;
-    case SYS_fchmodat:      r = sys_attr((i64)a, b, d, 'm', c, 0, 0); break;
+    case SYS_fchmodat:      r = sys_attr((i64)a, b, 0, 'm', c, 0, 0); break;   /* no flags argument */
+    case SYS_fchmodat2:     /* Linux 6.6: AT_SYMLINK_NOFOLLOW (a link itself: EOPNOTSUPP) and AT_EMPTY_PATH */
+        r = d & ~(u64)(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) ? -EINVAL : sys_attr((i64)a, b, d, 'm', c, 0, 0);
+        break;
     case SYS_chown:         r = sys_attr(AT_FDCWD, a, 0, 'o', 0, b, c); break;
     case SYS_lchown:        r = sys_attr(AT_FDCWD, a, AT_SYMLINK_NOFOLLOW, 'o', 0, b, c); break;
     case SYS_fchown:        r = sys_attr((i64)a, 0, AT_EMPTY_PATH, 'o', 0, b, c); break;
@@ -1484,6 +1615,7 @@ int syscall_dispatch(struct interrupt_frame *f) {
         break;
     }
     case SYS_getdents64:    r = sys_getdents64(a, b, c); break;
+    case SYS_fadvise64:     r = sys_fadvise64(a, (i64)b, (i64)c, d); break;
     /* memory */
     case SYS_mmap:          r = sys_mmap(a, b, c, d, (i64)e, g); break;
     case SYS_munmap:        r = mm_unmap(p->mm, a, b); break;
@@ -1496,11 +1628,14 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_clone:         r = process_clone(f, a, b, c, d, e); break;
     case SYS_fork:          r = process_clone(f, SIGCHLD, 0, 0, 0, 0); break;
     case SYS_vfork:         r = process_clone(f, 0x4000 | 0x100 | SIGCHLD, 0, 0, 0, 0); break;
-    case SYS_execve:        r = run_program(f, a, b, c, false); break;
-    case SYS_opaline_spawn: r = run_program(f, a, b, c, true); break;   /* c: SPAWN_* flags */
+    case SYS_execve:        r = run_program(f, AT_FDCWD, a, b, c, 0, false); break;
+    case SYS_execveat:      r = run_program(f, (i64)a, b, c, d, e, false); break;
+    case SYS_opaline_spawn: r = run_program(f, AT_FDCWD, a, b, c, 0, true); break;   /* c: SPAWN_* flags */
     case SYS_exit:          thread_exit_user((int)(a & 0xFF));
     case SYS_exit_group:    process_exit((int)(a & 0xFF));
     case SYS_wait4:         r = sys_wait4((i64)a, b, c); break;
+    case SYS_waitid:        r = sys_waitid(a, (i64)b, c, d, e); break;
+    case SYS_times:         r = sys_times(a); break;
     case SYS_getpid:        r = (i64)p->pid; break;
     case SYS_getppid:       r = p->parent ? (i64)p->parent->pid : 0; break;
     case SYS_gettid:        r = (i64)t->tid; break;
@@ -1511,6 +1646,9 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_membarrier:    r = sys_membarrier(a, b); break;
     case SYS_futex:         r = sys_futex(a, b, c, d, e, g); break;
     case SYS_sched_yield:   thread_yield(); r = 0; break;
+    case SYS_sched_get_priority_max: r = sys_sched_priority(a, true); break;
+    case SYS_sched_get_priority_min: r = sys_sched_priority(a, false); break;
+    case SYS_sched_setaffinity: r = sys_sched_setaffinity(a, b, c); break;
     case SYS_sched_getaffinity:
         r = c && b >= 8 && user_ok(c, 8, true) ? (*(u64 *)c = 1, 8) : -EINVAL;   /* one CPU */
         break;
