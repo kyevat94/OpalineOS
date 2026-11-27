@@ -475,9 +475,9 @@ def sqlite_file_survives_reopen():
 
 def _ffi():
     """_ctypes (the C half of ctypes, on libffi) plus the few definitions of Lib/ctypes/__init__.py
-    the ctypes checks use. The ctypes package itself is not installed while python3 is static: its
-    import runs PyDLL(None), which needs dlopen (stage E7.4). Structure and Union need it too (their
-    layout is computed by ctypes._layout), so they are not checked yet."""
+    the ctypes checks below use, so that they run in python3-static too: there the ctypes package
+    cannot be imported (its import runs PyDLL(None), which needs dlopen). The package itself, with
+    Structure and Union, is checked further down with the dynamic python3."""
     import types
     import _ctypes as C
 
@@ -580,6 +580,217 @@ def ctypes_callbacks():
     assert via(cb, 5, 1.0) == 11.0 and calls[-1] == (5, 1.0)
 
 
+# ---- dlopen: the ctypes package, a third-party-style C extension (stage E7.4) ----
+
+# checks that only the dynamic python3 can pass: python3-static lists them as skipped, with the reason
+SKIPPED = []
+NO_DLOPEN = ("python3-static cannot dlopen (musl's static dlopen() always fails), so neither "
+             "CDLL(None) nor a .so module can be loaded there")
+
+
+def dynamic_only(reason):
+    def register(fn):
+        if KIND == "static":
+            SKIPPED.append((fn.__name__, reason))
+            return fn
+        return check(fn)
+    return register
+
+
+@check
+def ctypes_package_import():
+    if KIND == "static":
+        try:
+            import ctypes  # noqa: F401
+        except OSError as e:          # pythonapi = PyDLL(None) in ctypes/__init__.py
+            print(f"smoke: import ctypes in python3-static: OSError: {e} (expected)")
+            return
+        raise AssertionError("import ctypes worked without dlopen")
+    import ctypes
+    import ctypes.util
+    assert ctypes.__file__ == "/system/lib/python3.14/ctypes/__init__.py", ctypes.__file__
+    # dl_iterate_phdr: the loaded libraries
+    assert any(p.endswith("/libpython3.14.so") for p in ctypes.util.dllist()), ctypes.util.dllist()
+
+
+@dynamic_only(NO_DLOPEN)
+def ctypes_libc_through_cdll_none():
+    import ctypes
+    libc = ctypes.CDLL(None)          # dlopen(NULL): the program and its libraries, libc among them
+    buf = ctypes.create_string_buffer(64)
+    libc.snprintf.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p]   # then "...": variadic
+    n = libc.snprintf(buf, len(buf), b"%s-%d-%.2f-%c-%lld", b"opaline", ctypes.c_int(42), ctypes.c_double(2.5),
+                      ctypes.c_int(ord("x")), ctypes.c_longlong(-2 ** 40))
+    assert buf.value == b"opaline-42-2.50-x-%d" % -2 ** 40 and n == len(buf.value), (buf.value, n)
+    libc.strlen.argtypes, libc.strlen.restype = [ctypes.c_char_p], ctypes.c_size_t
+    assert libc.strlen(b"opaline") == 7 and libc.strlen(buf) == n
+    values = [5, -1, 9, 3, 0, 7, -12]
+    arr = (ctypes.c_int * len(values))(*values)
+    Compare = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
+    calls = []
+
+    def compare(a, b):
+        calls.append(1)
+        return (a[0] > b[0]) - (a[0] < b[0])
+    libc.qsort.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, Compare]
+    libc.qsort.restype = None
+    libc.qsort(arr, len(arr), ctypes.sizeof(ctypes.c_int), Compare(compare))
+    assert list(arr) == sorted(values) and calls, list(arr)
+
+
+@dynamic_only(NO_DLOPEN)
+def ctypes_pythonapi():
+    import ctypes
+    api = ctypes.pythonapi            # libpython3.14.so's functions, through dlopen(NULL)
+    api.PyLong_FromLong.argtypes, api.PyLong_FromLong.restype = [ctypes.c_long], ctypes.py_object
+    assert api.PyLong_FromLong(-123456789) == -123456789
+    api.PyUnicode_FromString.argtypes, api.PyUnicode_FromString.restype = [ctypes.c_char_p], ctypes.py_object
+    assert api.PyUnicode_FromString("opaline é".encode()) == "opaline é"
+    api.Py_GetVersion.restype = ctypes.c_char_p
+    assert api.Py_GetVersion().startswith(b"3.14.7"), api.Py_GetVersion()
+
+
+@dynamic_only(NO_DLOPEN)
+def ctypes_structures_unions_bitfields():
+    from ctypes import (Structure, Union, c_char, c_int, c_double, c_float, c_uint, c_uint8, c_uint32,
+                        sizeof, alignment)
+
+    class Point(Structure):
+        _fields_ = [("x", c_int), ("y", c_int)]
+
+    class Rect(Structure):
+        _fields_ = [("tag", c_char), ("tl", Point), ("br", Point), ("area", c_double)]
+    assert (sizeof(Point), alignment(Point)) == (8, 4)
+    assert (sizeof(Rect), alignment(Rect)) == (32, 8)
+    assert (Rect.tag.offset, Rect.tl.offset, Rect.br.offset, Rect.area.offset) == (0, 4, 12, 24)
+    r = Rect(b"r", Point(1, 2), Point(4, 6), 12.0)
+    r.br.y = 7                         # nested: writes into r's own memory
+    assert (r.tl.x, r.br.y, bytes(r)[12:20]) == (1, 7, (4).to_bytes(4, "little") + (7).to_bytes(4, "little"))
+
+    class Word(Union):
+        _fields_ = [("i", c_uint32), ("f", c_float), ("b", c_uint8 * 4)]
+    w = Word()
+    w.f = 1.0
+    assert sizeof(Word) == 4 and w.i == 0x3F800000 and list(w.b) == [0, 0, 0x80, 0x3F]
+
+    class Flags(Structure):
+        _fields_ = [("a", c_uint, 3), ("b", c_uint, 5), ("c", c_uint, 24)]
+    f = Flags(5, 17, 0xABCDEF)
+    assert sizeof(Flags) == 4 and int.from_bytes(bytes(f), "little") == 5 | 17 << 3 | 0xABCDEF << 8
+    f.a = 9                            # 3 bits: 9 & 7
+    assert (f.a, f.b, f.c) == (1, 17, 0xABCDEF)
+
+
+@dynamic_only(NO_DLOPEN)
+def ctypes_structures_by_value():
+    import ctypes
+    from ctypes import Structure, c_int, c_long, c_longlong, c_double
+
+    class Point(Structure):            # 8 bytes: in one register
+        _fields_ = [("x", c_int), ("y", c_int)]
+
+    class Box(Structure):              # 40 bytes: in memory
+        _fields_ = [("lo", Point), ("hi", Point), ("weight", c_double), ("id", c_longlong), ("n", c_longlong)]
+    PointFn = ctypes.CFUNCTYPE(c_long, Point, c_int)
+    cb = PointFn(lambda p, k: (p.x * 1000 + p.y) * k)
+    assert cb(Point(3, -4), 2) == 5992
+    via = PointFn(ctypes.cast(cb, ctypes.c_void_p).value)    # the closure as a plain function pointer
+    assert via(Point(-1, 5), 3) == -2985
+    BoxFn = ctypes.CFUNCTYPE(c_double, Box)
+    box = BoxFn(lambda b: (b.hi.x - b.lo.x) * (b.hi.y - b.lo.y) * b.weight + b.id + b.n)
+    assert BoxFn(ctypes.cast(box, ctypes.c_void_p).value)(Box(Point(1, 1), Point(4, 3), 0.5, 100, 7)) == 110.0
+    # returned by value: by C functions (a Python callback cannot return a Structure: ctypes'
+    # callbacks.c only accepts result types with a setfunc, so CFUNCTYPE(Point, ...) raises TypeError)
+    libc = ctypes.CDLL(None)
+
+    class div_t(Structure):            # 8 bytes, returned in rax
+        _fields_ = [("quot", c_int), ("rem", c_int)]
+
+    class lldiv_t(Structure):          # 16 bytes, returned in rax:rdx
+        _fields_ = [("quot", c_longlong), ("rem", c_longlong)]
+    libc.div.argtypes, libc.div.restype = [c_int, c_int], div_t
+    libc.lldiv.argtypes, libc.lldiv.restype = [c_longlong, c_longlong], lldiv_t
+    d, ld = libc.div(-7, 2), libc.lldiv(10 ** 15 + 7, 1000)
+    assert (d.quot, d.rem, ld.quot, ld.rem) == (-3, -1, 10 ** 12, 7)
+    try:
+        ctypes.CFUNCTYPE(Point, c_int)(lambda k: Point(k, k))
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("a callback returning a Structure was accepted")
+
+
+@dynamic_only(NO_DLOPEN)
+def ctypes_util_find_library():
+    import ctypes
+    import ctypes.util
+    # ldconfig, gcc/cc and ld are tried and are absent: no name rather than an error
+    name = ctypes.util.find_library("c")
+    assert name is None or ctypes.CDLL(name).strlen(b"abc") == 3, name
+    print(f"smoke: ctypes.util.find_library('c') = {name!r}")
+
+
+@check
+def headers_and_site_packages():
+    import os
+    import site
+    import sysconfig
+    include = "/system/include/python3.14"
+    assert sysconfig.get_paths()["include"] == sysconfig.get_config_var("INCLUDEPY") == include
+    for header in ("Python.h", "pyconfig.h", "cpython/object.h", "internal/pycore_object.h"):
+        assert os.path.isfile(f"{include}/{header}"), header
+    packages = "/system/lib/python3.14/site-packages"
+    assert sysconfig.get_paths()["platlib"] == packages
+    assert packages in site.getsitepackages() and packages in sys.path, (site.getsitepackages(), sys.path)
+
+
+@dynamic_only(NO_DLOPEN)
+def c_extension_from_site_packages():
+    import platform
+    import _opalinetest as m          # tests/python/ext/_opalinetest.c, built against the installed headers
+    assert m.__file__ == f"/system/lib/python3.14/site-packages/_opalinetest{SUFFIX}", m.__file__
+    assert m.add(2, 40) == 42 and m.add(-2 ** 62, -2 ** 62) == -2 ** 63
+    assert m.ANSWER == 42 and m.BUILT_WITH == platform.python_version() == "3.14.7"
+    for call, error in ((lambda: m.fail(), ValueError), (lambda: m.add(2 ** 62, 2 ** 62), OverflowError),
+                        (lambda: m.add("1", 2), TypeError)):
+        try:
+            call()
+        except error:
+            pass
+        else:
+            raise AssertionError(f"{error.__name__} not raised")
+
+
+@check
+def statvfs_root():
+    import os
+    st = os.statvfs("/")
+    assert st.f_bsize == 4096 and st.f_namemax == 255, st
+    assert st.f_blocks > st.f_bfree > 0 and st.f_bavail <= st.f_bfree, st
+    fd = os.open("/system/bin/python3", os.O_RDONLY)
+    try:
+        assert os.fstatvfs(fd).f_blocks == st.f_blocks
+    finally:
+        os.close(fd)
+
+
+@dynamic_only("measured once, by the run of the dynamic python3")
+def startup_time():
+    import subprocess
+    import time
+    medians = {}
+    for exe in ("/system/bin/python3", "/system/bin/python3-static"):
+        times = []
+        for _ in range(5):
+            start = time.perf_counter()
+            subprocess.run([exe, "-c", "pass"], check=True)
+            times.append(time.perf_counter() - start)
+        medians[exe] = sorted(times)[2]
+    print("smoke: startup, median of 5 `-c pass`: "
+          + ", ".join(f"{exe} {t * 1000:.0f} ms" for exe, t in medians.items()))
+    assert all(t < 10 for t in medians.values()), medians
+
+
 def main():
     failures = 0
     for fn in CHECKS:
@@ -590,6 +801,8 @@ def main():
             print(f"SMOKE FAIL {fn.__name__}: {type(e).__name__}: {e}")
             traceback.print_exc(limit=4, file=sys.stdout)
     sys.stdout.flush()
+    for name, reason in SKIPPED:
+        print(f"smoke: skipped {name}: {reason}")
     print(f"smoke: {sys.executable} ({KIND}), {len(CHECKS)} checks")
     if failures:
         print(f"smoke: {failures} of {len(CHECKS)} checks failed")

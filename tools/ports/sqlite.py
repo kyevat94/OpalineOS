@@ -38,7 +38,7 @@ OPTIONS = [
     "-DSQLITE_THREADSAFE=1",            # serialized: Python's sqlite3 may share a connection between threads
     "-DSQLITE_ENABLE_FTS5",             # full-text search
     "-DSQLITE_ENABLE_MATH_FUNCTIONS",   # sqrt(), sin(), ... in SQL
-    "-DSQLITE_OMIT_LOAD_EXTENSION",     # no dlopen yet (stage E7.4)
+    "-DSQLITE_OMIT_LOAD_EXTENSION",     # no loadable extensions: none is ported, python3-static cannot dlopen
     "-DSQLITE_DQS=0",                   # "x" is always an identifier, never a string literal
     # what configure detects on Linux/musl (all in musl and the kernel):
     "-DHAVE_NANOSLEEP=1", "-DHAVE_USLEEP=1",   # sub-second sleeps: without them busy waits sleep whole seconds

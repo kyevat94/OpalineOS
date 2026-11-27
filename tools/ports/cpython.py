@@ -76,14 +76,17 @@ MODULE_FLAGS = {
 # static libraries of tools/ports linked before libc.a
 PORT_LIBS = ["libz.a", "libsqlite3.a", "libffi.a"]
 
-CFLAGS = [
-    "--target=x86_64-unknown-linux-musl", "-std=c11", "-O2", "-g0", "-nostdinc",
-    "-isystem", os.path.join(SYSROOT, "include"), "-fPIC", "-fno-semantic-interposition",
-    "-fno-strict-aliasing", "-fwrapv", "-ffunction-sections", "-fdata-sections", "-w",
-    "-Werror=implicit-function-declaration",
-    # clang's own headers (cpuid.h, immintrin.h) after musl's, which take precedence
+# the C headers of the target: musl's, then clang's own (cpuid.h, immintrin.h), which musl's take precedence over
+SYSTEM_INCLUDES = [
+    "-nostdinc", "-isystem", os.path.join(SYSROOT, "include"),
     "-idirafter", os.path.join(subprocess.run([os.path.join(LLVM, "clang.exe"), "-print-resource-dir"],
                                               capture_output=True, text=True).stdout.strip(), "include"),
+]
+CFLAGS = [
+    "--target=x86_64-unknown-linux-musl", "-std=c11", "-O2", "-g0", *SYSTEM_INCLUDES,
+    "-fPIC", "-fno-semantic-interposition",
+    "-fno-strict-aliasing", "-fwrapv", "-ffunction-sections", "-fdata-sections", "-w",
+    "-Werror=implicit-function-declaration",
 ]
 
 # pyconfig.h answers that are not "does musl have this header/function" (configure on x86-64 Linux/musl)
@@ -113,14 +116,18 @@ VALUES = {
     # extension modules are .so files loaded with dlopen (Python/dynload_shlib.c) and the interpreter
     # is libpython3.14.so; python3-static is linked from the same objects (stage E7.4)
     "HAVE_DYNAMIC_LOADING": "1", "HAVE_DLOPEN": "1", "Py_ENABLE_SHARED": "1",
+    # getpath reports libpython's path (dladdr(&Py_Initialize)) as sys._getpath's "library"; musl's
+    # static dladdr() finds nothing, so python3-static has None there, as a non-shared build would
+    "HAVE_DLADDR": "1",
     # deliberately off: no mimalloc (pymalloc instead), no
     # epoll/ptys in the kernel yet, no perf trampoline, no stdatomic.h (clang's builtins are used)
     "WITH_MIMALLOC": None, "HAVE_EPOLL": None, "HAVE_EPOLL_CREATE1": None,
     "HAVE_DEV_PTMX": None, "HAVE_DEV_PTC": None, "PY_HAVE_PERF_TRAMPOLINE": None, "HAVE_STD_ATOMIC": None,
-    "HAVE_EXECINFO_H": None, "HAVE_BACKTRACE": None, "HAVE_DLADDR": None, "HAVE_DLADDR1": None,
+    "HAVE_EXECINFO_H": None, "HAVE_BACKTRACE": None, "HAVE_DLADDR1": None,
     "HAVE_LINK_H": None, "HAVE_GETRANDOM_SYSCALL": None, "_PYTHONFRAMEWORK": "\"\"",
     "HAVE_LARGEFILE_SUPPORT": None, "Py_GIL_DISABLED": None,
-    # zlib has inflateCopy; SQLite has sqlite3_serialize; its extension loading stays off (not ported)
+    # zlib has inflateCopy; SQLite has sqlite3_serialize; its extension loading stays off
+    # (tools/ports/sqlite.py: SQLITE_OMIT_LOAD_EXTENSION)
     "HAVE_ZLIB_COPY": "1", "PY_SQLITE_ENABLE_LOAD_EXTENSION": None,
     # libffi 3.8 has all three (so _ctypes uses ffi_closure_alloc, not Modules/_ctypes/malloc_closure.c)
     "HAVE_FFI_PREP_CIF_VAR": "1", "HAVE_FFI_PREP_CLOSURE_LOC": "1", "HAVE_FFI_CLOSURE_ALLOC": "1",
@@ -432,11 +439,10 @@ def build():
 # ---- the standard library ------------------------------------------------------------------
 
 # Parts of Lib/ that are not installed: the test suite (stage E7.5 adds what it needs), the Tk GUI
-# (no Tcl/Tk), ctypes (its C half, _ctypes, is built in, but the package cannot be imported by a
-# static python3: ctypes/__init__.py runs `pythonapi = PyDLL(None)`, and musl's static dlopen()
-# always fails, so `import ctypes` would raise OSError rather than ImportError; it is installed
-# when python3 can dlopen, stage E7.4), ensurepip (bundled wheels) and the Windows launchers of venv.
-LIB_EXCLUDE = {"test", "idlelib", "tkinter", "turtledemo", "turtle.py", "ctypes", "ensurepip",
+# (no Tcl/Tk), ensurepip (bundled wheels) and the Windows launchers of venv. ctypes is installed (stage
+# E7.4): python3 has dlopen; in python3-static `import ctypes` raises OSError, as ctypes/__init__.py
+# runs `pythonapi = PyDLL(None)` and musl's static dlopen() always fails.
+LIB_EXCLUDE = {"test", "idlelib", "tkinter", "turtledemo", "turtle.py", "ensurepip",
                "__pycache__", os.path.join("venv", "scripts", "nt")}
 LIB_DEST = os.path.join(OUT, "lib", f"python{SHORT}")
 
@@ -465,6 +471,20 @@ def install_stdlib():
     if not ok:
         sys.exit("ERROR: compiling the standard library failed")
     write(stamp, stamp_text)
+
+
+# The C API headers, installed as `make install` does: Include/ (with cpython/ and internal/) plus
+# the generated pyconfig.h, in {PREFIX}/include/python3.14 (sysconfig's INCLUDEPY); C extensions
+# are compiled against them (tools/build.py build_test_extension).
+INCLUDE_DEST = os.path.join(OUT, "include", f"python{SHORT}")
+
+
+def install_headers():
+    import shutil
+    if os.path.isdir(INCLUDE_DEST):
+        shutil.rmtree(INCLUDE_DEST)
+    shutil.copytree(os.path.join(SRC, "Include"), INCLUDE_DEST, ignore=shutil.ignore_patterns("*.d", "*.rst"))
+    shutil.copyfile(os.path.join(GEN, "pyconfig.h"), os.path.join(INCLUDE_DEST, "pyconfig.h"))
 
 
 # sysconfig (Lib/sysconfig/__init__.py) imports _sysconfigdata_{abiflags}_{platform}_{multiarch} from the
@@ -517,4 +537,5 @@ def gen_sysconfigdata():
 if __name__ == "__main__":
     build()
     install_stdlib()
+    install_headers()
     gen_sysconfigdata()

@@ -12,17 +12,19 @@ Outputs (in build/):
                     and libffi as static libraries (tools/ports/zlib.py, sqlite.py, libffi.py;
                     downloaded once)
     cpython/        python3 (dynamic, on musl), libpython3.14.so, lib-dynload/ (the extension modules),
-                    python3-static and lib/python3.14, the standard library with .pyc files
-                    (tools/ports/cpython.py; downloaded once)
+                    python3-static, lib/python3.14 (the standard library with .pyc files) and
+                    include/python3.14 (the C API headers) (tools/ports/cpython.py; downloaded once)
+    python-ext/     the objects of the C extensions of tests/python/ext
     programs/*      system programs on musl: programs/<name>/*.c becomes <name> (static; the
                     shell is programs/sh)
     posix/*         C programs built against musl: tests/posix/<name>.c becomes <name> (dynamic,
                     through /lib/ld-musl-x86_64.so.1) and <name>-static
     root/           the tree copied into the EFS3 root partition: rootfs/ plus the programs
                     (/apps/<name>, the shell as /system/bin/sh, the C library as /lib/...,
-                    Python as /system/bin/python3[-static], /system/lib/libpython3.14.so and
-                    /system/lib/python3.14, tests/python/ as
-                    /system/tests/python)
+                    Python as /system/bin/python3[-static], /system/lib/libpython3.14.so,
+                    /system/lib/python3.14 and /system/include/python3.14, tests/python/ as
+                    /system/tests/python and its C extensions in
+                    /system/lib/python3.14/site-packages)
     KERNEL.ELF      the kernel
     opaline.img     raw GPT disk image (512 MiB) with the EFI System Partition
     opaline.vmdk    VirtualBox descriptor pointing at opaline.img (rewritten only when the size changes)
@@ -54,6 +56,7 @@ PROGRAMS_BUILD = os.path.join(BUILD, "programs")
 POSIX_SRC = os.path.join(ROOT, "tests", "posix")
 POSIX_BUILD = os.path.join(BUILD, "posix")
 PYTHON_TESTS_SRC = os.path.join(ROOT, "tests", "python")
+PYTHON_EXT_BUILD = os.path.join(BUILD, "python-ext")
 SYSROOT = os.path.join(BUILD, "sysroot")
 LDSO = "/lib/ld-musl-x86_64.so.1"
 
@@ -267,8 +270,44 @@ def make_root_tree(programs, posix_programs=(), musl_programs=()):
     shutil.copytree(cpython.LIB_DEST, pylib, ignore=shutil.ignore_patterns(".installed"))
     shutil.copyfile(cpython.LIBPYTHON, os.path.join(ROOT_TREE, "system", "lib", cpython.LIBPYTHON_NAME))
     shutil.copytree(cpython.DYNLOAD, os.path.join(pylib, "lib-dynload"), dirs_exist_ok=True)
+    shutil.copytree(cpython.INCLUDE_DEST, os.path.join(ROOT_TREE, "system", "include", "python" + cpython.SHORT))
     # the Python tests run inside OpalineOS (tools/vm.py python_test)
-    shutil.copytree(PYTHON_TESTS_SRC, os.path.join(ROOT_TREE, "system", "tests", "python"))
+    shutil.copytree(PYTHON_TESTS_SRC, os.path.join(ROOT_TREE, "system", "tests", "python"),
+                    ignore=shutil.ignore_patterns("ext"))
+    build_test_extension(os.path.join(PYTHON_TESTS_SRC, "ext", "_opalinetest.c"))
+
+
+def in_root(path):
+    """The build/root copy of an OpalineOS path (/system/... -> build/root/system/...)."""
+    return os.path.join(ROOT_TREE, *path.strip("/").split("/"))
+
+
+def build_test_extension(src):
+    """Compiles a C extension the way an sdist is built on OpalineOS (setuptools' build_ext):
+    with the compiler and flags of the installed _sysconfigdata (CC, CFLAGS, CCSHARED, LDSHARED,
+    EXT_SUFFIX), against the installed headers (INCLUDEPY) and libpython (LIBDIR, LDLIBRARY) of
+    build/root only, into site-packages. Cross-compiling from Windows adds only what the target has
+    by default: its C headers (cpython.SYSTEM_INCLUDES), ld.lld and the C library of build/sysroot."""
+    pylib = in_root(f"/system/lib/python{cpython.SHORT}")
+    data = {}
+    with open(os.path.join(pylib, cpython.SYSCONFIGDATA + ".py"), encoding="utf-8") as f:
+        exec(f.read(), data)
+    cv = data["build_time_vars"]
+
+    def command(var):   # "clang --target=... -shared" -> [path of clang.exe, "--target=...", "-shared"]
+        words = cv[var].split()
+        return [tool(words[0], LLVM_DIRS)] + words[1:]
+    name = os.path.basename(src)[:-2]
+    obj = os.path.join(PYTHON_EXT_BUILD, name + ".o")
+    out = os.path.join(pylib, "site-packages", name + cv["EXT_SUFFIX"])   # site.getsitepackages()
+    os.makedirs(PYTHON_EXT_BUILD, exist_ok=True)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    run(command("CC") + cv["CFLAGS"].split() + cv["CCSHARED"].split() + cpython.SYSTEM_INCLUDES +
+        ["-I", in_root(cv["INCLUDEPY"]), "-c", src, "-o", obj], quiet=True)
+    libpython = re.fullmatch(r"lib(.+)\.so", cv["LDLIBRARY"]).group(1)
+    run(command("LDSHARED") + ["-fuse-ld=lld", "-nostdlib", "-Wl,-z,defs", obj,
+                               "-L", in_root(cv["LIBDIR"]), "-l" + libpython,
+                               "-L", os.path.join(SYSROOT, "lib"), "-lc", "-o", out], quiet=True)
 
 
 def build_kernel():
@@ -368,6 +407,7 @@ def main():
     print("[3/6] Python (CPython)", flush=True)
     cpython.build()
     cpython.install_stdlib()
+    cpython.install_headers()
     cpython.gen_sysconfigdata()
     print("[4/6] user programs", flush=True)
     programs = build_user()
