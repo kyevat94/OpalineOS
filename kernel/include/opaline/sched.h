@@ -94,6 +94,7 @@ struct process {
     u64 sigpending;           /* sent to the process, taken by any thread that does not block it */
     /* interval timers (stage SE4, kernel/proc/itimer.c): kept across execve, not inherited by fork */
     struct itimer itimers[3];
+    u32 membarrier;           /* MEMBARRIER_CMD_REGISTER_* done (stage E7.3): kept by fork, cleared by execve */
     struct process *itimer_next;   /* list of processes whose ITIMER_REAL runs */
     struct process *all_next;
     struct process *reap_next;   /* temporary list while a parent ends */

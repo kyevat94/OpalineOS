@@ -161,6 +161,7 @@ static struct process *process_new(const char *name, struct process *parent) {
         p->pgid = parent->pgid;
         p->sid = parent->sid;
         p->ctty = parent->ctty;
+        p->membarrier = parent->membarrier;   /* fork keeps the registrations (they belong to the mm in Linux) */
     } else {
         p->umask = 022;   /* root, as the kernel itself */
         /* started by the kernel: leads a new session that owns the terminal, in the foreground */
@@ -460,6 +461,7 @@ int process_execve(struct interrupt_frame *f, const char *path, const char *cons
 
     set_name(p->name, sizeof p->name, base_name(path));
     set_name(t->name, sizeof t->name, base_name(path));
+    p->membarrier = 0;   /* a new program starts unregistered */
     for (int i = 0; i < PROCESS_MAX_FDS; i++)
         if (p->fds[i] && (p->fd_flags[i] & 1)) {   /* FD_CLOEXEC */
             file_put(p->fds[i]);

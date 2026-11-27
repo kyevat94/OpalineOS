@@ -40,17 +40,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/membarrier.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/select.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <grp.h>
@@ -985,6 +989,186 @@ static void test_socketpair(void) {
     close(sv[0]);
     errno = 0;
     CHECK(socketpair(AF_INET, SOCK_STREAM, 0, sv) == -1 && errno == EAFNOSUPPORT, "AF_INET: EAFNOSUPPORT");
+}
+
+/* E7.3: what CPython calls at startup and in shutil: prctl names, socket names, sendfile,
+   copy_file_range; and the calls musl makes by itself (membarrier, pwritev2 for pwrite) */
+static void *name_thread(void *arg) {
+    char *out = arg;
+    int ok = prctl(PR_SET_NAME, (unsigned long)"a-thread-name-longer-than-15", 0UL, 0UL, 0UL) == 0;
+    ok &= prctl(PR_GET_NAME, (unsigned long)out, 0UL, 0UL, 0UL) == 0;
+    ok &= pthread_setname_np(pthread_self(), "worker") == 0;
+    char again[16] = {0};
+    ok &= pthread_getname_np(pthread_self(), again, sizeof again) == 0 && !strcmp(again, "worker");
+    errno = 0;
+    ok &= prctl(9999, 0UL, 0UL, 0UL, 0UL) == -1 && errno == EINVAL;
+    return (void *)(intptr_t)ok;
+}
+
+static char e73_buf[100000];
+
+static int fill_file(const char *path, int size) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    for (int i = 0; i < size; i++) e73_buf[i] = (char)('a' + i % 23);
+    if (write(fd, e73_buf, (size_t)size) != size) return -1;
+    lseek(fd, 0, SEEK_SET);
+    return fd;
+}
+
+static int same_bytes(int fd, int file_off, int size) {   /* fd's start holds bytes file_off.. of fill_file */
+    if (pread(fd, e73_buf, (size_t)size, 0) != size) return 0;
+    for (int i = 0; i < size; i++)
+        if (e73_buf[i] != (char)('a' + (file_off + i) % 23)) return 0;
+    return 1;
+}
+
+static void test_e73_syscalls(void) {
+    printf("prctl, getsockname, sendfile, copy_file_range, pwritev2, membarrier:\n");
+    pthread_t th;
+    char got[16] = {0};
+    void *ok = NULL;
+    pthread_create(&th, NULL, name_thread, got);
+    pthread_join(th, &ok);
+    CHECK(ok && !strcmp(got, "a-thread-name-l"), "PR_SET_NAME keeps 15 bytes, PR_GET_NAME, pthread_[gs]etname_np, others EINVAL");
+
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    struct sockaddr_storage ss;
+    memset(&ss, 0x55, sizeof ss);
+    socklen_t len = sizeof ss;
+    int good = getsockname(sv[0], (struct sockaddr *)&ss, &len) == 0 && len == 2 && ss.ss_family == AF_UNIX;
+    memset(&ss, 0x55, sizeof ss);
+    len = 1;
+    good &= getpeername(sv[1], (struct sockaddr *)&ss, &len) == 0 && len == 2 && ((unsigned char *)&ss)[1] == 0x55;
+    CHECK(good, "getsockname/getpeername: unnamed AF_UNIX, length 2, at most len bytes copied");
+    errno = 0;
+    len = sizeof ss;
+    good = getsockname(1000, (struct sockaddr *)&ss, &len) == -1 && errno == EBADF;
+    errno = 0;
+    good &= getpeername(0, (struct sockaddr *)&ss, &len) == -1 && errno == ENOTSOCK;
+    errno = 0;
+    len = (socklen_t)-1;
+    good &= getsockname(sv[0], (struct sockaddr *)&ss, &len) == -1 && errno == EINVAL;
+    CHECK(good, "getsockname/getpeername: EBADF, ENOTSOCK, EINVAL for a negative length");
+
+    /* sendfile: 100000 bytes cross the 64 KiB bounce buffer */
+    int in = fill_file("/tmp/e73-in", 100000);
+    int out = open("/tmp/e73-out", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    CHECK(sendfile(out, in, NULL, 200000) == 100000 && lseek(in, 0, SEEK_CUR) == 100000 &&
+          lseek(out, 0, SEEK_CUR) == 100000 && same_bytes(out, 0, 100000),
+          "sendfile with no offset: copies to the end, advances both file offsets");
+    off_t off = 10;
+    ftruncate(out, 0);
+    lseek(out, 0, SEEK_SET);
+    lseek(in, 5, SEEK_SET);
+    CHECK(sendfile(out, in, &off, 50) == 50 && off == 60 && lseek(in, 0, SEEK_CUR) == 5 && same_bytes(out, 10, 50),
+          "sendfile with an offset: updates it, leaves the file offset");
+    int p[2];
+    pipe(p);
+    off = 0;
+    char pbuf[8] = {0};
+    CHECK(sendfile(p[1], in, &off, 4) == 4 && read(p[0], pbuf, 8) == 4 && !memcmp(pbuf, "abcd", 4), "sendfile into a pipe");
+    int wonly = open("/tmp/e73-in", O_WRONLY), app = open("/tmp/e73-out", O_WRONLY | O_APPEND);
+    errno = 0;
+    good = sendfile(out, wonly, NULL, 1) == -1 && errno == EBADF;
+    errno = 0;
+    good &= sendfile(out, p[0], NULL, 1) == -1 && errno == EINVAL;
+    errno = 0;
+    good &= sendfile(app, in, NULL, 1) == -1 && errno == EINVAL;
+    off = -1;
+    errno = 0;
+    good &= sendfile(out, in, &off, 1) == -1 && errno == EINVAL;
+    CHECK(good, "sendfile: EBADF (write-only input), EINVAL (pipe input, O_APPEND output, negative offset)");
+
+    /* copy_file_range */
+    ftruncate(out, 0);
+    lseek(out, 0, SEEK_SET);
+    lseek(in, 0, SEEK_SET);
+    CHECK(copy_file_range(in, NULL, out, NULL, 1 << 27, 0) == 100000 && lseek(in, 0, SEEK_CUR) == 100000 &&
+          lseek(out, 0, SEEK_CUR) == 100000 && same_bytes(out, 0, 100000) &&
+          copy_file_range(in, NULL, out, NULL, 10, 0) == 0,
+          "copy_file_range with no offsets: whole file, both offsets advance, 0 at the end");
+    off_t oi = 100, oo = 3;
+    lseek(in, 7, SEEK_SET);
+    lseek(out, 9, SEEK_SET);
+    CHECK(copy_file_range(in, &oi, out, &oo, 20, 0) == 20 && oi == 120 && oo == 23 && lseek(in, 0, SEEK_CUR) == 7 &&
+          lseek(out, 0, SEEK_CUR) == 9 && pread(out, pbuf, 1, 3) == 1 && pbuf[0] == (char)('a' + 100 % 23),
+          "copy_file_range with offsets: updates them, leaves the file offsets");
+    int dir = open("/tmp", O_RDONLY | O_DIRECTORY);
+    errno = 0;
+    good = copy_file_range(in, NULL, out, NULL, 1, 1) == -1 && errno == EINVAL;
+    errno = 0;
+    good &= copy_file_range(dir, NULL, out, NULL, 1, 0) == -1 && errno == EISDIR;
+    errno = 0;
+    good &= copy_file_range(p[0], NULL, out, NULL, 1, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    good &= copy_file_range(in, NULL, app, NULL, 1, 0) == -1 && errno == EBADF;
+    errno = 0;
+    good &= copy_file_range(wonly, NULL, out, NULL, 1, 0) == -1 && errno == EBADF;
+    oi = 0, oo = 10;
+    errno = 0;
+    good &= copy_file_range(in, &oi, in, &oo, 20, 0) == -1 && errno == EINVAL;
+    CHECK(good, "copy_file_range: EINVAL (flags, pipe, overlap), EISDIR, EBADF (O_APPEND, write-only input)");
+    close(dir);
+    close(wonly);
+
+    /* pwritev2/preadv2 (musl's pwrite uses pwritev2 with RWF_NOAPPEND) and preadv/pwritev */
+    char a[4] = "AB", b[4] = "CDE", r1[4] = {0}, r2[4] = {0};
+    struct iovec wv[2] = {{a, 2}, {b, 3}}, rv[2] = {{r1, 2}, {r2, 3}};
+    ftruncate(out, 0);
+    lseek(out, 0, SEEK_SET);
+    CHECK(syscall(SYS_pwritev2, out, wv, 2, 4L, 0L, 0) == 5 && lseek(out, 0, SEEK_CUR) == 0 &&
+          syscall(SYS_preadv2, out, rv, 2, 4L, 0L, 0) == 5 && !memcmp(r1, "AB", 2) && !memcmp(r2, "CDE", 3),
+          "pwritev2/preadv2 at an offset, file offset unchanged");
+    memset(r1, 0, 4);
+    lseek(out, 7, SEEK_SET);
+    CHECK(syscall(SYS_preadv2, out, rv, 1, -1L, 0L, 0) == 2 && !memcmp(r1, "DE", 2) && lseek(out, 0, SEEK_CUR) == 9 &&
+          syscall(SYS_pwritev2, out, wv, 1, -1L, 0L, RWF_HIPRI) == 2 && lseek(out, 0, SEEK_CUR) == 11,
+          "preadv2/pwritev2 with offset -1 use and advance the file offset");
+    errno = 0;
+    good = syscall(SYS_preadv2, out, rv, 1, -2L, 0L, 0) == -1 && errno == EINVAL;
+    errno = 0;
+    good &= syscall(SYS_pwritev2, out, wv, 1, 0L, 0L, 0x10000) == -1 && errno == EOPNOTSUPP;
+    errno = 0;
+    good &= syscall(SYS_pwritev2, p[1], wv, 1, 0L, 0L, 0) == -1 && errno == ESPIPE;
+    good &= syscall(SYS_pwritev2, p[1], wv, 1, -1L, 0L, 0) == 2 && read(p[0], pbuf, 8) == 2;
+    CHECK(good, "preadv2/pwritev2: EINVAL (offset -2), EOPNOTSUPP (unknown flag), ESPIPE; a pipe with -1");
+    CHECK(pwrite(app, "xy", 2, 0) == 2 && pread(out, pbuf, 2, 0) == 2 && !memcmp(pbuf, "xy", 2) &&
+          syscall(SYS_pwritev2, app, wv, 1, 0L, 0L, 0) == 2 && lseek(out, 0, SEEK_END) == 13,
+          "O_APPEND: pwrite (RWF_NOAPPEND) writes at its offset, pwritev2 without it appends");
+    memset(r1, 0, 4);
+    CHECK(preadv(out, rv, 1, 0) == 2 && !memcmp(r1, "xy", 2) && syscall(SYS_pwritev, out, wv, 1, 1L) == 2 &&
+          pread(out, pbuf, 3, 0) == 3 && !memcmp(pbuf, "xAB", 3), "preadv/pwritev");
+    close(app);
+    close(p[0]);
+    close(p[1]);
+    close(in);
+    close(out);
+    close(sv[0]);
+    close(sv[1]);
+    unlink("/tmp/e73-in");
+    unlink("/tmp/e73-out");
+
+    /* membarrier (musl registers in pthread_create when the dynamic linker is in) */
+    long q = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 0);
+    CHECK(q > 0 && (q & MEMBARRIER_CMD_PRIVATE_EXPEDITED) && (q & MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED),
+          "membarrier QUERY lists the private expedited commands");
+    errno = 0;
+    good = syscall(SYS_membarrier, MEMBARRIER_CMD_QUERY, 1) == -1 && errno == EINVAL;
+    errno = 0;
+    good &= syscall(SYS_membarrier, 1 << 20, 0) == -1 && errno == EINVAL;
+    good &= syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) == 0 &&
+            syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0 &&
+            syscall(SYS_membarrier, MEMBARRIER_CMD_GLOBAL, 0) == 0;
+    CHECK(good, "membarrier: EINVAL (flags, unknown command); registered private expedited and global: 0");
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(self_path, self_path, "membarrier-child", (char *)NULL);
+        _exit(1);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 4, "membarrier after execve: EPERM until registered");
 }
 
 static void test_select(void) {
@@ -2190,6 +2374,12 @@ int main(int argc, char **argv) {
         return argc == 3 && !strcmp(argv[2], "arg with spaces") && t && !strcmp(t, "yes") && !getenv("PATH") ? 7 : 1;
     }
     if (argc >= 2 && !strcmp(argv[1], "spawn-child")) return 9;
+    if (argc >= 2 && !strcmp(argv[1], "membarrier-child")) {   /* a new program starts unregistered */
+        if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) != -1 || errno != EPERM) return 1;
+        if (syscall(SYS_membarrier, 512 /* MEMBARRIER_CMD_GET_REGISTRATIONS */, 0) != 0) return 2;
+        if (syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) != 0) return 3;
+        return syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0 ? 4 : 5;
+    }
     if (argc >= 2 && !strcmp(argv[1], "itimer-child")) {   /* the timer set before execve still runs */
         struct itimerval it;
         if (getitimer(ITIMER_REAL, &it) != 0) {
@@ -2228,6 +2418,7 @@ int main(int argc, char **argv) {
     test_terminal();
     test_select();
     test_socketpair();
+    test_e73_syscalls();
     test_fs_details();
     test_signals_cpu();
     test_memory_limits();

@@ -53,6 +53,8 @@ enum {
     SYS_link = 86, SYS_symlink = 88, SYS_linkat = 265, SYS_symlinkat = 266,
     SYS_getitimer = 36, SYS_alarm = 37, SYS_setitimer = 38,
     SYS_sendto = 44, SYS_recvfrom = 45, SYS_socketpair = 53,
+    SYS_sendfile = 40, SYS_getsockname = 51, SYS_getpeername = 52, SYS_prctl = 157, SYS_preadv = 295,
+    SYS_pwritev = 296, SYS_membarrier = 324, SYS_copy_file_range = 326, SYS_preadv2 = 327, SYS_pwritev2 = 328,
     SYS_opaline_spawn = 1000,   /* spawn(path, argv): starts a program, returns its pid */
 };
 
@@ -166,6 +168,144 @@ static i64 sys_rwv(u64 fd, u64 iov_addr, u64 count, bool write) {
         if ((u64)r < iov[i].len) break;   /* short read/write */
     }
     return total;
+}
+
+/* preadv/pwritev and preadv2/pwritev2: vectors at an offset; for the v2 calls offset -1 means the
+   file offset. A write to an O_APPEND file appends (as Linux pwrite does) unless RWF_NOAPPEND, which
+   musl's pwrite passes; RWF_APPEND appends. RWF_HIPRI is a hint, RWF_DSYNC/RWF_SYNC sync after
+   writing; other flags: EOPNOTSUPP (what Linux answers for a file that lacks them). */
+#define RWF_HIPRI 0x1
+#define RWF_DSYNC 0x2
+#define RWF_SYNC 0x4
+#define RWF_APPEND 0x10
+#define RWF_NOAPPEND 0x20
+
+static i64 sys_fsync(u64 fd);
+
+static i64 sys_prwv(u64 fd, u64 iov_addr, u64 count, i64 off, u64 flags, bool write) {
+    struct file *f = get_file(fd);
+    if (!f) return -EBADF;
+    if (flags & ~(u64)(RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_APPEND | RWF_NOAPPEND)) return -EOPNOTSUPP;
+    if (off < -1) return -EINVAL;
+    if (off == -1 && f->vn->type != VN_FILE) return sys_rwv(fd, iov_addr, count, write);   /* pipes, sockets... */
+    u32 mode = f->flags & O_ACCMODE;
+    if (write ? mode == O_RDONLY : mode == O_WRONLY) return -EBADF;
+    if (f->vn->type != VN_FILE) return -ESPIPE;
+    if (count > 1024) return -EINVAL;
+    if (!user_ok(iov_addr, count * sizeof(struct iovec), false)) return -EFAULT;
+    u64 pos = off == -1 ? f->offset : (u64)off;
+    if (write && ((f->flags & O_APPEND) || (flags & RWF_APPEND)) && !(flags & RWF_NOAPPEND)) {
+        struct vnode_stat st;
+        int e = f->vn->ops->stat(f->vn, &st);
+        if (e < 0) return e;
+        pos = st.size;
+    }
+    const struct iovec *iov = (const struct iovec *)iov_addr;
+    i64 total = 0;
+    for (u64 i = 0; i < count; i++) {
+        if (!iov[i].len) continue;
+        i64 r = sys_pread(fd, iov[i].base, iov[i].len, (i64)(pos + (u64)total), write);
+        if (r < 0) {
+            if (!total) return r;
+            break;
+        }
+        total += r;
+        if ((u64)r < iov[i].len) break;
+    }
+    if (off == -1) f->offset = pos + (u64)total;
+    if (write && total > 0 && (flags & (RWF_DSYNC | RWF_SYNC))) sys_fsync(fd);
+    return total;
+}
+
+/* Copies up to len bytes of the regular file `in` from in_pos through a kernel bounce buffer: to
+   out_pos of the regular file `out`, or (out_pos < 0) with file_write at out's offset, so any
+   writable file works. Returns the bytes copied, or -errno if none were. */
+#define COPY_CHUNK (64 * 1024)
+#define MAX_RW_COUNT 0x7FFFF000ULL   /* Linux's limit for one transfer */
+
+static i64 copy_between(struct file *in, u64 in_pos, struct file *out, i64 out_pos, u64 len) {
+    u8 *buf = kmalloc(COPY_CHUNK);
+    if (!buf) return -ENOMEM;
+    i64 total = 0;
+    while ((u64)total < len) {
+        u64 n = MIN(len - (u64)total, (u64)COPY_CHUNK);
+        i64 r = vnode_read_at(in->vn, in_pos + (u64)total, buf, n);
+        if (r <= 0) {
+            if (r < 0 && !total) total = r;
+            break;
+        }
+        i64 w = out_pos < 0 ? file_write(out, buf, (u64)r) : vnode_write_at(out->vn, (u64)out_pos + (u64)total, buf, (u64)r);
+        if (w <= 0) {
+            if (w < 0 && !total) total = w;
+            break;
+        }
+        total += w;
+        if (w < r) break;
+    }
+    kfree(buf);
+    return total;
+}
+
+/* sendfile(out, in, offset, count): from a regular file to any writable file (no O_APPEND). A NULL
+   offset uses and advances in's file offset; otherwise *offset is used and updated instead. */
+static i64 sys_sendfile(u64 out_fd, u64 in_fd, u64 off_addr, u64 count) {
+    struct file *in = get_file(in_fd), *out = get_file(out_fd);
+    if (!in || (in->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
+    if (!out || (out->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (in->vn->type != VN_FILE || (out->flags & O_APPEND)) return -EINVAL;
+    i64 pos = (i64)in->offset;
+    if (off_addr) {
+        if (!user_ok(off_addr, 8, true)) return -EFAULT;
+        pos = *(const i64 *)off_addr;
+        if (pos < 0) return -EINVAL;
+    }
+    count = MIN(count, MAX_RW_COUNT);
+    if (!count) return 0;
+    i64 r = copy_between(in, (u64)pos, out, -1, count);
+    if (r > 0) {
+        if (off_addr) *(i64 *)off_addr = pos + r;
+        else in->offset = (u64)(pos + r);
+    }
+    return r;
+}
+
+/* copy_file_range(in, off_in, out, off_out, len, flags): between regular files of one file system
+   (flags must be 0); each NULL offset pointer means that file's offset, which then advances. */
+static i64 sys_copy_file_range(u64 in_fd, u64 in_addr, u64 out_fd, u64 out_addr, u64 len, u64 flags) {
+    if (flags) return -EINVAL;
+    struct file *in = get_file(in_fd), *out = get_file(out_fd);
+    if (!in || !out) return -EBADF;
+    if (in->vn->type == VN_DIR || out->vn->type == VN_DIR) return -EISDIR;
+    if (in->vn->type != VN_FILE || out->vn->type != VN_FILE) return -EINVAL;
+    if ((in->flags & O_ACCMODE) == O_WRONLY || (out->flags & O_ACCMODE) == O_RDONLY || (out->flags & O_APPEND))
+        return -EBADF;
+    i64 pin = (i64)in->offset, pout = (i64)out->offset;
+    if (in_addr) {
+        if (!user_ok(in_addr, 8, true)) return -EFAULT;
+        pin = *(const i64 *)in_addr;
+    }
+    if (out_addr) {
+        if (!user_ok(out_addr, 8, true)) return -EFAULT;
+        pout = *(const i64 *)out_addr;
+    }
+    if (pin < 0 || pout < 0) return -EINVAL;
+    if ((u64)pin + len < (u64)pin || (u64)pout + len < (u64)pout) return -EOVERFLOW;
+    struct vnode_stat si, so;
+    int e = in->vn->ops->stat(in->vn, &si);
+    if (e == 0) e = out->vn->ops->stat(out->vn, &so);
+    if (e < 0) return e;
+    len = (u64)pin >= si.size ? 0 : MIN(len, si.size - (u64)pin);   /* up to the end of the file */
+    if (in->vn == out->vn && (u64)pout + len > (u64)pin && (u64)pout < (u64)pin + len) return -EINVAL;   /* overlap */
+    if (!len) return 0;
+    if (si.dev != so.dev) return -EXDEV;
+    i64 r = copy_between(in, (u64)pin, out, pout, MIN(len, MAX_RW_COUNT));
+    if (r > 0) {
+        if (in_addr) *(i64 *)in_addr = pin + r;
+        else in->offset = (u64)(pin + r);
+        if (out_addr) *(i64 *)out_addr = pout + r;
+        else out->offset = (u64)(pout + r);
+    }
+    return r;
 }
 
 static i64 sys_openat(i64 dirfd, u64 path_addr, u64 flags, u64 mode) {
@@ -398,6 +538,23 @@ static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrl
     }
     if (!user_ok(buf, len, !send)) return -EFAULT;
     return socket_transfer(f, (void *)buf, len, send, flags & MSG_DONTWAIT, flags & MSG_NOSIGNAL);
+}
+
+/* getsockname/getpeername: both ends of a socketpair are unnamed AF_UNIX sockets, whose address
+   is the family alone (Linux reports length 2, sizeof(sa_family_t)); at most *len bytes are copied */
+static i64 sys_getname(u64 fd, u64 addr, u64 len_addr) {
+    struct file *f = get_file(fd);
+    if (!f) return -EBADF;
+    if (f->vn->type != VN_SOCKET) return -ENOTSOCK;
+    if (!user_ok(len_addr, 4, true)) return -EFAULT;
+    int len = *(const int *)len_addr;
+    if (len < 0) return -EINVAL;
+    u16 family = AF_UNIX;
+    u64 n = MIN((u64)len, sizeof family);
+    if (n && !user_ok(addr, n, true)) return -EFAULT;
+    memcpy((void *)addr, &family, n);
+    *(int *)len_addr = (int)sizeof family;
+    return 0;
 }
 
 static i64 sys_dup(u64 fd, int min_fd, bool cloexec) {
@@ -956,6 +1113,58 @@ static i64 sys_arch_prctl(u64 code, u64 addr) {
     return -EINVAL;
 }
 
+/* prctl: PR_SET_NAME / PR_GET_NAME, the calling thread's name (16 bytes with the NUL, as Linux's comm) */
+#define PR_SET_NAME 15
+#define PR_GET_NAME 16
+
+static i64 sys_prctl(u64 option, u64 arg) {
+    struct thread *t = thread_current();
+    if (option == PR_SET_NAME) {
+        char name[16];
+        u64 i = 0;
+        for (; i < sizeof name - 1; i++) {
+            if ((i == 0 || (arg + i) % PAGE_SIZE == 0) && !user_ok(arg + i, 1, false)) return -EFAULT;
+            name[i] = ((const char *)arg)[i];
+            if (!name[i]) break;
+        }
+        name[i] = 0;
+        memcpy(t->name, name, i + 1);
+        return 0;
+    }
+    if (option == PR_GET_NAME) {
+        if (!user_ok(arg, 16, true)) return -EFAULT;
+        char *out = (char *)arg;
+        memset(out, 0, 16);
+        memcpy(out, t->name, MIN(strlen(t->name), (u64)15));
+        return 0;
+    }
+    return -EINVAL;
+}
+
+/* membarrier: with one CPU the other threads of the process are switched out, and a switch is a
+   full barrier, so the barrier commands only check the registration the expedited private one needs. */
+enum {
+    MB_GLOBAL = 1, MB_GLOBAL_EXPEDITED = 2, MB_REGISTER_GLOBAL_EXPEDITED = 4, MB_PRIVATE_EXPEDITED = 8,
+    MB_REGISTER_PRIVATE_EXPEDITED = 16, MB_GET_REGISTRATIONS = 512,
+};
+
+static i64 sys_membarrier(u64 cmd, u64 flags) {
+    struct process *p = self();
+    if (flags) return -EINVAL;   /* only the rseq commands (not supported) take flags */
+    switch (cmd) {
+    case 0:   /* MEMBARRIER_CMD_QUERY */
+        return MB_GLOBAL | MB_GLOBAL_EXPEDITED | MB_REGISTER_GLOBAL_EXPEDITED | MB_PRIVATE_EXPEDITED |
+               MB_REGISTER_PRIVATE_EXPEDITED | MB_GET_REGISTRATIONS;
+    case MB_GLOBAL:
+    case MB_GLOBAL_EXPEDITED: return 0;
+    case MB_REGISTER_GLOBAL_EXPEDITED:
+    case MB_REGISTER_PRIVATE_EXPEDITED: p->membarrier |= (u32)cmd; return 0;
+    case MB_PRIVATE_EXPEDITED: return p->membarrier & MB_REGISTER_PRIVATE_EXPEDITED ? 0 : -EPERM;
+    case MB_GET_REGISTRATIONS: return p->membarrier;
+    default: return -EINVAL;
+    }
+}
+
 static i64 sys_getrandom(u64 buf, u64 len) {
     if (len > 33554431) len = 33554431;
     if (!user_ok(buf, len, true)) return -EFAULT;
@@ -1173,6 +1382,14 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_socketpair:    r = sys_socketpair(a, b, c, d); break;
     case SYS_sendto:        r = sys_sendrecv(a, b, c, d, e, g, true); break;
     case SYS_recvfrom:      r = sys_sendrecv(a, b, c, d, e, g, false); break;
+    case SYS_getsockname:   r = sys_getname(a, b, c); break;
+    case SYS_getpeername:   r = sys_getname(a, b, c); break;
+    case SYS_preadv:        r = (i64)d < 0 ? -EINVAL : sys_prwv(a, b, c, (i64)d, 0, false); break;
+    case SYS_pwritev:       r = (i64)d < 0 ? -EINVAL : sys_prwv(a, b, c, (i64)d, 0, true); break;
+    case SYS_preadv2:       r = sys_prwv(a, b, c, (i64)d, g, false); break;
+    case SYS_pwritev2:      r = sys_prwv(a, b, c, (i64)d, g, true); break;
+    case SYS_sendfile:      r = sys_sendfile(a, b, c, d); break;
+    case SYS_copy_file_range: r = sys_copy_file_range(a, b, c, d, e, g); break;
     case SYS_dup:           r = sys_dup(a, 0, false); break;
     case SYS_dup2:          r = sys_dup3(a, b, 0, true); break;
     case SYS_dup3:          r = sys_dup3(a, b, c, false); break;
@@ -1230,6 +1447,8 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_set_tid_address: t->clear_child_tid = a; r = (i64)t->tid; break;
     case SYS_set_robust_list: r = 0; break;
     case SYS_arch_prctl:    r = sys_arch_prctl(a, b); break;
+    case SYS_prctl:         r = sys_prctl(a, b); break;
+    case SYS_membarrier:    r = sys_membarrier(a, b); break;
     case SYS_futex:         r = sys_futex(a, b, c, d, e, g); break;
     case SYS_sched_yield:   thread_yield(); r = 0; break;
     case SYS_sched_getaffinity:
