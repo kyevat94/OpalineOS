@@ -611,6 +611,24 @@ static i64 sys_ftruncate(u64 fd, i64 size) {
     return f->vn->ops->truncate(f->vn, (u64)size);
 }
 
+/* truncate(path, size): as ftruncate, on a file named by path (followed), which the caller must be
+   allowed to write (Linux: EISDIR for a directory, EACCES without write permission) */
+static i64 sys_truncate(u64 path_addr, i64 size) {
+    char path[PATH_MAX];
+    int r = copy_string(path_addr, path, sizeof path);
+    if (r < 0) return r;
+    if (size < 0) return -EINVAL;
+    struct vnode *v;
+    r = vfs_lookup(path, self()->cwd, &v);
+    if (r < 0) return r;
+    if (v->type == VN_DIR) r = -EISDIR;
+    else if (v->type != VN_FILE || !v->ops->truncate) r = -EINVAL;
+    else r = vfs_permission(v, MAY_WRITE);
+    if (r == 0) r = v->ops->truncate(v, (u64)size);
+    vnode_put(v);
+    return r;
+}
+
 static i64 sys_fsync(u64 fd) {
     struct file *f = get_file(fd);
     if (!f) return -EBADF;
@@ -1440,6 +1458,7 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_fdatasync:     r = sys_fsync(a); break;
     case SYS_sync:          r = 0; break;
     case SYS_ftruncate:     r = sys_ftruncate(a, (i64)b); break;
+    case SYS_truncate:      r = sys_truncate(a, (i64)b); break;
     case SYS_getcwd:        r = sys_getcwd(a, b); break;
     case SYS_chdir:         r = sys_chdir(a); break;
     case SYS_rename:        r = sys_renameat(AT_FDCWD, a, AT_FDCWD, b); break;

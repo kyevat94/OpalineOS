@@ -2282,6 +2282,15 @@ static void test_fs_wave2(void) {
     ok = ok && pread(fd, c, 1, 5) == 1 && c[0] == 'a';
     CHECK(ok, "ftruncate of a 20 MiB file to 1 MiB keeps its start, and growing it again shows zeros");
     if (fd >= 0) close(fd);
+    /* truncate(path): the same by name; a directory gives EISDIR, a negative size EINVAL */
+    ok = truncate("/tmp/w2big", 100) == 0 && stat("/tmp/w2big", &st) == 0 && st.st_size == 100;
+    errno = 0;
+    ok = ok && truncate("/tmp", 0) == -1 && errno == EISDIR;
+    errno = 0;
+    ok = ok && truncate("/tmp/w2big", -1) == -1 && errno == EINVAL;
+    errno = 0;
+    ok = ok && truncate("/tmp/w2none", 0) == -1 && errno == ENOENT;
+    CHECK(ok, "truncate(path) cuts a file by name; EISDIR for a directory, EINVAL for a negative size");
     unlink("/tmp/w2big");
     /* three times 20 MiB: deleted closed, deleted while open, emptied with O_TRUNC then deleted */
     int rounds = 0;
