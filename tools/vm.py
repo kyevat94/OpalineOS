@@ -121,7 +121,7 @@ def need_image():
 
 def image_for(cmdline):
     """The normal image, or a variant with CMDLINE.TXT. All variants share one file
-    (build/variant.img), so a test run does not leave a 128 MiB image per test behind."""
+    (build/variant.img), so a test run does not leave a 512 MiB image per test behind."""
     need_image()
     if cmdline is None:
         return IMAGE
@@ -222,7 +222,10 @@ class QemuSession:
     # characters the tests type -> QEMU key names (US layout)
     KEYS = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus", ">": "shift-dot",
             '"': "shift-apostrophe", "_": "shift-minus", ":": "shift-semicolon", "=": "equal",
-            "$": "shift-4", "?": "shift-slash", "\t": "tab", "\b": "backspace"}
+            "$": "shift-4", "?": "shift-slash", "\t": "tab", "\b": "backspace",
+            "(": "shift-9", ")": "shift-0", "'": "apostrophe", ",": "comma", "{": "shift-bracket_left",
+            "}": "shift-bracket_right", "[": "bracket_left", "]": "bracket_right", "+": "shift-equal",
+            "*": "shift-8", ";": "semicolon", "&": "shift-7", "|": "shift-backslash"}
 
     def __init__(self, image, log_name="serial-session.log", port=None):
         # OPALINE_MONITOR_PORT lets several checkouts run their QEMU tests at the same time

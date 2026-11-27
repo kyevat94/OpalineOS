@@ -9,20 +9,24 @@ Outputs (in build/):
     BOOTX64.EFI     the UEFI bootloader
     user/*.elf      user programs (the minimal user/lib library)
     sysroot/        musl, the C library (tools/ports/musl.py; downloaded once)
+    cpython/        python3 (static, on musl) and lib/python3.14, the standard library with .pyc
+                    files (tools/ports/cpython.py; downloaded once)
     programs/*      system programs on musl: programs/<name>/*.c becomes <name> (static; the
                     shell is programs/sh)
     posix/*         C programs built against musl: tests/posix/<name>.c becomes <name> (dynamic,
                     through /lib/ld-musl-x86_64.so.1) and <name>-static
     root/           the tree copied into the EFS3 root partition: rootfs/ plus the programs
-                    (/apps/<name>, the shell as /system/bin/sh, the C library as /lib/...)
+                    (/apps/<name>, the shell as /system/bin/sh, the C library as /lib/...,
+                    Python as /system/bin/python3 and /system/lib/python3.14)
     KERNEL.ELF      the kernel
-    opaline.img     raw GPT disk image (128 MiB) with the EFI System Partition
-    opaline.vmdk    VirtualBox descriptor pointing at opaline.img (created once)
+    opaline.img     raw GPT disk image (512 MiB) with the EFI System Partition
+    opaline.vmdk    VirtualBox descriptor pointing at opaline.img (rewritten only when the size changes)
 
 Other tools import make_image() to build image variants (e.g. with a test command line).
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -48,6 +52,7 @@ LDSO = "/lib/ld-musl-x86_64.so.1"
 
 sys.path.insert(0, os.path.join(TOOLS, "ports"))
 import musl  # noqa: E402  (tools/ports/musl.py)
+import cpython  # noqa: E402  (tools/ports/cpython.py)
 
 LLVM_DIRS = [r"C:\Program Files\LLVM\bin"]
 NASM_DIRS = [r"C:\Program Files\NASM", os.path.join(os.environ.get("LOCALAPPDATA", ""), "bin", "NASM")]
@@ -233,6 +238,10 @@ def make_root_tree(programs, posix_programs=(), musl_programs=()):
         dest = os.path.join(ROOT_TREE, *SYSTEM_PROGRAMS.get(name, "apps/" + name).split("/"))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         shutil.copyfile(os.path.join(PROGRAMS_BUILD, name), dest)
+    # CPython: /system/bin/python3 finds its prefix (/system) from its own location (Modules/getpath.py)
+    shutil.copyfile(cpython.PYTHON, os.path.join(ROOT_TREE, "system", "bin", "python3"))
+    shutil.copytree(cpython.LIB_DEST, os.path.join(ROOT_TREE, "system", "lib", "python" + cpython.SHORT),
+                    ignore=shutil.ignore_patterns(".installed"))
 
 
 def build_kernel():
@@ -272,12 +281,22 @@ def make_image(path, cmdline=None):
 
 
 def write_vmdk():
-    """A 'monolithicFlat' VMDK lets VirtualBox use the raw image directly.
-    Written only once: VirtualBox stores its own UUID in this file."""
-    if os.path.isfile(VMDK):
-        return
+    """A 'monolithicFlat' VMDK lets VirtualBox use the raw image directly. VirtualBox stores its own
+    UUIDs in this file, so it is only rewritten when the image size changes, and then only the
+    extent and geometry lines (the ddb.uuid.* lines VirtualBox added are kept)."""
     sectors = os.path.getsize(IMAGE) // 512
     cylinders = min(sectors // (16 * 63), 16383)
+    extent = f'RW {sectors} FLAT "{os.path.basename(IMAGE)}" 0'
+    if os.path.isfile(VMDK):
+        with open(VMDK, encoding="utf-8") as f:
+            text = f.read()
+        if extent in text:
+            return
+        text = re.sub(r'^RW \d+ FLAT .*$', extent, text, flags=re.M)
+        text = re.sub(r'^ddb\.geometry\.cylinders=.*$', f'ddb.geometry.cylinders="{cylinders}"', text, flags=re.M)
+        with open(VMDK, "w", newline="\n") as f:
+            f.write(text)
+        return
     with open(VMDK, "w", newline="\n") as f:
         f.write(f"""# Disk DescriptorFile
 version=1
@@ -286,7 +305,7 @@ parentCID=ffffffff
 createType="monolithicFlat"
 
 # Extent description
-RW {sectors} FLAT "{os.path.basename(IMAGE)}" 0
+{extent}
 
 # The Disk Data Base
 #DDB
@@ -312,16 +331,19 @@ def main():
             shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
     os.makedirs(BUILD, exist_ok=True)
 
-    print("[1/5] bootloader", flush=True)
+    print("[1/6] bootloader", flush=True)
     build_bootloader()
-    print("[2/5] C library (musl)", flush=True)
+    print("[2/6] C library (musl)", flush=True)
     musl.build()
-    print("[3/5] user programs", flush=True)
+    print("[3/6] Python (CPython)", flush=True)
+    cpython.build()
+    cpython.install_stdlib()
+    print("[4/6] user programs", flush=True)
     programs = build_user()
     make_root_tree(programs, build_posix(), build_programs())
-    print("[4/5] kernel", flush=True)
+    print("[5/6] kernel", flush=True)
     build_kernel()
-    print("[5/5] disk image", flush=True)
+    print("[6/6] disk image", flush=True)
     make_image(IMAGE)
     write_vmdk()
     print(f"OK: {os.path.relpath(IMAGE, ROOT)}")

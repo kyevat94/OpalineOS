@@ -29,7 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import efs3  # noqa: E402
 
 SECTOR = 512
-DISK_MB = 128
+DISK_MB = 512   # stage E7: ~45 MiB for Python today, room for zlib/sqlite/libffi and test files (E7.3-E7.5)
 ESP_START = 2048                    # 1 MiB alignment
 ESP_MB = 64
 GPT_ENTRIES = 128
