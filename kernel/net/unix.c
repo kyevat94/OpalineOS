@@ -34,9 +34,14 @@
 #include <opaline/sched.h>
 #include <opaline/spinlock.h>
 #include <opaline/string.h>
+#include <opaline/time.h>
 #include <opaline/vfs.h>
 
 #define UNIX_SNDBUF 212992     /* SO_SNDBUF and SO_RCVBUF: Linux's net.core.wmem_default */
+#define UNIX_BUF_MAX 212992    /* net.core.wmem_max and rmem_max: setsockopt stores up to twice this */
+#define UNIX_MIN_SNDBUF 4608   /* SOCK_MIN_SNDBUF, SOCK_MIN_RCVBUF */
+#define UNIX_MIN_RCVBUF 2304
+#define OVERFLOW_ID 65534      /* SO_PEERCRED's ids without a peer */
 #define UNIX_CHUNK 32768       /* a stream send queues messages of at most this, a recv copies as much */
 #define UNIX_DGRAM_QLEN 10     /* net.unix.max_dgram_qlen */
 
@@ -46,11 +51,6 @@
 
 enum { US_UNCONNECTED, US_LISTENING, US_CONNECTED, US_CLOSED };
 
-struct sock_cred {   /* what SO_PEERCRED reports: the process and its effective ids */
-    u64 pid;
-    u32 uid, gid;
-};
-
 /* A queued message: its data, and who sent it */
 struct umsg {
     struct umsg *next;
@@ -59,7 +59,7 @@ struct umsg {
     u32 size;                    /* what it counts against the receiver's queue */
     struct sock_addr from;       /* the sender's bound name (len 0: unnamed), as recvfrom reports it */
     struct sock_cred cred;       /* the sender's process and real ids (SCM_CREDENTIALS) */
-    struct file **fds;           /* descriptors passed with it (SCM_RIGHTS; none yet) */
+    struct file **fds;           /* descriptors passed with it (SCM_RIGHTS: a record boundary) */
     u32 nfds;
     u8 data[];
 };
@@ -83,6 +83,9 @@ struct usock {
     struct sock_cred cred;       /* a listener's own, given to the clients that connect to it */
     struct sock_cred peer_cred;  /* the peer's, at connect() (SO_PEERCRED) */
     u32 sndbuf, rcvbuf;          /* SO_SNDBUF, SO_RCVBUF */
+    u64 rcvtimeo, sndtimeo;      /* SO_RCVTIMEO, SO_SNDTIMEO in ns (0: none) */
+    bool passcred, reuseaddr, keepalive, linger_on;
+    int linger, rcvlowat;
 };
 
 static struct usock *bound_list;   /* every bound socket */
@@ -97,6 +100,7 @@ static struct usock *usock_new(int type) {
     s->type = type;
     s->refs = 1;
     s->sndbuf = s->rcvbuf = UNIX_SNDBUF;
+    s->rcvlowat = 1;
     return s;
 }
 
@@ -117,9 +121,15 @@ static struct umsg *msg_new(const struct usock *s, u64 len) {
 }
 
 /* Frees a list of messages (interrupts on: passed descriptors will be put here) */
+void unix_put_fds(struct file **fds, u32 n) {
+    for (u32 i = 0; i < n; i++) file_put(fds[i]);
+    kfree(fds);
+}
+
 static void msg_free(struct umsg *m) {
     while (m) {
         struct umsg *n = m->next;
+        unix_put_fds(m->fds, m->nfds);
         kfree(m);
         m = n;
     }
@@ -159,6 +169,65 @@ static void cred_now(struct sock_cred *c) {
     c->pid = thread_current()->process->pid;
     c->uid = cr->euid;
     c->gid = cr->egid;
+}
+
+/* Copies n bytes between a kernel buffer and the next bytes of a message's user buffers */
+struct ucur {
+    const struct uvec *iov;
+    u32 i;
+    u64 off;
+};
+
+static void cur_copy(struct ucur *c, void *k, u64 n, bool to_user) {
+    while (n) {
+        const struct uvec *v = &c->iov[c->i];
+        u64 t = MIN(v->len - c->off, n);
+        if (!t) {
+            c->i++;
+            c->off = 0;
+            continue;
+        }
+        void *u = (void *)(v->base + c->off);
+        if (to_user) memcpy(u, k, t);
+        else memcpy(k, u, t);
+        k = (u8 *)k + t;
+        n -= t;
+        c->off += t;
+    }
+}
+
+/* The end of a wait with SO_RCVTIMEO or SO_SNDTIMEO (0: none) */
+static u64 deadline_of(u64 timeo) { return timeo ? time_monotonic_ns() + timeo : 0; }
+
+/* waitqueue_wait_intr until the deadline (0: none): 0, -EINTR, or -EAGAIN once it passed */
+static int sock_wait(struct waitqueue *wq, u64 deadline) {
+    if (!deadline) return waitqueue_wait_intr(wq);
+    u64 now = time_monotonic_ns();
+    if (now >= deadline) return -EAGAIN;
+    int r = waitqueue_wait_timeout(wq, (deadline - now + 999999) / 1000000);
+    return r == -ETIMEDOUT ? -EAGAIN : r;
+}
+
+/* The descriptors of the message at the head of the queue, for a recv (interrupts off): taken from
+   it, or (MSG_PEEK) referenced again into pk */
+static void take_fds(struct umsg *m, struct unix_msg *um, struct file **pk) {
+    if (!m->nfds) return;
+    um->nfds = m->nfds;
+    if (pk) {
+        for (u32 i = 0; i < m->nfds; i++) {
+            pk[i] = m->fds[i];
+            file_ref(pk[i]);
+        }
+        um->fds = pk;
+        return;
+    }
+    um->fds = m->fds;
+    m->fds = NULL;
+    m->nfds = 0;
+}
+
+static bool cred_eq(const struct sock_cred *a, const struct sock_cred *b) {
+    return a->pid == b->pid && a->uid == b->uid && a->gid == b->gid;
 }
 
 static struct usock *sock_of(struct file *f) { return f->vn->ops == &unix_ops ? f->vn->priv : NULL; }
@@ -257,19 +326,31 @@ static int find_other(const struct sock_addr *a, int type, struct usock **out) {
     return err;
 }
 
-/* A stream recv: as Linux's unix_stream_read_generic. Waits (unless io_nonblock) until something
-   can be read, then takes what is queued, across messages, up to len; MSG_WAITALL waits for all of
-   len, MSG_PEEK leaves the data in the queue. End of file once the receive side is shut down and
-   the queue is empty; a pending error (ECONNRESET) is reported once before that. */
-static i64 stream_recv(struct usock *s, void *out, u64 len, int flags, struct sock_addr *from) {
+/* A stream recv: as Linux's unix_stream_read_generic. Waits (unless io_nonblock; SO_RCVTIMEO:
+   -EAGAIN when it passes) until something can be read, then takes what is queued, across messages,
+   up to um->len; MSG_WAITALL waits for all of it, MSG_PEEK leaves the data in the queue. A message
+   carrying descriptors is a record boundary: the recv stops before it once it has bytes, and right
+   after taking its descriptors; with SO_PASSCRED it does not join messages of different senders.
+   End of file once the receive side is shut down and the queue is empty; a pending error
+   (ECONNRESET) is reported once before that. */
+static i64 stream_recv(struct usock *s, struct unix_msg *um, int flags, struct sock_addr *from) {
     if (from) from->len = 0;
+    u64 len = um->len;
+    struct ucur cur = {um->iov, 0, 0};
     bool peek = flags & MSG_PEEK, nb = thread_current()->io_nonblock;
+    u64 deadline = deadline_of(s->rcvtimeo);
     u64 target = (flags & MSG_WAITALL) && !peek ? len : 1;
     u64 cap = MIN(len, (u64)UNIX_CHUNK);
     u8 *bounce = len ? kmalloc(cap) : NULL;
-    if (len && !bounce) return -ENOMEM;
+    struct file **pk = peek ? kmalloc(SCM_MAX_FD * sizeof *pk) : NULL;
+    if ((len && !bounce) || (peek && !pk)) {
+        kfree(bounce);
+        kfree(pk);
+        return -ENOMEM;
+    }
     u64 done = 0;
     i64 err = 0;
+    bool took = false, stop = false;   /* a message's credentials are in um->cred; a record ends */
     for (;;) {
         u64 f = irq_save();
         if (s->state != US_CONNECTED) {   /* Linux: EINVAL, not ENOTCONN */
@@ -289,18 +370,31 @@ static i64 stream_recv(struct usock *s, void *out, u64 len, int flags, struct so
                 err = -EAGAIN;
                 break;
             }
-            if (waitqueue_wait_intr(&s->wait) < 0) {
-                err = -EINTR;
+            int e = sock_wait(&s->wait, deadline);
+            if (e) {
+                err = e;
                 break;
             }
         }
         u64 want = err ? 0 : MIN(len - done, cap), got = 0;
         struct umsg *dead = NULL;
         for (struct umsg *m = s->q_head; m && got < want;) {
+            if ((m->nfds && (done || got)) || (took && s->passcred && !cred_eq(&m->cred, &um->cred))) {
+                stop = true;
+                break;
+            }
+            if (!took) um->cred = m->cred;
+            took = true;
             u32 n = (u32)MIN((u64)(m->len - m->off), want - got);
             memcpy(bounce + got, m->data + m->off, n);
             got += n;
+            if (m->nfds) {
+                take_fds(m, um, pk);
+                if (pk) pk = NULL;
+                stop = true;
+            }
             if (peek) {
+                if (stop) break;
                 m = m->next;
                 continue;
             }
@@ -309,31 +403,36 @@ static i64 stream_recv(struct usock *s, void *out, u64 len, int flags, struct so
             struct umsg *x = q_pop(s);   /* m, read to its end */
             x->next = dead;
             dead = x;
-            m = s->q_head;
+            m = stop ? NULL : s->q_head;
         }
         if (got && from && !from->len && s->peer && s->peer->addr.len) *from = s->peer->addr;
         irq_restore(f);
         msg_free(dead);
         if (!got) break;
-        memcpy((u8 *)out + done, bounce, got);
+        cur_copy(&cur, bounce, got, true);
         done += got;
         if (!peek) {   /* room for the peer's sends */
             waitqueue_wake_all(&s->wait);
             vfs_poll_notify();
         }
-        if (peek || done >= len) break;
+        if (peek || stop || done >= len) break;
     }
     kfree(bounce);
+    kfree(pk);
+    um->creds = took && s->passcred;
     return done ? (i64)done : err;
 }
 
 /* A stream send (unix_stream_sendmsg): into the peer's queue, in messages of up to 32 KiB, each
-   waiting (unless io_nonblock: -EAGAIN, or the bytes sent so far) while the peer holds sndbuf bytes.
+   waiting (unless io_nonblock: -EAGAIN, or the bytes sent so far; SO_SNDTIMEO likewise) while the
+   peer holds sndbuf bytes. The first message carries the descriptors and every one the credentials.
    -ENOTCONN without a peer, -EPIPE (and SIGPIPE unless MSG_NOSIGNAL, if nothing was sent) once
    either side shut it down or the peer closed. */
-static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
+static i64 stream_send(struct usock *s, struct unix_msg *um, int flags) {
     bool nb = thread_current()->io_nonblock;
-    u64 done = 0;
+    u64 deadline = deadline_of(s->sndtimeo);
+    struct ucur cur = {um->iov, 0, 0};
+    u64 len = um->len, done = 0;
     i64 err = 0;
     do {
         u64 want = MIN(len - done, (u64)UNIX_CHUNK);
@@ -344,7 +443,8 @@ static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
                 err = -ENOMEM;
                 break;
             }
-            memcpy(m->data, (const u8 *)in + done, want);
+            if (um->creds) m->cred = um->cred;
+            cur_copy(&cur, m->data, want, false);
         }
         u64 f = irq_save();
         struct usock *o;
@@ -363,8 +463,9 @@ static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
                 err = -EAGAIN;
                 break;
             }
-            if (waitqueue_wait_intr(&o->wait) < 0) {
-                err = -EINTR;
+            int e = sock_wait(&o->wait, deadline);
+            if (e) {
+                err = e;
                 break;
             }
         }
@@ -375,7 +476,13 @@ static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
             if (err == -EPIPE && !done && !(flags & MSG_NOSIGNAL) && t->process->user) signal_send_thread(t, SIGPIPE);
             break;
         }
-        if (m) q_push(o, m);
+        if (m) {
+            m->fds = um->fds;
+            m->nfds = um->nfds;
+            um->fds = NULL;
+            um->nfds = 0;
+            q_push(o, m);
+        }
         done += want;
         irq_restore(f);
         waitqueue_wake_all(&o->wait);
@@ -391,7 +498,8 @@ static i64 stream_send(struct usock *s, const void *in, u64 len, int flags) {
    to it is disconnected; seqpacket: -EPIPE), connected to another socket (-EPERM), its receive side
    shut down (-EPIPE), its queue full (wait, or -EAGAIN). The socket's own SEND_SHUTDOWN is not
    looked at, as in Linux. */
-static i64 dgram_send(struct usock *s, const void *in, u64 len, const struct sock_addr *to) {
+static i64 dgram_send(struct usock *s, struct unix_msg *um, const struct sock_addr *to) {
+    u64 len = um->len;
     if (s->type == SOCK_SEQPACKET) {
         u64 f = irq_save();
         int e = s->so_error;
@@ -418,8 +526,11 @@ static i64 dgram_send(struct usock *s, const void *in, u64 len, const struct soc
         usock_put(o);
         return -ENOMEM;
     }
-    memcpy(m->data, in, len);
+    if (um->creds) m->cred = um->cred;
+    struct ucur cur = {um->iov, 0, 0};
+    cur_copy(&cur, m->data, len, false);
     bool nb = thread_current()->io_nonblock;
+    u64 deadline = deadline_of(s->sndtimeo);
     struct usock *drop = NULL;   /* the peer reference a disconnect gives up */
     i64 err = 0;
     u64 f = irq_save();
@@ -449,12 +560,17 @@ static i64 dgram_send(struct usock *s, const void *in, u64 len, const struct soc
             err = -EAGAIN;
             break;
         }
-        if (waitqueue_wait_intr(&o->wait) < 0) {
-            err = -EINTR;
+        int e = sock_wait(&o->wait, deadline);
+        if (e) {
+            err = e;
             break;
         }
     }
     if (!err) {
+        m->fds = um->fds;
+        m->nfds = um->nfds;
+        um->fds = NULL;
+        um->nfds = 0;
         q_push(o, m);
         m = NULL;
     }
@@ -470,21 +586,32 @@ static i64 dgram_send(struct usock *s, const void *in, u64 len, const struct soc
 }
 
 /* A datagram or seqpacket recv (unix_dgram_recvmsg; seqpacket: -ENOTCONN unless connected): one
-   message, waiting for one unless io_nonblock. What does not fit in len is discarded (MSG_PEEK:
-   left in the queue); the result is the bytes copied, or with MSG_TRUNC the message's length. *from
-   gets the sender's bound name (len 0 if unnamed). End of file (0) with the receive side shut down
-   and the queue empty; a pending error is reported once before that. */
-static i64 dgram_recv(struct usock *s, void *out, u64 len, int flags, struct sock_addr *from) {
+   message, waiting for one unless io_nonblock (SO_RCVTIMEO: -EAGAIN when it passes). What does not
+   fit in um->len is discarded (MSG_PEEK: left in the queue) and MSG_TRUNC set in um->flags_out; the
+   result is the bytes copied, or with MSG_TRUNC the message's length. The message's descriptors are
+   handed back (MSG_PEEK: new references). *from gets the sender's bound name (len 0 if unnamed).
+   End of file (0) with the receive side shut down and the queue empty; a pending error is reported
+   once before that. */
+static i64 dgram_recv(struct usock *s, struct unix_msg *um, int flags, struct sock_addr *from) {
     if (from) from->len = 0;
+    u64 len = um->len;
     bool peek = flags & MSG_PEEK, nb = thread_current()->io_nonblock;
+    u64 deadline = deadline_of(s->rcvtimeo);
     u8 *bounce = NULL;
-    if (peek && len) {
-        bounce = kmalloc(MIN(len, (u64)UNIX_SNDBUF));
-        if (!bounce) return -ENOMEM;
+    struct file **pk = NULL;
+    if (peek) {
+        bounce = len ? kmalloc(MIN(len, 2 * (u64)UNIX_BUF_MAX)) : NULL;
+        pk = kmalloc(SCM_MAX_FD * sizeof *pk);
+        if ((len && !bounce) || !pk) {
+            kfree(bounce);
+            kfree(pk);
+            return -ENOMEM;
+        }
     }
     struct umsg *m = NULL;
     u64 real = 0, n = 0;
     i64 err = 0;
+    bool took = false;
     u64 f = irq_save();
     for (;;) {
         if (s->type == SOCK_SEQPACKET && s->state != US_CONNECTED) {
@@ -502,21 +629,28 @@ static i64 dgram_recv(struct usock *s, void *out, u64 len, int flags, struct soc
             err = -EAGAIN;
             break;
         }
-        if (waitqueue_wait_intr(&s->wait) < 0) {
-            err = -EINTR;
+        int e = sock_wait(&s->wait, deadline);
+        if (e) {
+            err = e;
             break;
         }
     }
     if (!err && s->q_head) {
-        real = s->q_head->len;
+        struct umsg *h = s->q_head;
+        took = true;
+        real = h->len;
         n = MIN(len, real);
-        if (from) *from = s->q_head->from;
-        if (peek) memcpy(bounce, s->q_head->data, n);
+        if (from) *from = h->from;
+        um->cred = h->cred;
+        if (peek) memcpy(bounce, h->data, n);
         else m = q_pop(s);
+        take_fds(h, um, pk);
+        if (um->fds == pk) pk = NULL;
     }
     irq_restore(f);
     if (!err) {
-        memcpy(out, m ? m->data : bounce, n);
+        struct ucur cur = {um->iov, 0, 0};
+        cur_copy(&cur, m ? m->data : bounce, n, true);
         if (m) {   /* room for the senders */
             msg_free(m);
             waitqueue_wake_all(&s->wait);
@@ -524,27 +658,39 @@ static i64 dgram_recv(struct usock *s, void *out, u64 len, int flags, struct soc
         }
     }
     kfree(bounce);
+    kfree(pk);
     if (err) return err;
+    if (real > n) um->flags_out |= MSG_TRUNC;
+    um->creds = took && s->passcred;
     return (i64)((flags & MSG_TRUNC) ? real : n);
 }
 
 /* The type's send and receive. to: sendto()'s address (NULL: none). */
-static i64 sock_send(struct usock *s, const void *in, u64 len, int flags, const struct sock_addr *to) {
-    return s->type == SOCK_STREAM ? stream_send(s, in, len, flags) : dgram_send(s, in, len, to);
+static i64 sock_send(struct usock *s, struct unix_msg *um, int flags, const struct sock_addr *to) {
+    return s->type == SOCK_STREAM ? stream_send(s, um, flags) : dgram_send(s, um, to);
 }
 
-static i64 sock_recv(struct usock *s, void *out, u64 len, int flags, struct sock_addr *from) {
-    return s->type == SOCK_STREAM ? stream_recv(s, out, len, flags, from) : dgram_recv(s, out, len, flags, from);
+static i64 sock_recv(struct usock *s, struct unix_msg *um, int flags, struct sock_addr *from) {
+    return s->type == SOCK_STREAM ? stream_recv(s, um, flags, from) : dgram_recv(s, um, flags, from);
+}
+
+/* read() and write(), and send() and recv(): one buffer; descriptors received are closed */
+static i64 sock_io(struct usock *s, void *buf, u64 len, int flags, struct sock_addr *addr, bool send) {
+    struct uvec v = {(u64)buf, len};
+    struct unix_msg um = {.iov = &v, .iovcnt = 1, .len = len};
+    i64 r = send ? sock_send(s, &um, flags, addr) : sock_recv(s, &um, flags, addr);
+    unix_put_fds(um.fds, um.nfds);
+    return r;
 }
 
 static i64 unix_vn_read(struct vnode *v, u64 off, void *out, u64 n) {
     (void)off;
-    return sock_recv(v->priv, out, n, 0, NULL);
+    return sock_io(v->priv, out, n, 0, NULL, false);
 }
 
 static i64 unix_vn_write(struct vnode *v, u64 off, const void *in, u64 n) {
     (void)off;
-    return sock_send(v->priv, in, n, 0, NULL);
+    return sock_io(v->priv, (void *)in, n, 0, NULL, true);
 }
 
 static int unix_vn_stat(struct vnode *v, struct vnode_stat *st) {
@@ -732,12 +878,14 @@ int unix_listen(struct file *f, int backlog) {
     return err;
 }
 
-/* accept(): the oldest pending connection. Waits (interruptible) unless the listener is O_NONBLOCK. */
+/* accept(): the oldest pending connection. Waits (interruptible; SO_RCVTIMEO: -EAGAIN when it
+   passes) unless the listener is O_NONBLOCK. */
 int unix_accept(struct file *f, struct file **out, struct sock_addr *peer) {
     struct usock *s = sock_of(f);
     if (!s) return -ENOTSOCK;
     if (s->type != SOCK_STREAM && s->type != SOCK_SEQPACKET) return -EOPNOTSUPP;
     bool nb = f->flags & O_NONBLOCK;
+    u64 deadline = deadline_of(s->rcvtimeo);
     struct usock *e = NULL;
     int err = 0;
     u64 fl = irq_save();
@@ -751,10 +899,7 @@ int unix_accept(struct file *f, struct file **out, struct sock_addr *peer) {
             err = -EAGAIN;
             break;
         }
-        if (waitqueue_wait_intr(&s->wait) < 0) {
-            err = -EINTR;
-            break;
-        }
+        if ((err = sock_wait(&s->wait, deadline))) break;
     }
     if (!err) {
         e = s->bl_head;
@@ -918,7 +1063,7 @@ int unix_getname(struct file *f, bool peer, struct sock_addr *out) {
     return t ? 0 : -ENOTCONN;
 }
 
-i64 unix_send(struct file *f, const void *buf, u64 len, int flags, const struct sock_addr *to) {
+i64 unix_sendmsg(struct file *f, struct unix_msg *um, int flags, const struct sock_addr *to) {
     struct usock *s = sock_of(f);
     if (!s) return -ENOTSOCK;
     if (flags & MSG_OOB) return -EOPNOTSUPP;
@@ -926,19 +1071,137 @@ i64 unix_send(struct file *f, const void *buf, u64 len, int flags, const struct 
     struct thread *t = thread_current();
     bool nb = t->io_nonblock;
     t->io_nonblock = (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
-    i64 r = sock_send(s, buf, len, flags, to);
+    i64 r = sock_send(s, um, flags, to);
     t->io_nonblock = nb;
     return r;
 }
 
-i64 unix_recv(struct file *f, void *buf, u64 len, int flags, struct sock_addr *from) {
+i64 unix_recvmsg(struct file *f, struct unix_msg *um, int flags, struct sock_addr *from) {
     struct usock *s = sock_of(f);
     if (!s) return -ENOTSOCK;
     if (flags & MSG_OOB) return -EOPNOTSUPP;
     struct thread *t = thread_current();
     bool nb = t->io_nonblock;
     t->io_nonblock = (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
-    i64 r = sock_recv(s, buf, len, flags, from);
+    i64 r = sock_recv(s, um, flags, from);
     t->io_nonblock = nb;
     return r;
+}
+
+i64 unix_send(struct file *f, const void *buf, u64 len, int flags, const struct sock_addr *to) {
+    struct uvec v = {(u64)buf, len};
+    struct unix_msg um = {.iov = &v, .iovcnt = 1, .len = len};
+    return unix_sendmsg(f, &um, flags, to);
+}
+
+i64 unix_recv(struct file *f, void *buf, u64 len, int flags, struct sock_addr *from) {
+    struct uvec v = {(u64)buf, len};
+    struct unix_msg um = {.iov = &v, .iovcnt = 1, .len = len};
+    i64 r = unix_recvmsg(f, &um, flags, from);
+    unix_put_fds(um.fds, um.nfds);
+    return r;
+}
+
+/* ---- socket options (sock_getsockopt, sock_setsockopt) ---- */
+
+int unix_getsockopt(struct file *f, int level, int name, void *val, int *len) {
+    struct usock *s = sock_of(f);
+    if (!s) return -ENOTSOCK;
+    if (level != SOL_SOCKET) return -EOPNOTSUPP;   /* AF_UNIX has no protocol options */
+    int v;
+    u64 fl;
+    switch (name) {
+    case SO_TYPE: v = s->type; break;
+    case SO_DOMAIN: v = AF_UNIX; break;
+    case SO_PROTOCOL: v = 0; break;
+    case SO_ERROR:
+        fl = irq_save();
+        v = s->so_error;
+        s->so_error = 0;
+        irq_restore(fl);
+        break;
+    case SO_ACCEPTCONN: v = s->state == US_LISTENING; break;
+    case SO_SNDBUF: v = (int)s->sndbuf; break;
+    case SO_RCVBUF: v = (int)s->rcvbuf; break;
+    case SO_REUSEADDR: v = s->reuseaddr; break;
+    case SO_KEEPALIVE: v = s->keepalive; break;
+    case SO_PASSCRED: v = s->passcred; break;
+    case SO_RCVLOWAT: v = s->rcvlowat; break;
+    case SO_LINGER: {
+        i32 l[2] = {s->linger_on, s->linger};
+        memcpy(val, l, sizeof l);
+        *len = sizeof l;
+        return 0;
+    }
+    case SO_PEERCRED: {   /* a listener: its own (as Linux's listen); no peer: the overflow ids */
+        struct sock_cred c = {0, OVERFLOW_ID, OVERFLOW_ID};
+        fl = irq_save();
+        if (s->state == US_LISTENING) c = s->cred;
+        else if (s->peer_cred.pid) c = s->peer_cred;
+        irq_restore(fl);
+        i32 u[3] = {(i32)c.pid, (i32)c.uid, (i32)c.gid};
+        memcpy(val, u, sizeof u);
+        *len = sizeof u;
+        return 0;
+    }
+    case SO_RCVTIMEO:
+    case SO_SNDTIMEO: {
+        u64 ns = name == SO_RCVTIMEO ? s->rcvtimeo : s->sndtimeo;
+        i64 tv[2] = {(i64)(ns / 1000000000), (i64)(ns % 1000000000 / 1000)};
+        memcpy(val, tv, sizeof tv);
+        *len = sizeof tv;
+        return 0;
+    }
+    default: return -ENOPROTOOPT;
+    }
+    memcpy(val, &v, sizeof v);
+    *len = sizeof v;
+    return 0;
+}
+
+/* A buffer size: at most twice the maximum, at least the minimum */
+static u32 buf_size(int v, u32 min) {
+    u32 x = MIN((u32)v, (u32)UNIX_BUF_MAX);
+    return MAX(x * 2, min);
+}
+
+int unix_setsockopt(struct file *f, int level, int name, const void *val, int len) {
+    struct usock *s = sock_of(f);
+    if (!s) return -ENOTSOCK;
+    if (level != SOL_SOCKET) return -EOPNOTSUPP;
+    if (len < (int)sizeof(int)) return -EINVAL;
+    int v;
+    memcpy(&v, val, sizeof v);
+    switch (name) {
+    case SO_SNDBUF: s->sndbuf = buf_size(v, UNIX_MIN_SNDBUF); break;
+    case SO_RCVBUF: s->rcvbuf = buf_size(v, UNIX_MIN_RCVBUF); break;
+    case SO_REUSEADDR: s->reuseaddr = v != 0; break;
+    case SO_KEEPALIVE: s->keepalive = v != 0; break;
+    case SO_PASSCRED: s->passcred = v != 0; break;
+    case SO_RCVLOWAT: s->rcvlowat = v < 0 ? 0x7fffffff : v ? v : 1; break;
+    case SO_LINGER: {
+        i32 l[2];
+        if (len < (int)sizeof l) return -EINVAL;
+        memcpy(l, val, sizeof l);
+        s->linger_on = l[0] != 0;
+        if (l[0]) s->linger = l[1];
+        break;
+    }
+    case SO_RCVTIMEO:
+    case SO_SNDTIMEO: {   /* sock_set_timeout: 0 is no timeout, a negative one does not wait */
+        i64 tv[2];
+        if (len < (int)sizeof tv) return -EINVAL;
+        memcpy(tv, val, sizeof tv);
+        if (tv[1] < 0 || tv[1] >= 1000000) return -EDOM;
+        u64 ns;
+        if (tv[0] < 0) ns = 1;
+        else if (tv[0] >= 1000000000) ns = 0;   /* beyond the scheduler's limit: none */
+        else ns = (u64)tv[0] * 1000000000 + (u64)tv[1] * 1000;
+        if (name == SO_RCVTIMEO) s->rcvtimeo = ns;
+        else s->sndtimeo = ns;
+        break;
+    }
+    default: return -ENOPROTOOPT;
+    }
+    return 0;
 }

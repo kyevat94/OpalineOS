@@ -32,6 +32,31 @@
 #define MSG_DONTWAIT 0x40
 #define MSG_WAITALL 0x100
 #define MSG_NOSIGNAL 0x4000
+#define MSG_CTRUNC 0x8
+#define MSG_WAITFORONE 0x10000
+#define MSG_CMSG_CLOEXEC 0x40000000
+
+#define SOL_SOCKET 1
+#define SO_REUSEADDR 2
+#define SO_TYPE 3
+#define SO_ERROR 4
+#define SO_SNDBUF 7
+#define SO_RCVBUF 8
+#define SO_KEEPALIVE 9
+#define SO_LINGER 13
+#define SO_PASSCRED 16
+#define SO_PEERCRED 17
+#define SO_RCVLOWAT 18
+#define SO_RCVTIMEO 20
+#define SO_SNDTIMEO 21
+#define SO_ACCEPTCONN 30
+#define SO_PROTOCOL 38
+#define SO_DOMAIN 39
+
+#define SCM_RIGHTS 1
+#define SCM_CREDENTIALS 2
+#define SCM_MAX_FD 253         /* descriptors in one SCM_RIGHTS message */
+#define UIO_MAXIOV 1024
 
 #define SHUT_RD 0
 #define SHUT_WR 1
@@ -67,5 +92,42 @@ int unix_getname(struct file *f, bool peer, struct sock_addr *out);
    sender's address (len 0 if unnamed or nothing was received). */
 i64 unix_send(struct file *f, const void *buf, u64 len, int flags, const struct sock_addr *to);
 i64 unix_recv(struct file *f, void *buf, u64 len, int flags, struct sock_addr *from);
+
+/* A process and its ids: SO_PEERCRED's (effective ids), SCM_CREDENTIALS' (what the sender gave, by
+   default its real ids) */
+struct sock_cred {
+    u64 pid;
+    u32 uid, gid;
+};
+
+/* A user buffer (checked by the caller) */
+struct uvec {
+    u64 base, len;
+};
+
+/* sendmsg/recvmsg: the data in iovcnt user buffers (len bytes in all), and the ancillary data.
+   fds: an array of SCM_MAX_FD file pointers (kmalloc'd) holding nfds references. A send takes the
+   array and its references when it queues them (fds then NULL, nfds 0); a recv hands back the
+   descriptors received; either way the caller puts what is left with unix_put_fds. creds: on a send,
+   cred is the SCM_CREDENTIALS to send (already checked); on a recv, the receiver has SO_PASSCRED
+   and cred is the message's. flags_out: MSG_TRUNC (a datagram was cut short). */
+struct unix_msg {
+    const struct uvec *iov;
+    u32 iovcnt;
+    u64 len;
+    struct file **fds;
+    u32 nfds;
+    bool creds;
+    struct sock_cred cred;
+    int flags_out;
+};
+i64 unix_sendmsg(struct file *f, struct unix_msg *m, int flags, const struct sock_addr *to);
+i64 unix_recvmsg(struct file *f, struct unix_msg *m, int flags, struct sock_addr *from);
+void unix_put_fds(struct file **fds, u32 n);   /* interrupts on */
+/* getsockopt/setsockopt: val is a kernel buffer (get: 16 bytes, *len gets the value's length; set:
+   the first MIN(len, 16) bytes of the user's). Level SOL_SOCKET only (-EOPNOTSUPP), unknown
+   options -ENOPROTOOPT. */
+int unix_getsockopt(struct file *f, int level, int name, void *val, int *len);
+int unix_setsockopt(struct file *f, int level, int name, const void *val, int len);
 
 #endif

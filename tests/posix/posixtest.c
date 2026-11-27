@@ -3034,6 +3034,296 @@ static void test_unix_messages(void) {
     unlink(ps);
 }
 
+/* ---- E7.5: sendmsg/recvmsg, SCM_RIGHTS, SCM_CREDENTIALS, socket options ---- */
+
+static int send_fds(int s, const int *fds, int n, const char *byte) {
+    union {
+        char buf[CMSG_SPACE(4 * 4)];
+        struct cmsghdr align;
+    } u;
+    memset(&u, 0, sizeof u);
+    struct iovec v = {(void *)byte, 1};
+    struct msghdr m = {0};
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = u.buf;
+    m.msg_controllen = CMSG_SPACE(4 * n);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(4 * n);
+    memcpy(CMSG_DATA(c), fds, 4 * n);
+    return (int)sendmsg(s, &m, 0);
+}
+
+/* One byte and room for `room` descriptors: the number received (-1: error), *mflags msg_flags */
+static int recv_fds(int s, int *fds, int room, int flags, int *mflags) {
+    union {
+        char buf[CMSG_SPACE(4 * 4)];
+        struct cmsghdr align;
+    } u;
+    char byte;
+    struct iovec v = {&byte, 1};
+    struct msghdr m = {0};
+    m.msg_iov = &v;
+    m.msg_iovlen = 1;
+    m.msg_control = u.buf;
+    m.msg_controllen = CMSG_LEN(4 * room);
+    if (recvmsg(s, &m, flags) != 1) return -1;
+    *mflags = m.msg_flags;
+    int n = 0;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);   /* the only one: musl's CMSG_NXTHDR trips -Wsign-compare */
+    if (c)
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+            n = (int)((c->cmsg_len - CMSG_LEN(0)) / 4);
+            memcpy(fds, CMSG_DATA(c), 4 * n);
+        }
+    return n;
+}
+
+static int get_int_opt(int s, int name) {
+    int v = -1;
+    socklen_t l = sizeof v;
+    return getsockopt(s, SOL_SOCKET, name, &v, &l) == 0 && l == sizeof v ? v : -100;
+}
+
+static void test_unix_msghdr(void) {
+    int sv[2], p[2], q[2], fl = 0, got[4], r;
+    char b[16] = {0};
+    /* iovecs both ways */
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
+    char x1[] = "ab", x2[] = "cde", x3[] = "f", y1[2], y2[2], y3[10];
+    struct iovec out[3] = {{x1, 2}, {x2, 3}, {x3, 1}}, in[3] = {{y1, 2}, {y2, 2}, {y3, 10}};
+    struct msghdr m = {0};
+    m.msg_iov = out;
+    m.msg_iovlen = 3;
+    ssize_t s1 = sendmsg(sv[0], &m, 0);
+    struct sockaddr_un from;
+    memset(&m, 0, sizeof m);
+    m.msg_name = &from;
+    m.msg_namelen = sizeof from;
+    m.msg_iov = in;
+    m.msg_iovlen = 3;
+    ssize_t s2 = recvmsg(sv[1], &m, 0);
+    CHECK(s1 == 6 && s2 == 6 && !memcmp(y1, "ab", 2) && !memcmp(y2, "cd", 2) && !memcmp(y3, "ef", 2) && m.msg_namelen == 0 &&
+              m.msg_flags == 0,
+          "sendmsg/recvmsg gather and scatter three iovecs (unnamed sender: msg_namelen 0)");
+    /* truncation */
+    send(sv[0], "0123456789", 10, 0);
+    memset(&m, 0, sizeof m);
+    struct iovec small = {b, 4};
+    m.msg_iov = &small;
+    m.msg_iovlen = 1;
+    CHECK(recvmsg(sv[1], &m, 0) == 4 && (m.msg_flags & MSG_TRUNC), "recvmsg of a datagram cut short sets MSG_TRUNC");
+    struct iovec many = {b, 1};
+    m.msg_iov = &many;
+    m.msg_iovlen = 1025;
+    CHECK(sendmsg(sv[0], &m, 0) < 0 && errno == EMSGSIZE, "sendmsg with more than UIO_MAXIOV iovecs: EMSGSIZE");
+    /* a descriptor over a dgram socketpair */
+    pipe(p);
+    r = send_fds(sv[0], &p[1], 1, "x");
+    int n = recv_fds(sv[1], got, 1, 0, &fl);
+    CHECK(r == 1 && n == 1 && got[0] != p[1] && write(got[0], "z", 1) == 1 && read(p[0], b, 1) == 1 && b[0] == 'z' &&
+              !(fcntl(got[0], F_GETFD) & FD_CLOEXEC),
+          "SCM_RIGHTS over a datagram socketpair: the new descriptor writes into the pipe");
+    close(got[0]);
+    /* MSG_CMSG_CLOEXEC */
+    send_fds(sv[0], &p[1], 1, "x");
+    n = recv_fds(sv[1], got, 1, MSG_CMSG_CLOEXEC, &fl);
+    CHECK(n == 1 && (fcntl(got[0], F_GETFD) & FD_CLOEXEC), "MSG_CMSG_CLOEXEC sets FD_CLOEXEC on received descriptors");
+    close(got[0]);
+    /* two descriptors in one message */
+    pipe(q);
+    int two[2] = {p[1], q[1]};
+    send_fds(sv[0], two, 2, "x");
+    n = recv_fds(sv[1], got, 2, 0, &fl);
+    CHECK(n == 2 && !(fl & MSG_CTRUNC) && write(got[0], "1", 1) == 1 && write(got[1], "2", 1) == 1 && read(p[0], b, 1) == 1 &&
+              b[0] == '1' && read(q[0], b, 1) == 1 && b[0] == '2',
+          "SCM_RIGHTS passes two descriptors in one message");
+    close(got[0]);
+    close(got[1]);
+    /* room for one: MSG_CTRUNC, the second is closed */
+    int qq[2] = {q[1], q[1]};
+    send_fds(sv[0], qq, 2, "x");
+    close(q[1]);
+    n = recv_fds(sv[1], got, 1, 0, &fl);
+    int g0 = n == 1 ? got[0] : -1;
+    if (g0 >= 0) close(g0);
+    CHECK(n == 1 && (fl & MSG_CTRUNC) && read(q[0], b, 1) == 0,
+          "a control buffer with room for one descriptor: MSG_CTRUNC, and the other one is closed");
+    close(q[0]);
+    /* a bad descriptor */
+    int bad = 999;
+    CHECK(send_fds(sv[0], &bad, 1, "x") < 0 && errno == EBADF, "SCM_RIGHTS with a bad descriptor: EBADF");
+    close(sv[0]);
+    close(sv[1]);
+
+    /* over a stream socketpair to a forked child */
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(p[1]);
+        close(sv[0]);
+        int fd = -1, f2;
+        if (recv_fds(sv[1], &fd, 1, 0, &f2) != 1) _exit(1);
+        _exit(write(fd, "hi", 2) == 2 ? 0 : 2);
+    }
+    close(sv[1]);
+    r = send_fds(sv[0], &p[1], 1, "x");
+    close(p[1]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(r == 1 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && read(p[0], b, 3) == 2 && !memcmp(b, "hi", 2) && read(p[0], b, 1) == 0,
+          "SCM_RIGHTS over a stream socketpair: a forked child writes through the pipe it received");
+    close(p[0]);
+    close(sv[0]);
+
+    /* a stream record boundary */
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    pipe(p);
+    send(sv[0], "abc", 3, 0);
+    send_fds(sv[0], &p[1], 1, "x");
+    send(sv[0], "def", 3, 0);
+    ssize_t first = recv(sv[1], b, sizeof b, 0);
+    n = recv_fds(sv[1], got, 1, 0, &fl);
+    ssize_t last = recv(sv[1], b + 3, sizeof b - 3, MSG_DONTWAIT);
+    CHECK(first == 3 && !memcmp(b, "abc", 3) && n == 1 && last == 3 && !memcmp(b + 3, "def", 3),
+          "stream: a message carrying descriptors is a record boundary");
+    if (n == 1) close(got[0]);
+    close(p[0]);
+    close(p[1]);
+
+    /* socket options */
+    CHECK(get_int_opt(sv[0], SO_TYPE) == SOCK_STREAM && get_int_opt(sv[0], SO_DOMAIN) == AF_UNIX &&
+              get_int_opt(sv[0], SO_PROTOCOL) == 0 && get_int_opt(sv[0], SO_ERROR) == 0 &&
+              get_int_opt(sv[0], SO_ACCEPTCONN) == 0,
+          "getsockopt: SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ERROR, SO_ACCEPTCONN");
+    struct ucred uc = {0};
+    socklen_t ul = sizeof uc;
+    CHECK(getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, &uc, &ul) == 0 && ul == sizeof uc && uc.pid == getpid() &&
+              uc.uid == geteuid() && uc.gid == getegid(),
+          "SO_PEERCRED of a socketpair: this process and its ids");
+    int v = 10000;
+    CHECK(setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &v, sizeof v) == 0 && get_int_opt(sv[0], SO_RCVBUF) == 20000,
+          "SO_RCVBUF stores twice the value set");
+    socklen_t l1 = 4;
+    CHECK(getsockopt(sv[0], SOL_SOCKET, 12345, &v, &l1) < 0 && errno == ENOPROTOOPT &&
+              setsockopt(sv[0], SOL_SOCKET, 12345, &v, sizeof v) < 0 && errno == ENOPROTOOPT,
+          "an unknown SOL_SOCKET option: ENOPROTOOPT");
+    CHECK(getsockopt(sv[0], 6, 1, &v, &l1) < 0 && errno == EOPNOTSUPP && setsockopt(sv[0], 6, 1, &v, sizeof v) < 0 &&
+              errno == EOPNOTSUPP,
+          "another level on an AF_UNIX socket: EOPNOTSUPP");
+    CHECK(setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &v, 2) < 0 && errno == EINVAL, "setsockopt with a short optlen: EINVAL");
+    close(sv[0]);
+    close(sv[1]);
+    int ls = socket(AF_UNIX, SOCK_STREAM, 0), us = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strcpy(a.sun_path, "/tmp/e75-opts.sock");
+    unlink(a.sun_path);
+    ul = sizeof uc;
+    CHECK(bind(ls, (struct sockaddr *)&a, sizeof a) == 0 && listen(ls, 1) == 0 && get_int_opt(ls, SO_ACCEPTCONN) == 1 &&
+              getsockopt(us, SOL_SOCKET, SO_PEERCRED, &uc, &ul) == 0 && uc.pid == 0 && uc.uid == 65534 && uc.gid == 65534,
+          "SO_ACCEPTCONN of a listener; SO_PEERCRED without a peer: pid 0, the overflow ids");
+    close(ls);
+    close(us);
+    unlink(a.sun_path);
+
+    /* SO_RCVTIMEO */
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
+    struct timeval tv = {0, 200000}, tv2 = {0};
+    socklen_t tl = sizeof tv2;
+    struct timespec t0, t1;
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    getsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv2, &tl);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    r = (int)recv(sv[1], b, 1, 0);
+    int e = errno;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    CHECK(r < 0 && e == EAGAIN && ms >= 190 && ms < 3000 && tv2.tv_sec == 0 && tv2.tv_usec == 200000,
+          "SO_RCVTIMEO 200 ms: recv fails with EAGAIN after the timeout");
+    tv.tv_usec = 1000000;
+    CHECK(setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) < 0 && errno == EDOM, "SO_RCVTIMEO with tv_usec 1000000: EDOM");
+
+    /* SCM_CREDENTIALS with SO_PASSCRED */
+    int one = 1;
+    setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
+    send(sv[0], "c", 1, 0);
+    union {
+        char buf[CMSG_SPACE(sizeof(struct ucred))];
+        struct cmsghdr align;
+    } cu;
+    struct iovec cv = {b, 1};
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &cv;
+    m.msg_iovlen = 1;
+    m.msg_control = cu.buf;
+    m.msg_controllen = sizeof cu.buf;
+    r = (int)recvmsg(sv[1], &m, 0);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    struct ucred rc = {0};
+    if (c) memcpy(&rc, CMSG_DATA(c), sizeof rc);
+    CHECK(r == 1 && c && c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len == CMSG_LEN(sizeof rc) && rc.pid == getpid() &&
+              rc.uid == getuid() && rc.gid == getgid() && get_int_opt(sv[1], SO_PASSCRED) == 1,
+          "SO_PASSCRED: recvmsg delivers the sender's SCM_CREDENTIALS");
+    pid = fork();
+    if (pid == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(10);
+        struct ucred cr = {getpid(), 0, 0};
+        memset(&m, 0, sizeof m);
+        memset(&cu, 0, sizeof cu);
+        m.msg_iov = &cv;
+        m.msg_iovlen = 1;
+        m.msg_control = cu.buf;
+        m.msg_controllen = sizeof cu.buf;
+        c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_CREDENTIALS;
+        c->cmsg_len = CMSG_LEN(sizeof cr);
+        memcpy(CMSG_DATA(c), &cr, sizeof cr);
+        if (sendmsg(sv[0], &m, 0) >= 0 || errno != EPERM) _exit(11);
+        cr.uid = 1000;
+        cr.gid = 1000;
+        memcpy(CMSG_DATA(c), &cr, sizeof cr);
+        _exit(sendmsg(sv[0], &m, 0) == 1 ? 0 : 12);
+    }
+    waitpid(pid, &st, 0);
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &cv;
+    m.msg_iovlen = 1;
+    m.msg_control = cu.buf;
+    m.msg_controllen = sizeof cu.buf;
+    r = (int)recvmsg(sv[1], &m, MSG_DONTWAIT);
+    c = CMSG_FIRSTHDR(&m);
+    if (c) memcpy(&rc, CMSG_DATA(c), sizeof rc);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && r == 1 && c && rc.pid == pid && rc.uid == 1000,
+          "SCM_CREDENTIALS as user 1000: forging uid 0 is EPERM, its own ids are delivered");
+
+    /* sendmmsg/recvmmsg */
+    char *txt[3] = {"1", "22", "333"};
+    struct iovec sio[3], rio[3];
+    char rb[3][8];
+    struct mmsghdr mm[3], rm[3];
+    memset(mm, 0, sizeof mm);
+    memset(rm, 0, sizeof rm);
+    for (int i = 0; i < 3; i++) {
+        sio[i] = (struct iovec){txt[i], strlen(txt[i])};
+        rio[i] = (struct iovec){rb[i], 8};
+        mm[i].msg_hdr.msg_iov = &sio[i];
+        mm[i].msg_hdr.msg_iovlen = 1;
+        rm[i].msg_hdr.msg_iov = &rio[i];
+        rm[i].msg_hdr.msg_iovlen = 1;
+    }
+    one = 0;
+    setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
+    int ns = sendmmsg(sv[0], mm, 3, 0), nr = recvmmsg(sv[1], rm, 3, MSG_DONTWAIT, NULL);
+    CHECK(ns == 3 && nr == 3 && mm[2].msg_len == 3 && rm[0].msg_len == 1 && rm[1].msg_len == 2 && rm[2].msg_len == 3 &&
+              !memcmp(rb[2], "333", 3),
+          "sendmmsg and recvmmsg of three messages");
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -3118,6 +3408,7 @@ int main(int argc, char **argv) {
     test_special_files();
     test_unix_sockets();
     test_unix_messages();
+    test_unix_msghdr();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

@@ -33,6 +33,7 @@
 #define EMLINK       31
 #define ESPIPE       29
 #define EPIPE        32
+#define EDOM         33
 #define ERANGE       34
 #define EDEADLK      35
 #define ENAMETOOLONG 36
@@ -44,6 +45,7 @@
 #define EMSGSIZE     90
 #define EPROTOTYPE   91
 #define ENOPROTOOPT  92
+#define ENOBUFS     105
 #define EPROTONOSUPPORT 93
 #define ESOCKTNOSUPPORT 94
 #define EOPNOTSUPP   95

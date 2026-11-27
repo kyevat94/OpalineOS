@@ -55,6 +55,7 @@ enum {
     SYS_getitimer = 36, SYS_alarm = 37, SYS_setitimer = 38,
     SYS_sendto = 44, SYS_recvfrom = 45, SYS_socketpair = 53, SYS_socket = 41, SYS_connect = 42, SYS_accept = 43,
     SYS_shutdown = 48, SYS_bind = 49, SYS_listen = 50, SYS_accept4 = 288,
+    SYS_sendmsg = 46, SYS_recvmsg = 47, SYS_setsockopt = 54, SYS_getsockopt = 55, SYS_recvmmsg = 299, SYS_sendmmsg = 307,
     SYS_sendfile = 40, SYS_getsockname = 51, SYS_getpeername = 52, SYS_prctl = 157, SYS_preadv = 295,
     SYS_pwritev = 296, SYS_membarrier = 324, SYS_copy_file_range = 326, SYS_statfs = 137, SYS_fstatfs = 138, SYS_preadv2 = 327, SYS_pwritev2 = 328,
     SYS_times = 100, SYS_mknod = 133, SYS_sched_get_priority_max = 146, SYS_sched_get_priority_min = 147,
@@ -666,6 +667,292 @@ static i64 sys_getname(u64 fd, u64 addr, u64 len_addr, bool peer) {
     if (e) return e;
     put_addr(addr, len_addr, len, &a);
     return 0;
+}
+
+/* ---- sendmsg/recvmsg, sendmmsg/recvmmsg, socket options ---- */
+
+struct msghdr_k {   /* struct msghdr */
+    u64 name;
+    i32 namelen;
+    u32 pad;
+    u64 iov, iovlen, control, controllen;
+    i32 flags;
+    u32 pad2;
+};
+
+struct cmsghdr_k {   /* struct cmsghdr, followed by its data */
+    u64 len;
+    i32 level, type;
+};
+
+#define CMSG_HDR 16
+#define CMSG_ALIGN(n) (((n) + 7) & ~(u64)7)
+#define OPTMEM_MAX 20480       /* net.core.optmem_max: a bigger control buffer is ENOBUFS */
+#define MMSG_SIZE 64           /* struct mmsghdr: a msghdr, then msg_len */
+
+/* A msghdr from the user (copy_msghdr_from_user, import_iovec): the name length negative -EINVAL
+   (cut to a sockaddr_storage); more than UIO_MAXIOV buffers -EMSGSIZE, a negative length -EINVAL,
+   the total cut to MAX_RW_COUNT; every buffer checked for reading (send) or writing (recv). */
+static int get_msg(u64 addr, bool recv, struct msghdr_k *mh, struct uvec **iov, u64 *total) {
+    *iov = NULL;
+    *total = 0;
+    if (!user_ok(addr, sizeof *mh, recv)) return -EFAULT;
+    memcpy(mh, (const void *)addr, sizeof *mh);
+    if (mh->namelen < 0) return -EINVAL;
+    if (!mh->name) mh->namelen = 0;
+    if (mh->namelen > SOCKADDR_MAX) mh->namelen = SOCKADDR_MAX;
+    if (mh->iovlen > UIO_MAXIOV) return -EMSGSIZE;
+    if (!mh->iovlen) return 0;
+    if (!user_ok(mh->iov, mh->iovlen * sizeof(struct uvec), false)) return -EFAULT;
+    struct uvec *v = kmalloc(mh->iovlen * sizeof *v);
+    if (!v) return -ENOMEM;
+    memcpy(v, (const void *)mh->iov, mh->iovlen * sizeof *v);
+    u64 t = 0;
+    for (u64 i = 0; i < mh->iovlen; i++) {
+        int e = (i64)v[i].len < 0 ? -EINVAL : 0;
+        if (!e) v[i].len = MIN(v[i].len, MAX_RW_COUNT - t);
+        if (!e && v[i].len && !user_ok(v[i].base, v[i].len, recv)) e = -EFAULT;
+        if (e) {
+            kfree(v);
+            return e;
+        }
+        t += v[i].len;
+    }
+    *iov = v;
+    *total = t;
+    return 0;
+}
+
+/* sendmsg's control messages (__scm_send), SOL_SOCKET ones (others are skipped): SCM_RIGHTS (at
+   most SCM_MAX_FD descriptors in all, else -EINVAL; a bad one -EBADF), SCM_CREDENTIALS (an
+   unprivileged sender may give only its own pid and one of its uids and gids, else -EPERM); another
+   type, or a header that does not fit, -EINVAL. */
+static int scm_send(const u8 *ctl, u64 clen, struct unix_msg *um) {
+    for (u64 off = 0; off + CMSG_HDR <= clen;) {
+        struct cmsghdr_k h;
+        memcpy(&h, ctl + off, sizeof h);
+        if (h.len < CMSG_HDR || h.len > clen - off) return -EINVAL;
+        const u8 *d = ctl + off + CMSG_HDR;
+        u64 dlen = h.len - CMSG_HDR;
+        off += CMSG_ALIGN(h.len);
+        if (h.level != SOL_SOCKET) continue;
+        if (h.type == SCM_RIGHTS) {
+            u64 n = dlen / 4;
+            if (!n) continue;
+            if (um->nfds + n > SCM_MAX_FD) return -EINVAL;
+            if (!um->fds && !(um->fds = kmalloc(SCM_MAX_FD * sizeof *um->fds))) return -ENOMEM;
+            for (u64 i = 0; i < n; i++) {
+                i32 fd;
+                memcpy(&fd, d + 4 * i, 4);
+                struct file *f = fd < 0 ? NULL : get_file((u64)fd);
+                if (!f) return -EBADF;
+                file_ref(f);
+                um->fds[um->nfds++] = f;
+            }
+        } else if (h.type == SCM_CREDENTIALS) {
+            if (dlen != 12) return -EINVAL;
+            i32 u[3];
+            memcpy(u, d, sizeof u);
+            const struct cred *c = cred_current();
+            u32 uid = (u32)u[1], gid = (u32)u[2];
+            bool ok = (i64)u[0] == (i64)self()->pid && (uid == c->uid || uid == c->euid || uid == c->suid) &&
+                      (gid == c->gid || gid == c->egid || gid == c->sgid);
+            if (!ok && c->euid != 0) return -EPERM;
+            um->creds = true;
+            um->cred = (struct sock_cred){.pid = (u64)(u32)u[0], .uid = uid, .gid = gid};
+        } else return -EINVAL;
+    }
+    return 0;
+}
+
+static i64 do_sendmsg(struct file *f, u64 addr, u64 flags) {
+    struct msghdr_k mh;
+    struct uvec *iov;
+    struct unix_msg um = {0};
+    int e = get_msg(addr, false, &mh, &iov, &um.len);
+    um.iov = iov;
+    um.iovcnt = (u32)mh.iovlen;
+    struct sock_addr to;
+    u8 *ctl = NULL;
+    if (!e && mh.namelen) e = get_sockaddr(mh.name, (u64)mh.namelen, &to);
+    if (!e && mh.controllen) {
+        if (mh.controllen > OPTMEM_MAX) e = -ENOBUFS;
+        else if (!user_ok(mh.control, mh.controllen, false)) e = -EFAULT;
+        else if (!(ctl = kmalloc(mh.controllen))) e = -ENOMEM;
+        else {
+            memcpy(ctl, (const void *)mh.control, mh.controllen);
+            e = scm_send(ctl, mh.controllen, &um);
+        }
+    }
+    i64 r = e ? e : unix_sendmsg(f, &um, (int)flags, mh.namelen ? &to : NULL);
+    unix_put_fds(um.fds, um.nfds);
+    kfree(ctl);
+    kfree(iov);
+    return r;
+}
+
+/* recvmsg's control buffer (put_cmsg, scm_detach_fds): what does not fit sets MSG_CTRUNC */
+struct cmsg_out {
+    u64 p, left;
+    int flags;
+};
+
+static void put_cmsg(struct cmsg_out *o, int type, const void *data, u64 len) {
+    if (o->left < CMSG_HDR) {
+        o->flags |= MSG_CTRUNC;
+        return;
+    }
+    u64 cl = CMSG_HDR + len;
+    if (o->left < cl) {
+        o->flags |= MSG_CTRUNC;
+        cl = o->left;
+    }
+    struct cmsghdr_k h = {cl, SOL_SOCKET, type};
+    memcpy((void *)o->p, &h, sizeof h);
+    memcpy((void *)(o->p + CMSG_HDR), data, cl - CMSG_HDR);
+    u64 adv = MIN(CMSG_ALIGN(CMSG_HDR + len), o->left);
+    o->p += adv;
+    o->left -= adv;
+}
+
+/* The descriptors received: installed as far as the buffer has room (and there are free
+   descriptors), the rest closed */
+static void put_fds(struct cmsg_out *o, struct unix_msg *um, bool cloexec) {
+    u64 max = o->left > CMSG_HDR ? (o->left - CMSG_HDR) / 4 : 0;
+    u32 i = 0;
+    for (; i < um->nfds && i < max; i++) {
+        int fd = install(um->fds[i], 0, cloexec);
+        if (fd < 0) break;
+        memcpy((void *)(o->p + CMSG_HDR + 4 * i), &fd, 4);
+    }
+    if (i) {
+        struct cmsghdr_k h = {CMSG_HDR + 4 * (u64)i, SOL_SOCKET, SCM_RIGHTS};
+        memcpy((void *)o->p, &h, sizeof h);
+        u64 adv = MIN(CMSG_ALIGN(CMSG_HDR + 4 * (u64)i), o->left);
+        o->p += adv;
+        o->left -= adv;
+    }
+    if (i < um->nfds) o->flags |= MSG_CTRUNC;
+    for (u32 j = i; j < um->nfds; j++) file_put(um->fds[j]);
+    kfree(um->fds);
+    um->fds = NULL;
+    um->nfds = 0;
+}
+
+/* recvmsg: the data scattered over the buffers; msg_name gets the sender's address (msg_namelen
+   its length, 0 if unnamed), the control buffer SCM_CREDENTIALS (with SO_PASSCRED) and then
+   SCM_RIGHTS, msg_controllen what was written, msg_flags MSG_TRUNC and MSG_CTRUNC. */
+static i64 do_recvmsg(struct file *f, u64 addr, u64 flags) {
+    struct msghdr_k mh;
+    struct uvec *iov;
+    struct unix_msg um = {0};
+    int e = get_msg(addr, true, &mh, &iov, &um.len);
+    um.iov = iov;
+    um.iovcnt = (u32)mh.iovlen;
+    struct cmsg_out o = {mh.control, mh.control ? mh.controllen : 0, 0};
+    if (!e && mh.namelen && !user_ok(mh.name, (u64)mh.namelen, true)) e = -EFAULT;
+    if (!e && o.left && !user_ok(o.p, o.left, true)) e = -EFAULT;
+    struct sock_addr from;
+    i64 r = e ? e : unix_recvmsg(f, &um, (int)flags, &from);
+    kfree(iov);
+    if (r < 0) {
+        unix_put_fds(um.fds, um.nfds);
+        return r;
+    }
+    o.flags = um.flags_out;
+    if (um.creds) {
+        i32 u[3] = {(i32)um.cred.pid, (i32)um.cred.uid, (i32)um.cred.gid};
+        put_cmsg(&o, SCM_CREDENTIALS, u, sizeof u);
+    }
+    if (um.nfds) put_fds(&o, &um, flags & MSG_CMSG_CLOEXEC);
+    struct msghdr_k *u = (struct msghdr_k *)addr;
+    if (mh.name) {
+        memcpy((void *)mh.name, from.data, MIN((u64)mh.namelen, (u64)from.len));
+        u->namelen = (i32)from.len;
+    }
+    u->controllen = o.p - mh.control;
+    u->flags = o.flags;
+    return r;
+}
+
+static i64 sys_msg(u64 fd, u64 addr, u64 flags, bool send) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    if (e) return e;
+    return send ? do_sendmsg(f, addr, flags) : do_recvmsg(f, addr, flags);
+}
+
+/* sendmmsg/recvmmsg: sendmsg/recvmsg on each of up to UIO_MAXIOV messages, msg_len set; the
+   number done, or the first one's error. recvmmsg: MSG_WAITFORONE stops waiting after the first;
+   the timeout (EINVAL if invalid) is looked at after each message, as Linux, and gets the time left. */
+static i64 sys_mmsg(u64 fd, u64 vec, u64 vlen, u64 flags, u64 timeout, bool send) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    if (e) return e;
+    u64 deadline = 0;
+    if (timeout) {
+        if (!user_ok(timeout, 16, true)) return -EFAULT;
+        i64 ts[2];
+        memcpy(ts, (const void *)timeout, sizeof ts);
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+        u64 sec = MIN((u64)ts[0], (u64)1000000000);
+        deadline = time_monotonic_ns() + sec * 1000000000 + (u64)ts[1];
+    }
+    if (vlen > UIO_MAXIOV) vlen = UIO_MAXIOV;
+    u64 i = 0;
+    i64 r = 0;
+    while (i < vlen) {
+        u64 m = vec + i * MMSG_SIZE;
+        if (!user_ok(m + 56, 4, true)) {
+            r = -EFAULT;
+            break;
+        }
+        r = send ? do_sendmsg(f, m, flags) : do_recvmsg(f, m, flags);
+        if (r < 0) break;
+        *(u32 *)(m + 56) = (u32)r;
+        i++;
+        if (flags & MSG_WAITFORONE) flags |= MSG_DONTWAIT;
+        if (deadline && time_monotonic_ns() >= deadline) break;
+    }
+    if (deadline) {
+        u64 now = time_monotonic_ns(), left = deadline > now ? deadline - now : 0;
+        i64 ts[2] = {(i64)(left / 1000000000), (i64)(left % 1000000000)};
+        memcpy((void *)timeout, ts, sizeof ts);
+    }
+    return i ? (i64)i : r;
+}
+
+/* getsockopt: *optlen (read first, negative EINVAL) gets the length written, at most the value's */
+static i64 sys_getsockopt(u64 fd, u64 level, u64 name, u64 val, u64 len_addr) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    if (e) return e;
+    if (!user_ok(len_addr, 4, true)) return -EFAULT;
+    int len = *(const int *)len_addr;
+    if (len < 0) return -EINVAL;
+    u8 buf[16];
+    int vlen;
+    if ((e = unix_getsockopt(f, (int)level, (int)name, buf, &vlen))) return e;
+    if (len > vlen) len = vlen;
+    if (len && !user_ok(val, (u64)len, true)) return -EFAULT;
+    memcpy((void *)val, buf, (u64)len);
+    *(int *)len_addr = len;
+    return 0;
+}
+
+/* setsockopt: optlen negative or shorter than an int EINVAL, an unreadable value EFAULT */
+static i64 sys_setsockopt(u64 fd, u64 level, u64 name, u64 val, u64 len) {
+    struct file *f;
+    int e = get_sock(fd, &f);
+    if (e) return e;
+    if ((i32)len < 0) return -EINVAL;
+    u8 buf[16] = {0};
+    u64 n = MIN((u64)(u32)len, sizeof buf);
+    if ((int)level == SOL_SOCKET && n >= sizeof(int)) {
+        if (!user_ok(val, n, false)) return -EFAULT;
+        memcpy(buf, (const void *)val, n);
+    }
+    return unix_setsockopt(f, (int)level, (int)name, buf, (int)len);
 }
 
 static i64 sys_dup(u64 fd, int min_fd, bool cloexec) {
@@ -1704,6 +1991,12 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_socketpair:    r = sys_socketpair(a, b, c, d); break;
     case SYS_sendto:        r = sys_sendrecv(a, b, c, d, e, g, true); break;
     case SYS_recvfrom:      r = sys_sendrecv(a, b, c, d, e, g, false); break;
+    case SYS_sendmsg:       r = sys_msg(a, b, c, true); break;
+    case SYS_recvmsg:       r = sys_msg(a, b, c, false); break;
+    case SYS_sendmmsg:      r = sys_mmsg(a, b, c, d, 0, true); break;
+    case SYS_recvmmsg:      r = sys_mmsg(a, b, c, d, e, false); break;
+    case SYS_getsockopt:    r = sys_getsockopt(a, b, c, d, e); break;
+    case SYS_setsockopt:    r = sys_setsockopt(a, b, c, d, e); break;
     case SYS_getsockname:   r = sys_getname(a, b, c, false); break;
     case SYS_getpeername:   r = sys_getname(a, b, c, true); break;
     case SYS_socket:        r = sys_socket(a, b, c); break;
