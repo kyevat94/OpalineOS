@@ -50,7 +50,7 @@ FONT = os.path.join(ROOT, "assets", "fonts", "console.fnt")
 USER_BUILD = os.path.join(BUILD, "user")
 ROOT_TREE = os.path.join(BUILD, "root")
 ROOTFS_SRC = os.path.join(ROOT, "rootfs")
-SYSTEM_PROGRAMS = {"sh": "system/bin/sh"}   # everything else goes to /apps/<name>
+SYSTEM_PROGRAMS = {"sh": "system/bin/sh", "env": "system/bin/env"}   # everything else goes to /apps/<name>
 PROGRAMS_SRC = os.path.join(ROOT, "programs")
 PROGRAMS_BUILD = os.path.join(BUILD, "programs")
 POSIX_SRC = os.path.join(ROOT, "tests", "posix")
@@ -246,7 +246,7 @@ def make_root_tree(programs, posix_programs=(), musl_programs=()):
     if os.path.isdir(ROOT_TREE):
         shutil.rmtree(ROOT_TREE)
     shutil.copytree(ROOTFS_SRC, ROOT_TREE)
-    for folder in ("dev", "home", "home/user", "root", "tmp"):   # mount points and empty folders (git keeps none)
+    for folder in ("dev", "home", "home/user", "root", "tmp", "bin", "usr/bin"):   # mount points and empty folders (git keeps none); /bin and /usr/bin hold efs3.SYMLINKS
         os.makedirs(os.path.join(ROOT_TREE, folder), exist_ok=True)
     for name in programs:
         dest = os.path.join(ROOT_TREE, *SYSTEM_PROGRAMS.get(name, "apps/" + name).split("/"))
