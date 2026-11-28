@@ -67,8 +67,9 @@ struct vnode;
  */
 struct memobj {
     int refs;                 /* areas using it (shared, or private of the file) */
+    int shared_refs;          /* of them, the shared ones: the last one going syncs */
     struct vnode *file;       /* NULL: shared anonymous memory */
-    bool writable;            /* some mapping may write: written back on sync */
+    bool writable;            /* some shared mapping may write: written back on sync (changed under lock) */
     u64 *pages;               /* physical address per page index, 0 = not loaded */
     u64 count;                /* entries in pages[] */
     struct mutex lock;
@@ -128,9 +129,12 @@ void memobj_sync(struct memobj *obj);       /* writes the pages back to the file
 /* read() got len bytes of the file at offset into buf: the cached pages of a writable mapping
    replace them (they hold the newest data; the file gets it on sync). */
 void memobj_read(struct memobj *obj, u64 offset, void *buf, u64 len);
-void memobj_written(struct memobj *obj, u64 offset, const void *data, u64 len);   /* write() went to the file */
-/* The file was truncated to `size`: cached data past it becomes zero (zeroed, not freed: other
-   address spaces may map the pages). */
+/* write() of the file: the file and the cached pages change together, under obj->lock, so truncate
+   and sync see both or neither. `data` is kernel memory (no fault under the lock). */
+i64 memobj_write(struct memobj *obj, u64 offset, const void *data, u64 len);
+/* truncate of the file, with the cached data past `size` zeroed in the same step (zeroed, not
+   freed: other address spaces may map the pages). memobj_truncated only zeroes. */
+int memobj_truncate(struct memobj *obj, u64 size);
 void memobj_truncated(struct memobj *obj, u64 size);
 /* The file's page cache with a reference (NULL: not mapped); memobj_put releases it. */
 struct memobj *vnode_memobj_get(struct vnode *v);

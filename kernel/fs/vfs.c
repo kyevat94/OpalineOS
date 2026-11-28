@@ -494,22 +494,43 @@ i64 vnode_read_at(struct vnode *v, u64 offset, void *buf, u64 len) {
     return r;
 }
 
+#define WRITE_BOUNCE (16 * 1024)
+
 i64 vnode_write_at(struct vnode *v, u64 offset, const void *buf, u64 len) {
     if (!v->ops->write) return -EINVAL;
-    i64 r = v->ops->write(v, offset, buf, len);
-    struct memobj *obj = r > 0 ? vnode_memobj_get(v) : NULL;
-    if (obj) {
-        memobj_written(obj, offset, buf, (u64)r);   /* the mappings see it */
-        memobj_put(obj);
+    struct memobj *obj = len ? vnode_memobj_get(v) : NULL;
+    if (!obj) return v->ops->write(v, offset, buf, len);   /* not mapped: straight from the caller's buffer */
+    /* Mapped: the file and its cached pages change together under the cache's lock, so the data goes
+       through a kernel buffer first. buf may be user memory, even a mapping of this very file, and must
+       not be touched (faulted, or copied onto itself) under that lock. */
+    u64 size = MIN(len, WRITE_BOUNCE);
+    u8 *bounce = kmalloc(size);
+    i64 done = 0, r = -ENOMEM;
+    for (u64 n; bounce && (u64)done < len; done += r) {
+        n = MIN(len - (u64)done, size);
+        memcpy(bounce, (const u8 *)buf + done, n);
+        r = memobj_write(obj, offset + (u64)done, bounce, n);
+        if (r <= 0) break;
+        if ((u64)r < n) {   /* short: what went is the result */
+            done += r;
+            break;
+        }
     }
-    return r;
+    kfree(bounce);
+    memobj_put(obj);
+    return done ? done : r;
 }
 
 int vnode_truncate(struct vnode *v, u64 size) {
+    struct memobj *obj = vnode_memobj_get(v);
+    if (obj) {   /* the cut and the zeroing in one step under the cache's lock: no write() or sync between */
+        int r = memobj_truncate(obj, size);
+        memobj_put(obj);
+        return r;
+    }
     int r = v->ops->truncate(v, size);
-    struct memobj *obj = r == 0 ? vnode_memobj_get(v) : NULL;
-    if (obj) {
-        memobj_truncated(obj, size);   /* the mappings see the cut data as zero */
+    if (r == 0 && (obj = vnode_memobj_get(v))) {   /* mapped meanwhile: it may have loaded the old data */
+        memobj_truncated(obj, size);
         memobj_put(obj);
     }
     return r;

@@ -312,7 +312,11 @@ static void test_private_file_maps(void) {
     char *m2 = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     char *m3 = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
     CHECK(m1 != MAP_FAILED && m2 != MAP_FAILED && m3 != MAP_FAILED, "three private mappings of one file");
-    if (m1 == MAP_FAILED || m2 == MAP_FAILED || m3 == MAP_FAILED) return;
+    if (m1 == MAP_FAILED || m2 == MAP_FAILED || m3 == MAP_FAILED) {
+        close(fd);
+        unlink("/tmp/private.bin");
+        return;
+    }
     char b = 0;
     /* both read the page first, so both map the same cached page */
     CHECK(peek(m1) == 'a' && peek(m2) == 'a', "both private mappings show the file");
@@ -353,7 +357,11 @@ static void test_private_file_maps(void) {
     char *s = fd >= 0 && write(fd, data, sizeof data) == sizeof data
                   ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     CHECK(s != MAP_FAILED && peek(s) == 'x' && peek(s + 4096) == 'x', "shared mapping of an 8 KiB file of 'x'");
-    if (s == MAP_FAILED) return;
+    if (s == MAP_FAILED) {
+        if (fd >= 0) close(fd);
+        unlink("/tmp/trunc.bin");
+        return;
+    }
     CHECK(ftruncate(fd, 100) == 0 && ftruncate(fd, 8192) == 0, "ftruncate to 100 bytes and back to 8 KiB");
     char back[8192];
     memset(back, '?', sizeof back);
@@ -376,6 +384,85 @@ static void test_private_file_maps(void) {
     munmap(s, 8192);
     close(fd);
     unlink("/tmp/trunc.bin");
+
+    /* a write as the first access to a page copies it at once: the cache stays the file's */
+    remove_tree("/tmp/private2.bin");
+    fd = open("/tmp/private2.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    memset(data, 'a', sizeof data);
+    m1 = fd >= 0 && write(fd, data, sizeof data) == sizeof data
+             ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    if (m1 != MAP_FAILED) m1[4096] = 'w';
+    m2 = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    b = 0;
+    CHECK(m1 != MAP_FAILED && m2 != MAP_FAILED && m1[4096] == 'w' && peek(m2 + 4096) == 'a' &&
+              pread(fd, &b, 1, 4096) == 1 && b == 'a',
+          "a private page written before it was read changes neither the file nor another mapping");
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+    if (m2 != MAP_FAILED) munmap(m2, 8192);
+
+    /* truncate(path) while a private mapping holds the cache: as ftruncate above */
+    memset(data, 'x', sizeof data);
+    m1 = fd >= 0 && pwrite(fd, data, sizeof data, 0) == sizeof data
+             ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(m1 != MAP_FAILED && peek(m1) == 'x' && peek(m1 + 4096) == 'x' && truncate("/tmp/private2.bin", 100) == 0 &&
+              truncate("/tmp/private2.bin", 8192) == 0,
+          "truncate() a privately mapped file to 100 bytes and back to 8 KiB");
+    p = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(p != MAP_FAILED && all_bytes(p, 'x', 100) && all_bytes(p + 100, 0, 8092) &&
+              (m1 == MAP_FAILED || all_bytes(m1 + 100, 0, 8092)),
+          "after truncate(), a new private mapping and the old one show zeros past the cut");
+    if (p != MAP_FAILED) munmap(p, 8192);
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+
+    /* write() from a private mapping of the same file, overlapping its target: the data written is
+       what the mapping showed before the write, in the file and in its cache */
+    static unsigned char pattern[8192], want[8192 + 100], got[8192 + 100];
+    for (size_t i = 0; i < sizeof pattern; i++) pattern[i] = (unsigned char)(i % 251);
+    memcpy(want, pattern, 100);
+    memcpy(want + 100, pattern, sizeof pattern);
+    m1 = fd >= 0 && pwrite(fd, pattern, sizeof pattern, 0) == sizeof pattern
+             ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(m1 != MAP_FAILED && pwrite(fd, m1, 8192, 100) == 8192, "pwrite() a private mapping of the file into it at +100");
+    p = fd >= 0 ? mmap(NULL, sizeof want, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(p != MAP_FAILED && !memcmp(p, want, sizeof want) && pread(fd, got, sizeof got, 0) == sizeof got &&
+              !memcmp(got, want, sizeof want),
+          "a new private mapping and read() show the data shifted by 100, not smeared");
+    if (p != MAP_FAILED) munmap(p, sizeof want);
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+
+    /* the last shared munmap writes the pages back, even while a private mapping keeps the cache */
+    m1 = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    s = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    b = 0;
+    if (m1 != MAP_FAILED) peek(m1);
+    if (s != MAP_FAILED) {
+        s[0] = 'S';
+        munmap(s, 8192);
+    }
+    CHECK(m1 != MAP_FAILED && s != MAP_FAILED && pread(fd, &b, 1, 0) == 1 && b == 'S',
+          "a shared write is in the file after its munmap while a private mapping remains");
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+
+    /* a private file mapping split by munmap, and its first part moved bigger by mremap */
+    memset(data, 'p', 4096);
+    memset(data + 4096, 'q', 4096);
+    m1 = fd >= 0 && ftruncate(fd, 0) == 0 && pwrite(fd, data, sizeof data, 0) == sizeof data &&
+                 pwrite(fd, "rrrr", 4, 8192) == 4
+             ? mmap(NULL, 3 * 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    m2 = MAP_FAILED;
+    if (m1 != MAP_FAILED) {
+        peek(m1);
+        peek(m1 + 4096);
+        peek(m1 + 8192);
+        if (munmap(m1 + 4096, 4096) == 0) m2 = mremap(m1, 4096, 3 * 4096, MREMAP_MAYMOVE);
+    }
+    CHECK(m2 != MAP_FAILED && all_bytes(m2, 'p', 4096) && all_bytes(m2 + 4096, 'q', 4096) &&
+              all_bytes(m2 + 8192, 'r', 4) && all_bytes(m2 + 8196, 0, 4092) && all_bytes(m1 + 8192, 'r', 4),
+          "munmap the middle of a private file mapping, then mremap its first page bigger");
+    if (m2 != MAP_FAILED) munmap(m2, 3 * 4096);
+    if (m1 != MAP_FAILED) munmap(m1 + 8192, 4096);
+    if (fd >= 0) close(fd);
+    unlink("/tmp/private2.bin");
 }
 
 /* ---- signals -------------------------------------------------------------------------- */
