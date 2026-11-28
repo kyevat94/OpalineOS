@@ -3568,6 +3568,15 @@ static void test_scripts(void) {
     CHECK(exec_code("/bin/sh", s5) == 0, "sh -c: a quoted ; does not separate commands");
     char *e2[] = {"env", "-i", "OPALINE_TEST=yes", (char *)self_path, "exec-child", "arg with spaces", NULL};
     CHECK(exec_code("/usr/bin/env", e2) == 7, "/usr/bin/env -i NAME=VALUE PROGRAM ARG");
+    /* test_subprocess test_args_string: a "#!/bin/sh" script; sh FILE runs it, exec replaces sh */
+    snprintf(text, sizeof text, "#!/bin/sh\n# a comment\ncd /nonexistent; exec '%s' exec-child 'arg with spaces'\nexit 1\n",
+             self_path);
+    write_script("/tmp/ptest-shscript", text);
+    char *e3[] = {"x", NULL};
+    char *e4[] = {"env", "-i", "OPALINE_TEST=yes", "/tmp/ptest-shscript", NULL};
+    CHECK(exec_code("/tmp/ptest-shscript", e3) == 1 && exec_code("/usr/bin/env", e4) == 7,
+          "a #!/bin/sh script runs its lines; exec replaces the shell");
+    unlink("/tmp/ptest-shscript");
 }
 
 int main(int argc, char **argv) {

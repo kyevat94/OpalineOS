@@ -17,7 +17,8 @@
  * except inside single quotes. "NAME=VALUE" alone sets a variable; "NAME=VALUE program" sets it
  * for that program only. "> FILE" and ">> FILE" at the end of a command redirect the output.
  * Commands separated by ";" run one after the other; "a && b" runs b only if a succeeded, and
- * "a || b" only if it failed. "sh -c LINE" runs one line and exits with its code.
+ * "a || b" only if it failed. "sh -c LINE" runs one line and exits with its code; "sh FILE" runs
+ * the lines of a script; "exec PROGRAM ARG..." replaces the shell with the program.
  *
  * Line editing (arrows, Home/End, Delete, history with Up/Down) is done by the terminal.
  * Leaving the main shell (exit or Ctrl+D) turns the computer off: the kernel does that when
@@ -444,6 +445,13 @@ static int run_line(const char *line) {
         if (argc > 1) last_status = atoi(argv[1]);
         return 1;
     }
+    if (!strcmp(argv[0], "exec") && argc > 1) {   /* the program replaces the shell */
+        fflush(stdout);
+        execvp(argv[1], argv + 1);
+        err("sh", argv[1], errno);
+        last_status = errno == ENOENT ? 127 : 126;
+        return 1;
+    }
 
     /* "> FILE" / ">> FILE" at the end: redirect standard output */
     int saved = -1, out = -1;
@@ -510,6 +518,23 @@ static void on_interrupt(int sig) { (void)sig; }
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "-c")) {
         run_list(argv[2]);
+        return last_status;
+    }
+    if (argc >= 2 && argv[1][0] != '-') {   /* sh FILE: runs the lines of a script ("#" lines skipped) */
+        FILE *script = fopen(argv[1], "re");
+        if (!script) {
+            err("sh", argv[1], errno);
+            return 127;
+        }
+        static char sline[SH_LINE];
+        while (fgets(sline, sizeof sline, script)) {
+            size_t n = strlen(sline);
+            if (n && sline[n - 1] == '\n') sline[--n] = 0;
+            const char *q = sline + strspn(sline, " \t");
+            if (*q == '#') continue;
+            if (run_list(sline)) break;
+        }
+        fclose(script);
         return last_status;
     }
     interactive = 1;
