@@ -157,12 +157,14 @@ def wait_for_done(log, alive, timeout=QEMU_TIMEOUT):
 
 # ---- QEMU ---------------------------------------------------------------
 
-def qemu_cmd(image, serial_log, headless, extra=()):
+def qemu_cmd(image, serial_log, headless, extra=(), vars_name="ovmf-vars.fd"):
+    """vars_name: the firmware's writable variable store in build/; machines that run at the same
+    time each get their own."""
     qemu = find("qemu-system-x86_64", QEMU_DIRS)
     share = os.path.join(os.path.dirname(qemu), "share")
     code = os.path.join(share, "edk2-x86_64-code.fd")
     vars_template = os.path.join(share, "edk2-i386-vars.fd")   # the x86_64 firmware uses this vars layout
-    vars_copy = os.path.join(BUILD, "ovmf-vars.fd")
+    vars_copy = os.path.join(BUILD, vars_name)
     if not os.path.isfile(vars_copy):
         shutil.copyfile(vars_template, vars_copy)
     cmd = [qemu, "-machine", "q35", "-m", "512", "-no-reboot",
@@ -175,10 +177,10 @@ def qemu_cmd(image, serial_log, headless, extra=()):
     return cmd
 
 
-def qemu_boot(image, log, extra=()):
+def qemu_boot(image, log, extra=(), vars_name="ovmf-vars.fd"):
     if os.path.isfile(log):
         os.remove(log)
-    return subprocess.Popen(qemu_cmd(image, log, headless=True, extra=extra),
+    return subprocess.Popen(qemu_cmd(image, log, headless=True, extra=extra, vars_name=vars_name),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -217,6 +219,11 @@ def screenshot(out, cmdline):
     print(f"OK: {out}" if os.path.isfile(out) else "ERROR: no screenshot written")
 
 
+def monitor_port():
+    # OPALINE_MONITOR_PORT lets several checkouts run their QEMU tests at the same time
+    return int(os.environ.get("OPALINE_MONITOR_PORT", "45455"))
+
+
 class QemuSession:
     """A headless QEMU with its monitor open: wait for serial output, type keys, take screenshots."""
 
@@ -228,12 +235,12 @@ class QemuSession:
             "}": "shift-bracket_right", "[": "bracket_left", "]": "bracket_right", "+": "shift-equal",
             "*": "shift-8", ";": "semicolon", "&": "shift-7", "|": "shift-backslash", "\\": "backslash"}
 
-    def __init__(self, image, log_name="serial-session.log", port=None):
-        # OPALINE_MONITOR_PORT lets several checkouts run their QEMU tests at the same time
-        port = port or int(os.environ.get("OPALINE_MONITOR_PORT", "45455"))
+    def __init__(self, image, log_name="serial-session.log", port=None, vars_name="ovmf-vars.fd"):
+        port = port or monitor_port()
         self.log = os.path.join(BUILD, log_name)
         self.port = port
-        self.proc = qemu_boot(image, self.log, extra=["-monitor", f"tcp:127.0.0.1:{port},server,nowait"])
+        self.proc = qemu_boot(image, self.log, extra=["-monitor", f"tcp:127.0.0.1:{port},server,nowait"],
+                              vars_name=vars_name)
         self.sock = None
 
     def text(self):
@@ -634,60 +641,116 @@ def repl_test():
         os.remove(path)
 
 
-CPYTHON_MODULE_TIMEOUT = 1800     # seconds for one module; regrtest --timeout bounds each test
+CPYTHON_MIN_TIMEOUT = 600        # seconds; a module's limit is max(this, 4 x its estimate)
+CPYTHON_SESSIONS = int(os.environ.get("OPALINE_CPYTHON_VMS", "3"))   # virtual machines at once
 
 
-def cpython_test():
-    """Stage E7.5: a subset of CPython's own regression tests (tests/python/cpython_tests.txt: the
-    modules, and the tests ignored with their reasons). On a fresh disk the installed
-    cpython_tests.py writes the plain ignore file regrtest reads, then each module runs in its own
-    `python3 -m test` (one hang cannot take the others down; --timeout ends a hung test). Passes
-    only if every module ends with "Result: SUCCESS". Prints a per-module table and the runtime.
-    The typed lines never contain "Result:", so the shell's echo cannot satisfy a check."""
-    sys.path.insert(0, os.path.join(ROOT, "tests", "python"))
-    import cpython_tests
-    modules, ignores, dropped = cpython_tests.parse()
-    path = os.path.join(BUILD, "cpython-test.img")
-    build.make_image(path)
-    s = QemuSession(path, log_name="serial-cpython.log")
-    start = time.time()
+def cpython_plan(modules, n):
+    """Spreads (module, seconds) over n machines, longest first onto the least loaded machine.
+    Returns up to n lists of (module, seconds), each in the order its machine runs them."""
+    plans = [[0, []] for _ in range(n)]
+    for mod, secs in sorted(modules, key=lambda m: -m[1]):
+        plan = min(plans, key=lambda p: p[0])
+        plan[0] += secs
+        plan[1].append((mod, secs))
+    return [p[1] for p in plans if p[1]]
+
+
+def cpython_session(i, image, mods, ignores, rows, problems, texts):
+    """One machine of cpython_test: boots `image`, writes the ignore file, then runs its modules
+    one `python3 -m test` at a time. Appends a row per module to `rows` (and what went wrong to
+    `problems`); its serial output ends up in texts[i]."""
+    s = QemuSession(image, log_name=f"serial-cpython-{i}.log", port=monitor_port() + i,
+                    vars_name=f"ovmf-vars-cpython-{i}.fd")
     try:
-        if not s.wait_for("opaline:/home$ ", timeout=QEMU_TIMEOUT):
-            return False, s.text(), ["the shell prompt never appeared"]
-        problems = []
+        if not s.wait_for("opaline:/home$ ", timeout=600):   # the boot self-tests are slow with several machines
+            problems.append(f"vm{i}: the shell prompt never appeared")
+            return
         mark = len(s.text())
         s.type("python3 /system/tests/python/cpython_tests.py ignorefile /tmp/cpython-ignore.txt\n")
         if not s.wait_for("opaline:/home$ ", timeout=120, start=mark) or \
                 f"{len(ignores)} ignore patterns written" not in s.text()[mark:]:
-            return False, s.text(), ["cpython_tests.py did not write the ignore file"]
-        rows = []
-        for mod, _ in modules:
+            problems.append(f"vm{i}: cpython_tests.py did not write the ignore file")
+            return
+        for k, (mod, secs) in enumerate(mods):
+            # regrtest's --timeout bounds the whole module (one regrtest "test"), so it scales with
+            # the estimate; the host waits a little longer, for the traceback regrtest prints
+            limit = max(CPYTHON_MIN_TIMEOUT, 4 * secs)
             t0 = time.time()
             mark = len(s.text())
-            s.type(f"python3 -m test -W --timeout 300 --ignorefile /tmp/cpython-ignore.txt {mod}\n")
-            done = s.wait_for("opaline:/home$ ", timeout=CPYTHON_MODULE_TIMEOUT, start=mark)
+            s.type(f"python3 -m test -W --timeout {limit} --ignorefile /tmp/cpython-ignore.txt {mod}\n")
+            done = s.wait_for("opaline:/home$ ", timeout=limit + 300, start=mark)
             out = re.sub(r"\x1b\[[0-9;]*m", "", s.text()[mark:])
             result = re.findall(r"^Result: (.*?)\s*$", out, re.M)
             totals = re.findall(r"^Total tests: (.*?)\s*$", out, re.M)
             counts = dict(kv.split("=") for kv in (totals[-1].split() if totals else []) if "=" in kv)
             n_ign = sum(1 for p, _ in ignores if p.startswith(f"test.{mod}."))
-            rows.append((mod, counts.get("run", "?"), counts.get("skipped", "0"), n_ign,
+            rows.append((mod, i, counts.get("run", "?"), counts.get("skipped", "0"), n_ign,
                          result[-1] if result else "-", time.time() - t0))
             if not done:
-                problems.append(f"{mod}: the prompt did not come back in {CPYTHON_MODULE_TIMEOUT} s")
-                break
+                problems.append(f"{mod}: the prompt did not come back in {limit + 300} s; "
+                                f"not run: {[m for m, _ in mods[k + 1:]]}")
+                return
             if not result or result[-1] != "SUCCESS":
-                bad = [l.strip() for l in out.splitlines() if re.match(r"(FAIL|ERROR): ", l)]
+                bad = [l.strip() for l in out.splitlines() if re.match(r"(FAIL|ERROR): |Timeout \(", l)]
                 problems.append(f"{mod}: {result[-1] if result else 'no Result line'} {bad[:6]}")
-        print(f"    {'module':34} {'run':>5} {'skip':>5} {'ign*':>5}  result        time")
-        for mod, run, skip, ign, res, secs in rows:
-            print(f"    {mod:34} {run:>5} {skip:>5} {ign:>5}  {res:12} {secs:6.0f} s")
-        print(f"    ign* = ignore patterns (tests or whole classes); {len(ignores)} patterns, "
-              f"{len(dropped)} modules dropped; total {time.time() - start:.0f} s")
-        return not problems, s.text(), problems
+    except Exception as e:                       # a broken machine must not hide the others' results
+        problems.append(f"vm{i}: {type(e).__name__}: {e}")
     finally:
+        texts[i] = s.text()
         s.close()
-        os.remove(path)
+
+
+def cpython_test(only=None, sessions=CPYTHON_SESSIONS):
+    """Stage E7.5: a subset of CPython's own regression tests (tests/python/cpython_tests.txt: the
+    modules, and the tests ignored with their reasons). `sessions` machines run at the same time,
+    each from its own copy of the image, firmware variables, serial log and monitor port
+    (OPALINE_MONITOR_PORT + i), with the modules spread over them by their estimated seconds
+    (cpython_plan). On each fresh disk the installed cpython_tests.py writes the plain ignore file
+    regrtest reads, then each module runs in its own `python3 -m test` (one hang cannot take the
+    others down; --timeout ends a hung module). Passes only if every module ends with
+    "Result: SUCCESS". Prints a per-module table and the wall-clock time. `only`: module names to
+    run instead of the whole list. The typed lines never contain "Result:", so the shell's echo
+    cannot satisfy a check."""
+    import threading
+    sys.path.insert(0, os.path.join(ROOT, "tests", "python"))
+    import cpython_tests
+    modules, ignores, dropped = cpython_tests.parse()
+    if only:
+        modules = [m for m in modules if m[0] in only]
+    plans = cpython_plan(modules, sessions)
+    images = [os.path.join(BUILD, f"cpython-test-{i}.img") for i in range(len(plans))]
+    rows, problems, texts = [], [], [""] * len(plans)
+    start = time.time()
+    try:
+        build.make_image(images[0])
+        for img in images[1:]:
+            shutil.copyfile(images[0], img)          # never two machines on one disk
+        threads = [threading.Thread(target=cpython_session,
+                                    args=(i, images[i], plans[i], ignores, rows, problems, texts))
+                   for i in range(len(plans))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        for img in images:
+            if os.path.isfile(img):
+                os.remove(img)
+    wall = time.time() - start
+    order = [m for m, _ in modules]
+    rows.sort(key=lambda r: order.index(r[0]))
+    missing = [m for m in order if m not in {r[0] for r in rows}]
+    if missing and not problems:
+        problems.append(f"modules with no result: {missing}")
+    print(f"    {'module':42} {'vm':>2} {'run':>5} {'skip':>5} {'ign*':>5}  result        time")
+    for mod, vm, run, skip, ign, res, secs in rows:
+        print(f"    {mod:42} {vm:>2} {run:>5} {skip:>5} {ign:>5}  {res:12} {secs:6.0f} s")
+    busy = [sum(r[6] for r in rows if r[1] == i) for i in range(len(plans))]
+    print(f"    ign* = ignore patterns (tests or whole classes); {len(ignores)} patterns, "
+          f"{len(dropped)} modules dropped; {len(plans)} machines busy "
+          f"{', '.join(f'{b:.0f}' for b in busy)} s; wall clock {wall:.0f} s", flush=True)
+    return not problems, "\n".join(f"==== vm{i} ====\n{t}" for i, t in enumerate(texts)), problems
 
 
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
