@@ -10,8 +10,9 @@
  *
  * Kinds of areas:
  *   private anonymous   zero-filled pages of this process (heap, stack, malloc)
- *   private file        a copy of the file's data (with what shared mappings wrote,
- *                       synced or not), written changes stay private
+ *   private file        the file's page cache (struct memobj), mapped read-only; a
+ *                       write copies the page (copy-on-write), so changes stay private
+ *                       and a page not written yet follows the file (as on Linux)
  *   shared              the pages of a memory object (struct memobj): a file's page
  *                       cache (MAP_SHARED of a file) or shared anonymous memory;
  *                       every process mapping it sees the same pages
@@ -61,11 +62,11 @@ struct vnode;
 
 /*
  * Pages shared by every mapping of one object. For a file it is the file's page
- * cache (vnode->memobj while any shared mapping exists); read() and write() of
- * the file stay consistent with it. Pages are found by page index.
+ * cache (vnode->memobj while any mapping of the file exists); read(), write() and
+ * truncate of the file stay consistent with it. Pages are found by page index.
  */
 struct memobj {
-    int refs;                 /* shared areas using it */
+    int refs;                 /* areas using it (shared, or private of the file) */
     struct vnode *file;       /* NULL: shared anonymous memory */
     bool writable;            /* some mapping may write: written back on sync */
     u64 *pages;               /* physical address per page index, 0 = not loaded */
@@ -79,6 +80,7 @@ struct vma {
     u32 kind;                 /* VMA_* */
     struct vnode *file;       /* private file mapping (NULL: anonymous) */
     struct memobj *obj;       /* shared mapping (NULL: private) */
+    struct memobj *cache;     /* private file mapping: the file's page cache, its pages mapped read-only */
     u64 offset;               /* file / object offset of `start` */
     bool may_write;           /* mprotect may add PROT_WRITE (false: shared mapping of a read-only file) */
     struct vma *next;         /* sorted by address */
@@ -127,7 +129,10 @@ void memobj_sync(struct memobj *obj);       /* writes the pages back to the file
    replace them (they hold the newest data; the file gets it on sync). */
 void memobj_read(struct memobj *obj, u64 offset, void *buf, u64 len);
 void memobj_written(struct memobj *obj, u64 offset, const void *data, u64 len);   /* write() went to the file */
-/* The file's page cache with a reference (NULL: no shared mapping); memobj_put releases it. */
+/* The file was truncated to `size`: cached data past it becomes zero (zeroed, not freed: other
+   address spaces may map the pages). */
+void memobj_truncated(struct memobj *obj, u64 size);
+/* The file's page cache with a reference (NULL: not mapped); memobj_put releases it. */
 struct memobj *vnode_memobj_get(struct vnode *v);
 void memobj_put(struct memobj *obj);        /* the last reference syncs and frees it */
 

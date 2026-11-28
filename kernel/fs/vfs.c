@@ -450,7 +450,7 @@ int vfs_open(const char *path, struct vnode *cwd, u32 flags, u32 mode, struct fi
     }
     if (v->type == VN_FIFO) return fifo_open(v, flags, out);
     if ((flags & O_TRUNC) && acc != O_RDONLY && v->type == VN_FILE && v->ops->truncate) {
-        r = v->ops->truncate(v, 0);
+        r = vnode_truncate(v, 0);
         if (r < 0) {
             vnode_put(v);
             return r;
@@ -500,6 +500,16 @@ i64 vnode_write_at(struct vnode *v, u64 offset, const void *buf, u64 len) {
     struct memobj *obj = r > 0 ? vnode_memobj_get(v) : NULL;
     if (obj) {
         memobj_written(obj, offset, buf, (u64)r);   /* the mappings see it */
+        memobj_put(obj);
+    }
+    return r;
+}
+
+int vnode_truncate(struct vnode *v, u64 size) {
+    int r = v->ops->truncate(v, size);
+    struct memobj *obj = r == 0 ? vnode_memobj_get(v) : NULL;
+    if (obj) {
+        memobj_truncated(obj, size);   /* the mappings see the cut data as zero */
         memobj_put(obj);
     }
     return r;

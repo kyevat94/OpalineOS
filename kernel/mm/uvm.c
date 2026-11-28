@@ -7,8 +7,9 @@
  *
  * References: every present page-table entry of a user page holds one
  * reference to the physical page; a memory object holds one more for each of
- * its pages. A private page with more than one reference is shared
- * copy-on-write and is mapped read-only.
+ * its pages. A private page with more than one reference (another address
+ * space's, or a file's page cache) is shared copy-on-write and is mapped
+ * read-only.
  *
  * Locks: mm->lock, then memobj->lock, then the file system's own lock. The
  * kernel never touches user memory while holding them; it reaches pages
@@ -36,7 +37,7 @@ static u32 pte_flags(u64 pte) {
            (!(pte & PTE_NX) || !vmm_nx_enabled() ? VMM_EXEC : 0);
 }
 
-/* ---- memory objects (shared mappings) ------------------------------------------------- */
+/* ---- memory objects (shared mappings, file page caches) --------------------------------- */
 
 static struct mutex files_lock;   /* the link vnode->memobj */
 
@@ -51,7 +52,7 @@ static struct memobj *memobj_new(struct vnode *file) {
     return obj;
 }
 
-/* The page cache of a file, created on its first shared mapping. */
+/* The page cache of a file, created on its first mapping. */
 static struct memobj *file_memobj(struct vnode *file) {
     mutex_lock(&files_lock);
     struct memobj *obj = file->memobj;
@@ -120,6 +121,15 @@ void memobj_written(struct memobj *obj, u64 offset, const void *data, u64 len) {
     mutex_unlock(&obj->lock);
 }
 
+void memobj_truncated(struct memobj *obj, u64 size) {
+    mutex_lock(&obj->lock);
+    for (u64 i = size / PAGE_SIZE; i < obj->count; i++) {
+        u64 from = i == size / PAGE_SIZE ? size % PAGE_SIZE : 0;
+        if (obj->pages[i]) memset((u8 *)phys_to_virt(obj->pages[i]) + from, 0, PAGE_SIZE - from);
+    }
+    mutex_unlock(&obj->lock);
+}
+
 void memobj_put(struct memobj *obj) {
     if (obj->file) mutex_lock(&files_lock);   /* nobody may find it while it goes */
     bool last = __atomic_sub_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL) == 0;
@@ -169,11 +179,13 @@ static void unlink_vma(struct mm *mm, struct vma *v) {
 static void hold_vma(struct vma *v) {
     if (v->file) vnode_ref(v->file);
     if (v->obj) __atomic_add_fetch(&v->obj->refs, 1, __ATOMIC_ACQ_REL);
+    if (v->cache) __atomic_add_fetch(&v->cache->refs, 1, __ATOMIC_ACQ_REL);
 }
 
 static void free_vma(struct vma *v) {
     vnode_put(v->file);
     if (v->obj) memobj_put(v->obj);
+    if (v->cache) memobj_put(v->cache);
     kfree(v);
 }
 
@@ -227,22 +239,33 @@ static u64 ensure_page(struct mm *mm, struct vma *v, u64 page, bool write) {
             vmm_map_in(mm->page_table, page, phys, vmm_flags(v->prot));
         return phys;
     }
+    u32 flags = vmm_flags(v->prot);
     if (v->obj) {
         mutex_lock(&v->obj->lock);
         phys = memobj_page(v->obj, (v->offset + (page - v->start)) / PAGE_SIZE);
         if (phys && !pmm_page_ref(phys)) phys = 0;   /* the page-table entry's reference (fails if mapped too often) */
         mutex_unlock(&v->obj->lock);
         if (!phys) return 0;
+    } else if (v->cache) {
+        /* the file's cached page, read-only: the cache's own reference keeps it copy-on-write, so the
+           first write copies it. A write now, or a page mapped too often, gets its own copy at once. */
+        mutex_lock(&v->cache->lock);
+        u64 cached = memobj_page(v->cache, (v->offset + (page - v->start)) / PAGE_SIZE);
+        phys = 0;
+        if (cached && !write && pmm_page_ref(cached)) {
+            phys = cached;
+            flags &= ~(u32)VMM_WRITE;
+        } else if (cached && (phys = pmm_alloc_page())) {
+            memcpy(phys_to_virt(phys), phys_to_virt(cached), PAGE_SIZE);
+        }
+        mutex_unlock(&v->cache->lock);
+        if (!phys) return 0;
     } else {
-        phys = pmm_alloc_page();
+        phys = pmm_alloc_page();   /* anonymous: zero */
         if (!phys) return 0;
         memset(phys_to_virt(phys), 0, PAGE_SIZE);
-        /* a private copy of the file data, with what shared mappings wrote and did not sync yet (as read()
-           sees it); past the end: zero */
-        if (v->file && v->file->ops->read)
-            vnode_read_at(v->file, v->offset + (page - v->start), phys_to_virt(phys), PAGE_SIZE);
     }
-    if (!vmm_map_in(mm->page_table, page, phys, vmm_flags(v->prot))) {
+    if (!vmm_map_in(mm->page_table, page, phys, flags)) {
         pmm_page_put(phys);
         return 0;
     }
@@ -392,6 +415,11 @@ i64 mm_map(struct mm *mm, u64 addr, u64 len, u32 prot, u32 flags, struct vnode *
     } else if (file) {
         vnode_ref(file);
         v->file = file;
+        v->cache = file_memobj(file);   /* not writable: a private mapping never writes it back */
+        if (!v->cache) {
+            free_vma(v);
+            return -ENOMEM;
+        }
     }
 
     mutex_lock(&mm->lock);

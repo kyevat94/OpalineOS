@@ -137,7 +137,7 @@ struct vnode {
     struct vnode *mounted;      /* a file system mounted on this directory */
     struct vnode *covers;       /* for a mounted root: the directory it is mounted on */
     struct vnode *cache_next;   /* used by the file system's vnode cache */
-    struct memobj *memobj;      /* page cache while the file has shared mappings (opaline/uvm.h) */
+    struct memobj *memobj;      /* page cache while the file is mapped (opaline/uvm.h) */
     struct vnode *fifo;         /* a VN_FIFO while open: the pipe vnode its openers share (pipe.c) */
 };
 
@@ -183,6 +183,8 @@ i64 file_write(struct file *f, const void *buf, u64 len);
 /* Reads/writes at an offset, consistent with shared mappings of the file (pread/pwrite). */
 i64 vnode_read_at(struct vnode *v, u64 offset, void *buf, u64 len);
 i64 vnode_write_at(struct vnode *v, u64 offset, const void *buf, u64 len);
+/* Truncates a regular file (ops->truncate), and its page cache with it. */
+int vnode_truncate(struct vnode *v, u64 size);
 
 int vfs_mkdir(const char *path, struct vnode *cwd, u32 mode);
 int vfs_remove(const char *path, struct vnode *cwd, bool is_dir);
