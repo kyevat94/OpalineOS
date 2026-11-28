@@ -628,7 +628,7 @@ int vfs_remove(const char *path, struct vnode *cwd, bool is_dir) {
     }
     struct vnode *target;
     if (parent->ops->lookup(parent, name, len, &target) == 0) {
-        bool busy = target->mounted != NULL || target == root;
+        bool busy = target->mounted != NULL || target->covers != NULL || target == root;
         vnode_put(target);
         if (busy) {
             vnode_put(parent);
@@ -640,11 +640,11 @@ int vfs_remove(const char *path, struct vnode *cwd, bool is_dir) {
     return r;
 }
 
-/* A mount point or the root cannot be replaced. */
+/* A mount point, a mounted directory (/dev/shm's) or the root cannot be replaced. */
 static int not_busy(struct vnode *dir, const char *name, u32 len) {
     struct vnode *t;
     if (dir->ops->lookup(dir, name, len, &t) < 0) return 0;
-    bool busy = t->mounted != NULL || t == root;
+    bool busy = t->mounted != NULL || t->covers != NULL || t == root;
     vnode_put(t);
     return busy ? -EBUSY : 0;
 }

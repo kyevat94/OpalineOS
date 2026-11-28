@@ -60,6 +60,7 @@
 #include <sys/time.h>
 #include <sys/times.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -3324,6 +3325,127 @@ static void test_unix_msghdr(void) {
     close(sv[1]);
 }
 
+/* /dev/shm (stage E7.5): musl's shm_open() and sem_open() make their files there; shared mappings
+   of them are shared memory between processes, and a semaphore in one is a futex that a process
+   waits on and another one wakes up, through mappings at different addresses. */
+static int exited_0(pid_t pid) {
+    int status;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static struct timespec realtime_in_ms(long ms) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    t.tv_nsec += (ms % 1000) * 1000000;
+    t.tv_sec += ms / 1000 + t.tv_nsec / 1000000000;
+    t.tv_nsec %= 1000000000;
+    return t;
+}
+
+static void test_shm(void) {
+    struct stat st;
+    CHECK(stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 01777 && st.st_uid == 0,
+          "/dev/shm: a directory, mode 01777, owned by root");
+    CHECK(rmdir("/tmp/.shm") == -1 && errno == EBUSY, "the directory mounted on /dev/shm cannot be removed: EBUSY");
+
+    shm_unlink("/ptest-shm");
+    int fd = shm_open("/ptest-shm", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && ftruncate(fd, 8192) == 0 && fstat(fd, &st) == 0 && st.st_size == 8192,
+          "shm_open(O_CREAT|O_EXCL) + ftruncate");
+    CHECK(shm_open("/ptest-shm", O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST,
+          "shm_open(O_CREAT|O_EXCL) of an existing name: EEXIST");
+    CHECK(stat("/dev/shm/ptest-shm", &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600,
+          "shm_open's object is the file /dev/shm/NAME");
+    volatile int *m = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    int ok = m != MAP_FAILED;
+    if (ok) {
+        m[0] = m[1500] = 0;
+        pid_t pid = fork();
+        if (pid == 0) {   /* writes through the inherited mapping and through a new one */
+            int cfd = shm_open("/ptest-shm", O_RDWR, 0);
+            volatile int *c = cfd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, cfd, 0) : MAP_FAILED;
+            if (c == MAP_FAILED || c == m) _exit(1);
+            c[0] = 4242;
+            m[1500] = 77;
+            _exit(0);
+        }
+        ok = exited_0(pid) && m[0] == 4242 && m[1500] == 77;
+    }
+    CHECK(ok, "a child's writes to a shm_open object (MAP_SHARED, two mappings) reach the parent");
+
+    /* a process-shared semaphore in the object: the parent waits, a child posts through its own mapping */
+    sem_t *ps = (sem_t *)(m + 512);
+    ok = m != MAP_FAILED && sem_init(ps, 1, 0) == 0;
+    if (ok) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            int cfd = shm_open("/ptest-shm", O_RDWR, 0);
+            volatile int *c = cfd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, cfd, 0) : MAP_FAILED;
+            if (c == MAP_FAILED) _exit(1);
+            usleep(100000);   /* the parent is asleep in the futex by now */
+            _exit(sem_post((sem_t *)(c + 512)) == 0 ? 0 : 1);
+        }
+        struct timespec t = realtime_in_ms(5000);
+        int r = sem_timedwait(ps, &t);
+        ok = exited_0(pid) && r == 0;
+    }
+    CHECK(ok, "sem_timedwait on a shared semaphore wakes up on a child's sem_post at another address");
+    if (m != MAP_FAILED) munmap((void *)m, 8192);
+    if (fd >= 0) close(fd);
+    CHECK(shm_unlink("/ptest-shm") == 0 && shm_open("/ptest-shm", O_RDWR, 0) == -1 && errno == ENOENT,
+          "shm_unlink removes the name");
+    CHECK(shm_unlink("/ptest-shm") == -1 && errno == ENOENT, "shm_unlink of a missing name: ENOENT");
+
+    /* named semaphores */
+    sem_unlink("/ptest-sem");
+    sem_t *s = sem_open("/ptest-sem", O_CREAT | O_EXCL, 0600, 0);
+    CHECK(s != SEM_FAILED && stat("/dev/shm/ptest-sem", &st) == 0 && S_ISREG(st.st_mode),
+          "sem_open(O_CREAT|O_EXCL) makes /dev/shm/NAME (musl; glibc's is sem.NAME)");
+    CHECK(sem_open("/ptest-sem", O_CREAT | O_EXCL, 0600, 0) == SEM_FAILED && errno == EEXIST,
+          "sem_open(O_CREAT|O_EXCL) of an existing name: EEXIST");
+    ok = s != SEM_FAILED;
+    if (ok) {
+        struct timespec t = realtime_in_ms(200);
+        int r = sem_timedwait(s, &t);
+        ok = r == -1 && errno == ETIMEDOUT;
+    }
+    CHECK(ok, "sem_timedwait on a named semaphore at 0: ETIMEDOUT after its timeout");
+    ok = s != SEM_FAILED;
+    if (ok) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            sem_t *c = sem_open("/ptest-sem", 0);
+            usleep(100000);
+            _exit(c != SEM_FAILED && sem_post(c) == 0 && sem_post(c) == 0 ? 0 : 1);
+        }
+        struct timespec t = realtime_in_ms(5000);
+        int r1 = sem_timedwait(s, &t), r2 = sem_timedwait(s, &t), v = -1;
+        ok = exited_0(pid) && r1 == 0 && r2 == 0 && sem_getvalue(s, &v) == 0 && v == 0;
+    }
+    CHECK(ok, "a named semaphore across fork: two sem_posts in the child, two sem_timedwaits in the parent");
+    ok = s != SEM_FAILED;
+    if (ok) {   /* the other way: the child waits, the parent posts */
+        pid_t pid = fork();
+        if (pid == 0) {
+            struct timespec t = realtime_in_ms(5000);
+            _exit(sem_timedwait(s, &t) == 0 ? 0 : 1);
+        }
+        usleep(100000);
+        ok = sem_post(s) == 0 && exited_0(pid);
+    }
+    CHECK(ok, "a child waiting on a named semaphore wakes up on the parent's sem_post");
+    CHECK(sem_unlink("/ptest-sem") == 0 && sem_open("/ptest-sem", 0) == SEM_FAILED && errno == ENOENT,
+          "sem_unlink removes the name");
+    CHECK(s != SEM_FAILED && sem_post(s) == 0 && sem_close(s) == 0, "an unlinked semaphore still works until sem_close");
+    DIR *d = opendir("/dev/shm");
+    int left = 0;
+    for (struct dirent *e; d && (e = readdir(d));)
+        if (!strncmp(e->d_name, "tmp-", 4) || !strcmp(e->d_name, "ptest-sem") || !strcmp(e->d_name, "ptest-shm"))
+            left++;
+    if (d) closedir(d);
+    CHECK(d && left == 0, "sem_open's temporary files are gone, and the unlinked names");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -3409,6 +3531,7 @@ int main(int argc, char **argv) {
     test_unix_sockets();
     test_unix_messages();
     test_unix_msghdr();
+    test_shm();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

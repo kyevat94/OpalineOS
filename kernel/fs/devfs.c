@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 The OpalineOS authors */
-/* /dev: console and tty (the terminal), null and zero. */
+/* /dev: console and tty (the terminal), null and zero, and shm (shared memory, see devfs_mount_shm). */
 #include <opaline/errno.h>
 #include <opaline/string.h>
 #include <opaline/vfs.h>
@@ -40,10 +40,27 @@ static struct vnode zero_vnode = {.type = VN_CHARDEV, .refs = 1, .ino = 4, .ops 
 static struct {
     const char *name;
     struct vnode *(*get)(void);
-} entries[4];
+} entries[5];
 
 static struct vnode *get_null(void) { return &null_vnode; }
 static struct vnode *get_zero(void) { return &zero_vnode; }
+
+static int empty_lookup(struct vnode *dir, const char *name, u32 len, struct vnode **out) {
+    if (len == 1 && name[0] == '.') {
+        vnode_ref(dir);
+        *out = dir;
+        return 0;
+    }
+    return -ENOENT;
+}
+static int empty_readdir(struct vnode *dir, u64 *cookie, struct dir_entry *out) {
+    (void)dir, (void)cookie, (void)out;
+    return 0;
+}
+/* the mount point of /dev/shm: an empty directory, covered at boot by devfs_mount_shm */
+static const struct vnode_ops shm_ops = {.lookup = empty_lookup, .readdir = empty_readdir, .stat = dev_stat};
+static struct vnode shm_vnode = {.type = VN_DIR, .refs = 1, .ino = 5, .ops = &shm_ops};
+static struct vnode *get_shm(void) { return &shm_vnode; }
 
 static int devfs_lookup(struct vnode *dir, const char *name, u32 len, struct vnode **out) {
     for (unsigned i = 0; i < ARRAY_SIZE(entries); i++)
@@ -84,5 +101,63 @@ struct vnode *devfs_init(void) {
     entries[2].get = get_null;
     entries[3].name = "zero";
     entries[3].get = get_zero;
+    entries[4].name = "shm";
+    entries[4].get = get_shm;
     return &devfs_root;
+}
+
+/* Removes everything in `dir` (subdirectories first, at most 8 levels deep); what cannot be
+   removed stays. */
+static void remove_contents(struct vnode *dir, int depth) {
+    static struct dir_entry e;   /* boot time only: one thread */
+    for (bool removed = true; removed;) {
+        removed = false;
+        u64 cookie = 0;
+        while (!removed && dir->ops->readdir(dir, &cookie, &e) == 1) {
+            if ((e.name_len == 1 && e.name[0] == '.') || (e.name_len == 2 && e.name[0] == '.' && e.name[1] == '.'))
+                continue;
+            struct vnode *child;
+            u16 len = e.name_len;
+            char name[NAME_MAX + 1];
+            memcpy(name, e.name, len + 1);
+            bool is_dir = e.type == VN_DIR;
+            if (is_dir && depth < 8 && dir->ops->lookup(dir, name, len, &child) == 0) {
+                remove_contents(child, depth + 1);
+                vnode_put(child);
+            }
+            removed = dir->ops->remove(dir, name, len, is_dir) == 0;
+        }
+    }
+}
+
+/*
+ * /dev/shm, where musl's shm_open() and sem_open() make their files: Linux mounts a tmpfs there.
+ * OpalineOS mounts SHM_DIR, a directory on the root file system, on the empty devfs directory
+ * "shm" (a bind mount: vfs_mount of a directory that is not a file system's root), so the files
+ * there are ordinary EFS3 files, and MAP_SHARED mappings of them share their pages (the page cache).
+ * At boot SHM_DIR is emptied (made if missing, replaced if it is not a directory) and set to
+ * root:root 01777, as Linux's tmpfs: everyone may create files, only the owner removes them, and
+ * nothing is left from the previous boot. ".." of /dev/shm is /dev; SHM_DIR itself cannot be
+ * removed or replaced while it is mounted (EBUSY).
+ */
+#define SHM_DIR "/tmp/.shm"
+int devfs_mount_shm(void) {
+    struct vnode *v;
+    int r = vfs_lookup_nofollow(SHM_DIR, NULL, &v);
+    if (r == 0 && v->type != VN_DIR) {
+        vnode_put(v);
+        if ((r = vfs_remove(SHM_DIR, NULL, false)) < 0) return r;
+        r = -ENOENT;
+    }
+    if (r == -ENOENT) {
+        if ((r = vfs_mkdir(SHM_DIR, NULL, 01777)) < 0) return r;
+        r = vfs_lookup_nofollow(SHM_DIR, NULL, &v);
+    }
+    if (r < 0) return r;
+    remove_contents(v, 0);
+    struct vnode_attr a = {.mask = ATTR_MODE | ATTR_UID | ATTR_GID, .mode = 01777, .uid = 0, .gid = 0};
+    r = vfs_setattr(v, &a);
+    if (r == 0) r = vfs_mount("/dev/shm", v);
+    vnode_put(v);
+    return r;
 }

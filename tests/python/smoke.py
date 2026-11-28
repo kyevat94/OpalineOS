@@ -791,6 +791,186 @@ def startup_time():
     assert all(t < 10 for t in medians.values()), medians
 
 
+# ---- AF_UNIX sockets and multiprocessing (stage E7.5) ----
+# multiprocessing with the "fork" start method: its locks, semaphores and queues are SemLocks
+# (musl's sem_open, files in /dev/shm), shared_memory is shm_open (/dev/shm too)
+
+def _unlink_quietly(*paths):
+    import os
+    for p in paths:
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+
+
+@check
+def unix_stream_echo_server():
+    import socket
+    import threading
+    path = "/tmp/smoke-unix-stream.sock"
+    _unlink_quietly(path)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(path)
+        srv.listen(1)
+        srv.settimeout(30)
+
+        def serve():
+            conn, _ = srv.accept()
+            with conn:
+                while data := conn.recv(1024):
+                    conn.sendall(data.upper())
+        t = threading.Thread(target=serve)
+        t.start()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(30)
+            c.connect(path)
+            assert c.getpeername() == path, c.getpeername()
+            c.sendall(b"hello over af_unix")
+            got = b""
+            while len(got) < 18 and (part := c.recv(1024)):
+                got += part
+            c.shutdown(socket.SHUT_WR)
+            assert c.recv(16) == b""
+        t.join(30)
+        assert got == b"HELLO OVER AF_UNIX" and not t.is_alive(), got
+    finally:
+        srv.close()
+        _unlink_quietly(path)
+
+
+@check
+def unix_socketpair_send_fds():
+    import os
+    import socket
+    a, b = socket.socketpair()
+    r, w = os.pipe()
+    try:
+        assert a.family == socket.AF_UNIX
+        socket.send_fds(a, [b"fd"], [w])
+        msg, fds, flags, _ = socket.recv_fds(b, 16, 1)
+        assert msg == b"fd" and len(fds) == 1 and fds[0] not in (r, w), (msg, fds)
+        assert os.get_inheritable(fds[0])   # recv_fds passes no MSG_CMSG_CLOEXEC: no FD_CLOEXEC
+        os.write(fds[0], b"through the passed fd")
+        os.close(fds[0])
+        assert os.read(r, 64) == b"through the passed fd"
+    finally:
+        for s in (a, b):
+            s.close()
+        os.close(r)
+        os.close(w)
+
+
+@check
+def unix_datagrams_with_addresses():
+    import socket
+    pa, pb = "/tmp/smoke-dgram-a.sock", "/tmp/smoke-dgram-b.sock"
+    _unlink_quietly(pa, pb)
+    a = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    b = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        a.bind(pa)
+        b.bind(pb)
+        b.settimeout(30)
+        a.settimeout(30)
+        a.sendto(b"ping", pb)
+        data, addr = b.recvfrom(64)
+        assert (data, addr) == (b"ping", pa), (data, addr)
+        b.sendto(b"pong", addr)
+        assert a.recvfrom(64) == (b"pong", pb)
+    finally:
+        a.close()
+        b.close()
+        _unlink_quietly(pa, pb)
+
+
+def _fork_context():
+    import multiprocessing
+    return multiprocessing.get_context("fork")
+
+
+def _square(x):
+    return x * x
+
+
+def _echo_from_queue(q_in, q_out):
+    q_out.put(("echo", q_in.get(timeout=30)))
+
+
+def _increment(counter, lock, n):
+    for _ in range(n):
+        with lock:
+            counter.value += 1
+
+
+def _write_shared_memory(name):
+    from multiprocessing import shared_memory
+    shm = shared_memory.SharedMemory(name=name, track=False)
+    shm.buf[:5] = b"child"
+    shm.close()
+
+
+@check
+def multiprocessing_pool_map():
+    pool = _fork_context().Pool(2)
+    try:
+        assert pool.map_async(_square, range(10)).get(60) == [x * x for x in range(10)]
+        pool.close()
+        pool.join()
+    finally:
+        pool.terminate()
+
+
+@check
+def multiprocessing_queue_round_trip():
+    ctx = _fork_context()
+    q_in, q_out = ctx.Queue(), ctx.Queue()
+    p = ctx.Process(target=_echo_from_queue, args=(q_in, q_out))
+    p.start()
+    q_in.put({"x": [1, 2, 3]})
+    assert q_out.get(timeout=30) == ("echo", {"x": [1, 2, 3]})
+    p.join(30)
+    assert p.exitcode == 0, p.exitcode
+
+
+@dynamic_only("multiprocessing.Value is in multiprocessing.sharedctypes, which imports ctypes (dlopen)")
+def multiprocessing_lock_and_value():
+    ctx = _fork_context()
+    lock = ctx.Lock()
+    counter = ctx.Value("i", 0, lock=False)
+    procs = [ctx.Process(target=_increment, args=(counter, lock, 500)) for _ in range(2)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+    assert [p.exitcode for p in procs] == [0, 0] and counter.value == 1000, counter.value
+
+
+@check
+def multiprocessing_shared_memory():
+    import os
+    from multiprocessing import shared_memory
+    shm = shared_memory.SharedMemory(create=True, size=4096)
+    try:
+        assert os.path.exists("/dev/shm/" + shm.name.lstrip("/")), shm.name
+        shm.buf[:5] = b"xxxxx"
+        p = _fork_context().Process(target=_write_shared_memory, args=(shm.name,))
+        p.start()
+        p.join(30)
+        assert p.exitcode == 0 and bytes(shm.buf[:5]) == b"child", (p.exitcode, bytes(shm.buf[:5]))
+    finally:
+        shm.close()
+        shm.unlink()
+
+
+@check
+def process_pool_executor_map():
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(2, mp_context=_fork_context()) as ex:
+        assert list(ex.map(_square, range(10), timeout=60)) == [x * x for x in range(10)]
+
+
 def main():
     failures = 0
     for fn in CHECKS:

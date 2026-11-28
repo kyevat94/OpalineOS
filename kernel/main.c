@@ -76,6 +76,8 @@ static void mount_root_file_system(void) {
     vnode_put(root);
     r = vfs_mount("/dev", devfs_init());
     if (r < 0) panic("cannot mount /dev (error %d)", r);
+    r = devfs_mount_shm();
+    if (r < 0) panic("cannot mount /dev/shm (error %d)", r);
     u64 total, free_blocks;
     char label[33];
     efs3_info(root, &total, &free_blocks, label, sizeof label);

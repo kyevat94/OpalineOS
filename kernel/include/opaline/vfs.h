@@ -5,7 +5,7 @@
  *
  * Every file, directory, device and pipe is a vnode with a table of
  * operations. File systems: EFS3 on the root partition (kernel/fs/efs3.c) and
- * devfs at /dev (console, tty, null, zero). Each file system does its own
+ * devfs at /dev (console, tty, null, zero, shm). Each file system does its own
  * locking inside its operations, because some operations block (a pipe or
  * terminal read waits for data).
  *
@@ -215,6 +215,7 @@ int efs3_mount(struct block_device *dev, struct vnode **root);
 extern u32 efs3_step_blocks;   /* blocks one transaction of a big truncation frees at most (the power-cut test lowers it) */
 void efs3_info(struct vnode *root, u64 *total_blocks, u64 *free_blocks, char *label, u32 label_size);
 struct vnode *devfs_init(void);
+int devfs_mount_shm(void);   /* /dev/shm (after /dev is mounted) */
 int pipe_create(struct file **read_end, struct file **write_end);
 /* Opens a named pipe (a VN_FIFO, whose reference it takes over) as fifo(7) says: every opener shares
    one pipe; O_RDONLY waits for a writer, O_WRONLY for a reader (-ENXIO with O_NONBLOCK). */
