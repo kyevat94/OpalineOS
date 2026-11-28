@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-28 | Review | Full code review E0–E7.5 by ten Haiku 5.5 analysts, consolidated in `reports/code-review-2026-11-28.md` (no code changed) | — | no |
 | 2026-11-28 | Docs | Reports moved to `reports/` and translated to English; this file in English | — | no |
 | 2026-11-28 | Docs | This history file | `dcb27ba` | no |
 | 2026-11-28 | E7.5 | `cpython` test in 3 parallel QEMU sessions (not yet run in full) | `06ac9df` | no |
@@ -205,6 +206,21 @@ autoconf/make/WSL) and the standard library as `.py` + `.pyc` files in `/system/
   - `posixtest` at 529 checks. Module list and exceptions in `tests/python/cpython_tests.txt`.
   - In progress: the `cpython` test running in three parallel virtual machines; fixing an intermittent
     hang in `test_subprocess` and a directory cycle in `test_tarfile`.
+
+## Full code review — 2026-11-28
+
+- Ten Haiku 5.5 subagents, acting as senior code analysts, each read one part of the code written from
+  E0 to E7.5 (boot and build; architecture and console; memory; processes; system calls and signals;
+  VFS and pipes; EFS3; AF_UNIX and drivers; terminal and shell; tests and tooling), read-only and
+  without talking to each other. The orchestrator (Opus 5.5) consolidated their reports into
+  [`reports/code-review-2026-11-28.md`](reports/code-review-2026-11-28.md) and spot-checked three
+  findings in the code (all confirmed). No code was changed: the report is the input for a later,
+  deeper Opus 5.5 review of each part.
+- About 140 findings, none rated critical. Top themes: user memory used after a blocking wait or with
+  the mm lock released, a lost futex wakeup, the page cache surviving truncation, EFS3 operations that
+  commit after a failure, `SCM_RIGHTS` descriptors never collected or accounted, a non-cryptographic
+  `getrandom`, an AHCI timeout that does not abort the command, and a failed `exec` in the shell that
+  powers the machine off.
 
 ## Documentation — 2026-11-28
 
