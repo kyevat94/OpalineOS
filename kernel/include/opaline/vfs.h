@@ -21,7 +21,7 @@
 #include <opaline/types.h>
 
 #define NAME_MAX  255
-#define PATH_MAX  1024
+#define PATH_MAX  4096   /* Linux's; the longest path a system call takes (with its zero) */
 #define CWD_MAX   4096   /* the longest path getcwd gives (Linux's PATH_MAX); longer: -ENAMETOOLONG */
 #define MAX_FDS   64
 
