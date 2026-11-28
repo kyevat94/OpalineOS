@@ -15,8 +15,9 @@
  * Words: spaces separate them; "double quotes" keep spaces, 'single quotes' keep everything as
  * typed, \ takes the next character as it is. $NAME, ${NAME} and $? (the last exit code) expand,
  * except inside single quotes. "NAME=VALUE" alone sets a variable; "NAME=VALUE program" sets it
- * for that program only. "> FILE" and ">> FILE" at the end of a line redirect the output.
- * "sh -c LINE" runs one line and exits with its code.
+ * for that program only. "> FILE" and ">> FILE" at the end of a command redirect the output.
+ * Commands separated by ";" run one after the other; "a && b" runs b only if a succeeded, and
+ * "a || b" only if it failed. "sh -c LINE" runs one line and exits with its code.
  *
  * Line editing (arrows, Home/End, Delete, history with Up/Down) is done by the terminal.
  * Leaving the main shell (exit or Ctrl+D) turns the computer off: the kernel does that when
@@ -471,11 +472,44 @@ static int run_line(const char *line) {
     return 0;
 }
 
+/* Runs a line of commands separated by ";", "&&" and "||" (outside quotes), left to right as
+   in POSIX and-or lists: a command skipped by && or || leaves $? as it was. Returns 1 on exit. */
+static int run_list(const char *line) {
+    static char cmd[SH_LINE];
+    char op = ';';   /* the separator before the current command */
+    const char *p = line;
+    for (;;) {
+        size_t n = 0;
+        char quote = 0, next = 0;
+        for (; *p; p++) {
+            if (quote) {
+                if (*p == quote) quote = 0;
+                else if (quote == '"' && *p == '\\' && p[1] && n < sizeof cmd - 2) cmd[n++] = *p++;
+            } else if (*p == '\'' || *p == '"') {
+                quote = *p;
+            } else if (*p == '\\' && p[1]) {
+                if (n < sizeof cmd - 2) cmd[n++] = *p;
+                p++;
+            } else if (*p == ';' || ((*p == '&' || *p == '|') && p[1] == *p)) {
+                next = *p;
+                p += *p == ';' ? 1 : 2;
+                break;
+            }
+            if (n < sizeof cmd - 1) cmd[n++] = *p;
+        }
+        cmd[n] = 0;
+        int skip = (op == '&' && last_status != 0) || (op == '|' && last_status == 0);
+        if (!skip && run_line(cmd)) return 1;
+        if (!next) return 0;
+        op = next;
+    }
+}
+
 static void on_interrupt(int sig) { (void)sig; }
 
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "-c")) {
-        run_line(argv[2]);
+        run_list(argv[2]);
         return last_status;
     }
     interactive = 1;
@@ -524,6 +558,6 @@ int main(int argc, char **argv) {
         }
         line[n] = 0;
         if (line[n - 1] == '\n') line[n - 1] = 0;
-        if (run_line(line)) return last_status;
+        if (run_list(line)) return last_status;
     }
 }

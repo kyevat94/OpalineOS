@@ -3500,6 +3500,76 @@ static void test_shm(void) {
     CHECK(d && left == 0, "sem_open's temporary files are gone, and the unlinked names");
 }
 
+/* ---- "#!" scripts, /bin/sh (stage E7.5: CPython's test_subprocess) ---------------------- */
+
+/* fork + execve(path, argv); the child's exit code, or -errno of execve, or -1000 */
+static int exec_code(const char *path, char *const argv[]) {
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) return -1000;
+    pid_t pid = fork();
+    if (pid == 0) {
+        execve(path, argv, environ);
+        int e = errno;
+        write(p[1], &e, sizeof e);
+        _exit(127);
+    }
+    close(p[1]);
+    int e = 0, status = 0;
+    ssize_t n = read(p[0], &e, sizeof e);
+    close(p[0]);
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return -1000;
+    if (n == sizeof e) return -e;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1000;
+}
+
+static void write_script(const char *path, const char *text) {
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd >= 0) {
+        write(fd, text, strlen(text));
+        close(fd);
+    }
+}
+
+static void test_scripts(void) {
+    char text[512];
+    snprintf(text, sizeof text, "#!%s  script-child  \nignored\n", self_path);
+    write_script("/tmp/ptest-script", text);
+    char *a1[] = {"name-ignored", "one", "two", NULL};
+    CHECK(exec_code("/tmp/ptest-script", a1) == 11,
+          "execve of a #! script runs its interpreter: INTERP ARG PATH argv[1]...");
+    snprintf(text, sizeof text, "#!/tmp/ptest-script\n");
+    write_script("/tmp/ptest-script2", text);
+    char *a2[] = {"x", NULL};
+    CHECK(exec_code("/tmp/ptest-script2", a2) == 12, "a #! script may name another script as its interpreter");
+    write_script("/tmp/ptest-loop", "#!/tmp/ptest-loop\n");
+    CHECK(exec_code("/tmp/ptest-loop", a2) == -ELOOP, "a script that is its own interpreter: ELOOP");
+    write_script("/tmp/ptest-noexec", "plain text\n");
+    CHECK(exec_code("/tmp/ptest-noexec", a2) == -ENOEXEC, "a file that is neither ELF nor #!: ENOEXEC");
+    unlink("/tmp/ptest-script");
+    unlink("/tmp/ptest-script2");
+    unlink("/tmp/ptest-loop");
+    unlink("/tmp/ptest-noexec");
+
+    char target[64] = {0};
+    struct stat st;
+    CHECK(lstat("/bin/sh", &st) == 0 && S_ISLNK(st.st_mode) && readlink("/bin/sh", target, sizeof target - 1) > 0 &&
+              !strcmp(target, "/system/bin/sh"),
+          "/bin/sh is a symbolic link to /system/bin/sh");
+    CHECK(stat("/usr/bin/env", &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111), "/usr/bin/env is a program");
+    char *s1[] = {"sh", "-c", "exit 3", NULL};
+    CHECK(exec_code("/bin/sh", s1) == 3, "/bin/sh -c 'exit 3': 3");
+    char *s2[] = {"sh", "-c", "cd /nonexistent; exit 9", NULL};
+    CHECK(exec_code("/bin/sh", s2) == 9, "sh -c 'A; B' runs B after A failed");
+    char *s3[] = {"sh", "-c", "cd /tmp && exit 7 || exit 8", NULL};
+    char *s4[] = {"sh", "-c", "cd /nonexistent && exit 7 || exit 8", NULL};
+    CHECK(exec_code("/bin/sh", s3) == 7 && exec_code("/bin/sh", s4) == 8, "sh -c: && and || as in POSIX");
+    char *s5[] = {"sh", "-c", "exit 'a;b' ; exit 6", NULL};
+    CHECK(exec_code("/bin/sh", s5) == 0, "sh -c: a quoted ; does not separate commands");
+    char *e2[] = {"env", "-i", "OPALINE_TEST=yes", (char *)self_path, "exec-child", "arg with spaces", NULL};
+    CHECK(exec_code("/usr/bin/env", e2) == 7, "/usr/bin/env -i NAME=VALUE PROGRAM ARG");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -3525,6 +3595,10 @@ int main(int argc, char **argv) {
         return argc == 3 && !strcmp(argv[2], "arg with spaces") && t && !strcmp(t, "yes") && !getenv("PATH") ? 7 : 1;
     }
     if (argc >= 2 && !strcmp(argv[1], "spawn-child")) return 9;
+    if (argc == 5 && !strcmp(argv[1], "script-child"))   /* run by test_scripts' "#!" script */
+        return !strcmp(argv[2], "/tmp/ptest-script") && !strcmp(argv[3], "one") && !strcmp(argv[4], "two") ? 11 : 1;
+    if (argc == 4 && !strcmp(argv[1], "script-child"))   /* the same script, as another script's interpreter */
+        return !strcmp(argv[2], "/tmp/ptest-script") && !strcmp(argv[3], "/tmp/ptest-script2") ? 12 : 2;
     if (argc >= 2 && !strcmp(argv[1], "membarrier-child")) {   /* a new program starts unregistered */
         if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) != -1 || errno != EPERM) return 1;
         if (syscall(SYS_membarrier, 512 /* MEMBARRIER_CMD_GET_REGISTRATIONS */, 0) != 0) return 2;
@@ -3587,6 +3661,7 @@ int main(int argc, char **argv) {
     test_unix_msghdr();
     test_shm();
     test_cpython_findings();
+    test_scripts();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

@@ -305,7 +305,54 @@ static int build_stack(struct mm *mm, const char *path, const char *const *argv,
  * set-group-id file runs with its owner's (or group's) effective id.
  */
 static int exec_image(struct mm *mm, const char *path, struct vnode *cwd, const struct exec_at *at,
-                      const char *const *argv, const char *const *envp, struct cred *cred, u64 *entry, u64 *sp) {
+                      const char *const *argv, const char *const *envp, struct cred *cred, u64 *entry, u64 *sp,
+                      int depth);
+
+#define SCRIPT_LINE_MAX  256   /* as Linux's BINPRM_BUF_SIZE: the "#!" line is read up to here */
+#define SCRIPT_DEPTH_MAX 4     /* an interpreter that is a script itself, at most this deep (ELOOP) */
+
+/*
+ * A "#!INTERPRETER [ARG]" script (Linux's binfmt_script): runs INTERPRETER with the arguments
+ * INTERPRETER [ARG] PATH argv[1]..., where ARG is the rest of the line (one argument, spaces
+ * kept). Set-user-id and set-group-id bits of a script are ignored, as on Linux.
+ */
+static int exec_script(struct mm *mm, const char *path, struct vnode *cwd, const char *data, u64 size,
+                       const char *const *argv, const char *const *envp, struct cred *cred, u64 *entry, u64 *sp,
+                       int depth) {
+    if (depth >= SCRIPT_DEPTH_MAX) return -ELOOP;
+    char line[SCRIPT_LINE_MAX];
+    u64 n = 0;
+    for (u64 i = 2; i < size && i < SCRIPT_LINE_MAX && data[i] != '\n'; i++) line[n++] = data[i];
+    if (n >= SCRIPT_LINE_MAX - 2) return -ENOEXEC;   /* no end of line in the first 256 bytes */
+    line[n] = 0;
+    while (n && (line[n - 1] == ' ' || line[n - 1] == '\t' || line[n - 1] == '\r')) line[--n] = 0;
+    char *interp = line;
+    while (*interp == ' ' || *interp == '\t') interp++;
+    if (!*interp) return -ENOEXEC;
+    char *arg = interp;
+    while (*arg && *arg != ' ' && *arg != '\t') arg++;
+    if (*arg) {
+        *arg++ = 0;
+        while (*arg == ' ' || *arg == '\t') arg++;
+    }
+    u64 argc = 0;
+    while (argv && argv[argc]) argc++;
+    const char **nargv = kmalloc((argc + 3) * sizeof *nargv);
+    if (!nargv) return -ENOMEM;
+    u64 k = 0;
+    nargv[k++] = interp;
+    if (*arg) nargv[k++] = arg;
+    nargv[k++] = path;
+    for (u64 i = 1; i < argc; i++) nargv[k++] = argv[i];
+    nargv[k] = NULL;
+    int err = exec_image(mm, interp, cwd, NULL, nargv, envp, cred, entry, sp, depth + 1);
+    kfree(nargv);
+    return err;
+}
+
+static int exec_image(struct mm *mm, const char *path, struct vnode *cwd, const struct exec_at *at,
+                      const char *const *argv, const char *const *envp, struct cred *cred, u64 *entry, u64 *sp,
+                      int depth) {
     /* one lookup: the file checked is the file loaded, even if the path changes meanwhile */
     struct vnode *v;
     int err = 0;
@@ -329,6 +376,11 @@ static int exec_image(struct mm *mm, const char *path, struct vnode *cwd, const 
     if (err == 0) err = vfs_read_vnode(v, &elf, &size);
     vnode_put(v);
     if (err < 0) return err;
+    if (size >= 2 && ((const char *)elf)[0] == '#' && ((const char *)elf)[1] == '!') {
+        err = exec_script(mm, path, cwd, elf, size, argv, envp, cred, entry, sp, depth);
+        kfree(elf);
+        return err;
+    }
     if (st.mode & S_ISUID) cred->euid = st.uid;
     if (st.mode & S_ISGID) cred->egid = st.gid;
     cred->suid = cred->euid;
@@ -393,7 +445,7 @@ struct process *process_spawn_path(const char *path, const char *const *argv, st
         return NULL;
     }
     u64 entry, sp;
-    *error = exec_image(mm, path, parent ? parent->cwd : NULL, NULL, argv, NULL, &p->cred, &entry, &sp);
+    *error = exec_image(mm, path, parent ? parent->cwd : NULL, NULL, argv, NULL, &p->cred, &entry, &sp, 0);
     if (*error < 0) {
         mm_put(mm);
         close_files(p);
@@ -430,7 +482,7 @@ int process_execve(struct interrupt_frame *f, const char *path, const struct exe
     if (!mm) return -ENOMEM;
     u64 entry, sp;
     struct cred cred = p->cred;
-    int err = exec_image(mm, path, at && at->dir ? at->dir : p->cwd, at, argv, envp, &cred, &entry, &sp);
+    int err = exec_image(mm, path, at && at->dir ? at->dir : p->cwd, at, argv, envp, &cred, &entry, &sp, 0);
     if (err < 0) {
         mm_put(mm);
         return err;

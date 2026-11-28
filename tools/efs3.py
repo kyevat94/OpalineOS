@@ -126,6 +126,13 @@ SPECIAL = {
     "home/user": (0o755, 1000, 1000),
 }
 
+# Symbolic links of the root tree (path relative to the root: target). The host tree has none (Windows
+# needs a privilege to make them), so the image builder adds them; the folder must exist in the tree.
+SYMLINKS = {
+    "bin/sh": "/system/bin/sh",        # the shell POSIX programs (and CPython's subprocess) expect
+    "usr/bin/env": "/system/bin/env",  # for "#!/usr/bin/env python3" scripts
+}
+
 
 def make_fs(source_dir, size_bytes, label="OpalineOS", when_ns=None):
     """Builds an EFS3 image of `size_bytes` containing the files under `source_dir`.
@@ -199,6 +206,17 @@ def make_fs(source_dir, size_bytes, label="OpalineOS", when_ns=None):
                 inodes[child] = dict(special(full, S_IFREG | (0o755 if executable else 0o644)), links=1,
                                      size=len(data), direct=d, ind=i, dind=di)
                 children.append((raw, child, FT_FILE, None))
+        rel = os.path.relpath(path, source_dir).replace(os.sep, "/")
+        for link in sorted(SYMLINKS):
+            folder, _, name = link.rpartition("/")
+            if (folder or ".") != rel or name in os.listdir(path):
+                continue
+            target = SYMLINKS[link].encode("utf-8")
+            child = alloc_inode()
+            d, i, di = write_data(target)
+            inodes[child] = dict(mode=S_IFLNK | 0o777, uid=0, gid=0, links=1, size=len(target), direct=d, ind=i,
+                                 dind=di)
+            children.append((nfc(name), child, FT_SYMLINK, None))
         entries = [(b".", ino, FT_DIR), (b"..", parent, FT_DIR)] + [(r, c, t) for r, c, t, _ in children]
         data = b"".join(dir_records(entries))
         d, i, di = write_data(data)
