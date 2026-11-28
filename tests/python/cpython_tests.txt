@@ -97,6 +97,10 @@ test.test_asyncio.test_events.TestServer.test_get_loop
 test.test_asyncio.test_unix_events.SelectorEventLoopUnixSockSendfileTests.*
 test.test_asyncio.test_unix_events.SelectorEventLoopUnixSocketTests.test_create_unix_connection_path_inetsock
 test.test_asyncio.test_unix_events.SelectorEventLoopUnixSocketTests.test_create_unix_server_path_inetsock
+test.test_subprocess.ProcessTestCase*.test_communicate_timeout_large_input
+
+reason: no sleep command: /system/bin has only sh and env (the shell answers "sleep 3" with exit 127 at once)
+test.test_subprocess.RunFuncTestCase.test_run_with_shell_timeout_and_capture_output
 
 reason: no pseudo-terminals (os.openpty: ENOENT, there is no /dev/ptmx)
 test.test_os.PseudoterminalTests.*
