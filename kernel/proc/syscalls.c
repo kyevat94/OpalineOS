@@ -105,6 +105,13 @@ static int copy_string(u64 src, char *dst, u64 max) {
     return -ENAMETOOLONG;
 }
 
+/* A path argument's buffer: PATH_MAX (Linux's 4096) is too big for the 16 KiB kernel stack, so it
+   is on the heap and freed when the variable goes out of scope (every return path). */
+static void path_buf_free(char **p) { kfree(*p); }
+#define PATH_BUF(name) \
+    char *name __attribute__((cleanup(path_buf_free))) = kmalloc(PATH_MAX); \
+    if (!name) return -ENOMEM
+
 /* ---- file descriptors ----------------------------------------------------------- */
 
 static struct file *get_file(u64 fd) {
@@ -315,8 +322,8 @@ static i64 sys_copy_file_range(u64 in_fd, u64 in_addr, u64 out_fd, u64 out_addr,
 }
 
 static i64 sys_openat(i64 dirfd, u64 path_addr, u64 flags, u64 mode) {
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *dir;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
@@ -367,8 +374,8 @@ static i64 sys_fstat(u64 fd, u64 buf) {
 }
 
 static i64 sys_fstatat(i64 dirfd, u64 path_addr, u64 buf, u64 flags) {
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     if (!path[0]) {
         if (!(flags & AT_EMPTY_PATH)) return -ENOENT;
@@ -387,9 +394,9 @@ static i64 sys_fstatat(i64 dirfd, u64 path_addr, u64 buf, u64 flags) {
 
 /* access(): mode 0 = exists, else R_OK 4 | W_OK 2 | X_OK 1; real ids unless AT_EACCESS */
 static i64 sys_faccessat(i64 dirfd, u64 path_addr, u64 mode, u64 flags) {
-    char path[PATH_MAX];
+    PATH_BUF(path);
     if (mode & ~7ULL) return -EINVAL;
-    int r = copy_string(path_addr, path, sizeof path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
@@ -397,9 +404,9 @@ static i64 sys_faccessat(i64 dirfd, u64 path_addr, u64 mode, u64 flags) {
 }
 
 static i64 sys_readlinkat(i64 dirfd, u64 path_addr, u64 buf, i64 size) {
-    char path[PATH_MAX];
+    PATH_BUF(path);
     if (size <= 0) return -EINVAL;
-    int r = copy_string(path_addr, path, sizeof path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
@@ -416,23 +423,23 @@ static i64 sys_readlinkat(i64 dirfd, u64 path_addr, u64 buf, i64 size) {
 }
 
 static i64 sys_symlinkat(u64 target_addr, i64 dirfd, u64 path_addr) {
-    char *target = kmalloc(PATH_MAX), path[PATH_MAX];
-    if (!target) return -ENOMEM;
+    PATH_BUF(target);
+    PATH_BUF(path);
     int r = copy_string(target_addr, target, PATH_MAX);
-    if (r == 0) r = copy_string(path_addr, path, sizeof path);
+    if (r == 0) r = copy_string(path_addr, path, PATH_MAX);
     struct vnode *dir = NULL;
     if (r == 0 && path[0] != '/') r = at_dir(dirfd, &dir);
     if (r == 0) r = vfs_symlink(target, path, dir);
-    kfree(target);
     return r;
 }
 
 static i64 sys_linkat(i64 olddir, u64 old_addr, i64 newdir, u64 new_addr, u64 flags) {
     if (flags & ~(u64)(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -EINVAL;
-    char a[PATH_MAX], b[PATH_MAX];
-    int r = copy_string(old_addr, a, sizeof a);
+    PATH_BUF(a);
+    PATH_BUF(b);
+    int r = copy_string(old_addr, a, PATH_MAX);
     if (r < 0) return r;
-    r = copy_string(new_addr, b, sizeof b);
+    r = copy_string(new_addr, b, PATH_MAX);
     if (r < 0) return r;
     struct vnode *da = NULL, *db = NULL;
     if (a[0] != '/' && (r = at_dir(olddir, &da)) < 0) return r;
@@ -1026,8 +1033,8 @@ static i64 sys_ftruncate(u64 fd, i64 size) {
 /* truncate(path, size): as ftruncate, on a file named by path (followed), which the caller must be
    allowed to write (Linux: EISDIR for a directory, EACCES without write permission) */
 static i64 sys_truncate(u64 path_addr, i64 size) {
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     if (size < 0) return -EINVAL;
     struct vnode *v;
@@ -1107,8 +1114,8 @@ static i64 set_cwd(struct vnode *v) {
 }
 
 static i64 sys_chdir(u64 path_addr) {
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *v;
     r = vfs_lookup(path, self()->cwd, &v);
@@ -1139,8 +1146,8 @@ static i64 statfs_of(struct vnode *v, u64 buf) {
 }
 
 static i64 sys_statfs(u64 path_addr, u64 buf) {
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *v;
     if ((r = vfs_lookup(path, self()->cwd, &v)) < 0) return r;
@@ -1175,8 +1182,8 @@ static i64 sys_getcwd(u64 buf, u64 size) {
 
 /* mkdir(at), rmdir, unlink(at): op 0 = mkdir, 1 = rmdir, 2 = unlink */
 static i64 path_call(i64 dirfd, u64 path_addr, int op, u64 mode) {
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
@@ -1186,8 +1193,8 @@ static i64 path_call(i64 dirfd, u64 path_addr, int op, u64 mode) {
 
 /* mknod(at): regular files, named pipes and socket names; no device files (vfs_mknod) */
 static i64 sys_mknodat(i64 dirfd, u64 path_addr, u64 mode) {
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
@@ -1211,10 +1218,11 @@ static i64 sys_fallocate(u64 fd, u64 mode, i64 offset, i64 len) {
 }
 
 static i64 sys_renameat(i64 olddir, u64 old_addr, i64 newdir, u64 new_addr) {
-    char a[PATH_MAX], b[PATH_MAX];
-    int r = copy_string(old_addr, a, sizeof a);
+    PATH_BUF(a);
+    PATH_BUF(b);
+    int r = copy_string(old_addr, a, PATH_MAX);
     if (r < 0) return r;
-    r = copy_string(new_addr, b, sizeof b);
+    r = copy_string(new_addr, b, PATH_MAX);
     if (r < 0) return r;
     struct vnode *da = NULL, *db = NULL;
     if (a[0] != '/' && (r = at_dir(olddir, &da)) < 0) return r;
@@ -1428,8 +1436,8 @@ static int copy_vec(u64 addr, struct str_vec *v, const char ***out) {
 static i64 run_program(struct interrupt_frame *f, i64 dirfd, u64 path_addr, u64 argv_addr, u64 envp_addr,
                        u64 at_flags, bool spawn) {
     if (at_flags & ~(u64)(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return -EINVAL;
-    char path[PATH_MAX];
-    int r = copy_string(path_addr, path, sizeof path);
+    PATH_BUF(path);
+    int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct exec_at at = {.nofollow = at_flags & AT_SYMLINK_NOFOLLOW};
     if (!path[0]) {   /* "" names dirfd itself, with AT_EMPTY_PATH (else ENOENT, as for any empty path) */
@@ -1813,8 +1821,8 @@ static i64 sys_attr(i64 dirfd, u64 path_addr, u64 flags, int op, u64 a, u64 b, u
         v = f->vn;
         vnode_ref(v);
     } else {
-        char path[PATH_MAX];
-        r = copy_string(path_addr, path, sizeof path);
+        PATH_BUF(path);
+        r = copy_string(path_addr, path, PATH_MAX);
         if (r < 0) return r;
         if (!path[0] && (flags & AT_EMPTY_PATH)) {   /* "" with AT_EMPTY_PATH: dirfd itself */
             struct file *f = dirfd == AT_FDCWD ? NULL : get_file((u64)dirfd);

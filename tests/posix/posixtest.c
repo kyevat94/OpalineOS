@@ -3773,6 +3773,40 @@ static void test_cpython_suite(void) {
           "200 more open files (test_tempfile keeps 100 open); RLIMIT_NOFILE is 256");
 }
 
+/* test_tarfile test_realpath_limit_attack: a path argument may be up to Linux's PATH_MAX (4096 with
+   its zero); 15 directories of 240 characters make one of about 3.6 KB */
+static void test_path_max(void) {
+    static char path[4096 + 16], longer[4096 + 1];   /* 4096: Linux's PATH_MAX */
+    char comp[241];
+    memset(comp, 'd', 240);
+    comp[240] = 0;
+    strcpy(path, "/tmp/ptest-pathmax");
+    int ok = mkdir(path, 0755) == 0;
+    for (int i = 0; ok && i < 15; i++) {
+        strcat(path, "/");
+        strcat(path, comp);
+        ok = mkdir(path, 0755) == 0;
+    }
+    size_t dirlen = strlen(path);
+    strcat(path, "/f");
+    int fd = ok ? open(path, O_CREAT | O_WRONLY, 0644) : -1;
+    struct stat st;
+    CHECK(ok && dirlen > 3600 && fd >= 0 && write(fd, "x", 1) == 1 && stat(path, &st) == 0 && st.st_size == 1,
+          "a 3.6 KB path (< PATH_MAX 4096): mkdir, open(O_CREAT), stat");
+    if (fd >= 0) close(fd);
+    memset(longer, 'a', 4096);
+    longer[0] = '/';
+    longer[4096] = 0;
+    CHECK(stat(longer, &st) == -1 && errno == ENAMETOOLONG, "a path of PATH_MAX bytes without its zero: ENAMETOOLONG");
+    unlink(path);
+    path[dirlen] = 0;
+    while (strlen(path) > strlen("/tmp/ptest-pathmax")) {
+        rmdir(path);
+        *strrchr(path, '/') = 0;
+    }
+    CHECK(rmdir(path) == 0, "the long path's directories removed with their full paths");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -3867,6 +3901,7 @@ int main(int argc, char **argv) {
     test_kernel_gaps();
     test_scripts();
     test_cpython_suite();
+    test_path_max();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;
