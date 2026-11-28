@@ -122,7 +122,6 @@ static void setup_files(struct process *p, struct process *parent) {
                 p->fd_flags[i] = parent->fd_flags[i];
             }
         p->cwd = parent->cwd;
-        memcpy(p->cwd_path, parent->cwd_path, sizeof p->cwd_path);
     } else {
         struct vnode *tty = tty_vnode();
         for (int i = 0; i < 3; i++) {
@@ -130,8 +129,6 @@ static void setup_files(struct process *p, struct process *parent) {
             p->fds[i] = file_new(tty, O_RDWR);
         }
         p->cwd = vfs_root();
-        p->cwd_path[0] = '/';
-        p->cwd_path[1] = 0;
     }
     if (p->cwd) vnode_ref(p->cwd);
 }
@@ -158,6 +155,7 @@ static struct process *process_new(const char *name, struct process *parent) {
     if (parent) {
         p->cred = parent->cred;
         p->umask = parent->umask;
+        p->nice = parent->nice;
         p->pgid = parent->pgid;
         p->sid = parent->sid;
         p->ctty = parent->ctty;
@@ -706,7 +704,9 @@ static bool wait_matches(const struct process *c, const struct process *parent, 
     return true;
 }
 
-i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options, u32 *uid) {
+i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options, u32 *uid,
+                       struct cpu_usage *usage) {
+    if (usage) *usage = (struct cpu_usage){0, 0, 0};
     bool keep = options & WAIT_NOWAIT;   /* waitid's WNOWAIT: report, but leave it waitable */
     u64 f = irq_save();
     struct process *found;
@@ -760,6 +760,10 @@ i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options
     *status = wait_status(found);
     parent->cutime += found->utime + found->cutime;   /* times(): a collected child's CPU time */
     parent->cstime += found->stime + found->cstime;
+    parent->ccpu_cycles += found->cpu_cycles + found->ccpu_cycles;   /* and getrusage's */
+    if (usage)
+        *usage = (struct cpu_usage){found->cpu_cycles + found->ccpu_cycles, found->utime + found->cutime,
+                                    found->stime + found->cstime};
     process_put(found);
     sched_free_dead();
     return r;
@@ -873,4 +877,39 @@ int process_signal_all(struct process *caller, int sig) {
     int sent, err;
     int found = signal_each(not_init_or_caller, caller, sig, true, &sent, &err);
     return found ? err : -ESRCH;
+}
+
+/* getpriority / setpriority (stage E7.5), as Linux does. The nice value is only stored: the
+   scheduler gives every thread the same time slice. */
+static bool priority_match(const struct process *p, u64 which, u64 who) {
+    if (which == 0) return p->pid == who;        /* PRIO_PROCESS */
+    if (which == 1) return p->pgid == who;       /* PRIO_PGRP */
+    return p->cred.uid == who;                   /* PRIO_USER: the real user id */
+}
+
+i64 process_priority(u64 which, u64 who, bool set, i64 nice) {
+    if (which > 2) return -EINVAL;
+    struct process *me = thread_current()->process;
+    const struct cred *c = cred_current();
+    who = (u32)who;
+    if (who == 0) who = which == 0 ? me->pid : which == 1 ? me->pgid : c->uid;
+    nice = nice < -20 ? -20 : nice > 19 ? 19 : nice;
+    i64 r = -ESRCH, best = 0;   /* getpriority: the highest 20 - nice */
+    u64 f = spin_lock(&list_lock);
+    for (struct process *p = all_processes; p; p = p->all_next) {
+        if (p->state != PROCESS_ALIVE || !p->user || !priority_match(p, which, who)) continue;
+        if (!set) {
+            if (20 - p->nice > best) best = 20 - p->nice;
+            r = 0;
+            continue;
+        }
+        if (c->euid != 0 && p->cred.uid != c->euid && p->cred.euid != c->euid) r = -EPERM;
+        else if (c->euid != 0 && nice < p->nice) r = -EACCES;   /* RLIMIT_NICE is 0: only root lowers it */
+        else {
+            p->nice = (int)nice;
+            if (r == -ESRCH) r = 0;
+        }
+    }
+    spin_unlock(&list_lock, f);
+    return set || r < 0 ? r : best;
 }

@@ -19,5 +19,6 @@ u32 lapic_id(void);
  * firing `vector` `hz` times per second. Returns the timer frequency in Hz.
  */
 u64 lapic_timer_start(u8 vector, u32 hz);
+extern u64 tsc_hz;   /* the TSC frequency, measured with it (0 before) */
 
 #endif

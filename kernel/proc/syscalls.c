@@ -58,7 +58,7 @@ enum {
     SYS_sendmsg = 46, SYS_recvmsg = 47, SYS_setsockopt = 54, SYS_getsockopt = 55, SYS_recvmmsg = 299, SYS_sendmmsg = 307,
     SYS_sendfile = 40, SYS_getsockname = 51, SYS_getpeername = 52, SYS_prctl = 157, SYS_preadv = 295,
     SYS_pwritev = 296, SYS_membarrier = 324, SYS_copy_file_range = 326, SYS_statfs = 137, SYS_fstatfs = 138, SYS_preadv2 = 327, SYS_pwritev2 = 328,
-    SYS_times = 100, SYS_mknod = 133, SYS_sched_get_priority_max = 146, SYS_sched_get_priority_min = 147,
+    SYS_times = 100, SYS_getrusage = 98, SYS_getpriority = 140, SYS_setpriority = 141, SYS_mknod = 133, SYS_sched_get_priority_max = 146, SYS_sched_get_priority_min = 147,
     SYS_sched_setaffinity = 203, SYS_fadvise64 = 221, SYS_waitid = 247, SYS_mknodat = 259, SYS_fallocate = 285,
     SYS_execveat = 322, SYS_fchmodat2 = 452,
     SYS_opaline_spawn = 1000,   /* spawn(path, argv): starts a program, returns its pid */
@@ -986,6 +986,8 @@ static i64 sys_fcntl(u64 fd, u64 cmd, u64 arg) {
     switch (cmd) {
     case 0: return sys_dup(fd, (int)arg, false);      /* F_DUPFD */
     case 1030: return sys_dup(fd, (int)arg, true);    /* F_DUPFD_CLOEXEC */
+    case 1031: return pipe_size(f->vn, true, (u32)arg);    /* F_SETPIPE_SZ */
+    case 1032: return pipe_size(f->vn, false, 0);          /* F_GETPIPE_SZ */
     case 1: return p->fd_flags[fd];                   /* F_GETFD */
     case 2: p->fd_flags[fd] = arg & FD_CLOEXEC; return 0;   /* F_SETFD */
     case 3: return f->flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);   /* F_GETFL */
@@ -1078,19 +1080,17 @@ static i64 sys_getdents64(u64 fd, u64 buf, u64 len) {
     return (i64)used;
 }
 
-/* The current directory becomes v (which is referenced); its path is the physical one (links resolved). */
+/* The current directory becomes v (which is referenced). Its path is not kept: getcwd finds it, so a
+   directory of any depth can be the current one (stage E7.5; it was a 256-byte copy). */
 static i64 set_cwd(struct vnode *v) {
     struct process *p = self();
     int r = v->type != VN_DIR ? -ENOTDIR : vfs_permission(v, MAY_EXEC);
-    char path[256];
-    if (r == 0) r = vfs_path_of(v, path, sizeof path);
     if (r < 0) {
         vnode_put(v);
         return r;
     }
     vnode_put(p->cwd);
     p->cwd = v;
-    memcpy(p->cwd_path, path, sizeof path);
     return 0;
 }
 
@@ -1150,9 +1150,9 @@ static i64 sys_fchdir(u64 fd) {
 }
 
 static i64 sys_getcwd(u64 buf, u64 size) {
-    char *path = kmalloc(PATH_MAX);
+    char *path = kmalloc(CWD_MAX);
     if (!path) return -ENOMEM;
-    int r = vfs_path_of(self()->cwd, path, PATH_MAX);   /* where the directory is now (it may have moved) */
+    int r = vfs_path_of(self()->cwd, path, CWD_MAX);   /* where the directory is now (it may have moved) */
     u64 n = r < 0 ? 0 : strlen(path) + 1;
     if (r == 0 && size < n) r = -ERANGE;
     if (r == 0 && !user_ok(buf, n, true)) r = -EFAULT;
@@ -1464,20 +1464,23 @@ static i64 run_program(struct interrupt_frame *f, i64 dirfd, u64 path_addr, u64 
     return result;
 }
 
-static i64 sys_wait4(i64 pid, u64 status_addr, u64 options) {
+static i64 sys_wait4(i64 pid, u64 status_addr, u64 options, u64 rusage) {
     if (status_addr && !user_ok(status_addr, 4, true)) return -EFAULT;
+    if (rusage && !user_ok(rusage, 144, true)) return -EFAULT;
     int status = 0;
     if (options & ~(u64)(1 | 2 | 8 | 0x40000000 /* __WNOTHREAD */)) return -EINVAL;
     u32 uid;
-    i64 r = process_wait_child(self(), pid, &status, options | WAIT_EXITED, &uid);
+    struct cpu_usage usage;
+    i64 r = process_wait_child(self(), pid, &status, options | WAIT_EXITED, &uid, &usage);
     if (r > 0 && status_addr) *(int *)status_addr = status;
+    if (r > 0 && rusage) cputime_rusage((void *)rusage, &usage);   /* the collected child's */
     return r;
 }
 
 /* waitid(idtype, id, siginfo, options, rusage): P_ALL 0, P_PID 1, P_PGID 2 (id 0: the caller's group);
    one of WEXITED 4, WSTOPPED 2, WCONTINUED 8 is needed; WNOHANG 1, WNOWAIT. The siginfo_t (128 bytes):
    si_signo SIGCHLD, si_code CLD_*, si_pid, si_uid, si_status; all zero if WNOHANG found nothing.
-   rusage is filled with zeros (no resource accounting). */
+   rusage: the collected child's CPU time (zeros if none was collected). */
 static i64 sys_waitid(u64 idtype, i64 id, u64 info, u64 options, u64 rusage) {
     const u64 allowed = 1 | 2 | 4 | 8 | WAIT_NOWAIT | 0x20000000 /* __WALL */ | 0x40000000 /* __WNOTHREAD */ |
                         0x80000000 /* __WCLONE */;
@@ -1497,9 +1500,10 @@ static i64 sys_waitid(u64 idtype, i64 id, u64 info, u64 options, u64 rusage) {
     if (rusage && !user_ok(rusage, 144, true)) return -EFAULT;
     int status = 0;
     u32 uid = 0;
-    i64 r = process_wait_child(self(), pid, &status, options, &uid);
+    struct cpu_usage usage;
+    i64 r = process_wait_child(self(), pid, &status, options, &uid, &usage);
     if (r < 0) return r;
-    if (rusage) memset((void *)rusage, 0, 144);
+    if (rusage) cputime_rusage((void *)rusage, &usage);
     if (!info) return 0;
     memset((void *)info, 0, 128);
     if (r == 0) return 0;   /* WNOHANG and nothing to report */
@@ -1618,10 +1622,16 @@ static bool realtime_clock(u64 clock) { return clock == 0 || clock == 5; }
 
 static u64 clock_ns(u64 clock) { return realtime_clock(clock) ? time_realtime_ns() : time_monotonic_ns(); }
 
+/* a CPU-time clock: CLOCK_PROCESS_CPUTIME_ID 2, CLOCK_THREAD_CPUTIME_ID 3 or a negative clockid
+   (clock_getcpuclockid, pthread_getcpuclockid: kernel/proc/cputime.c) */
+static bool cpu_clock(u64 clock) { return (i32)clock == 2 || (i32)clock == 3 || (i32)clock < 0; }
+
 static i64 sys_clock_gettime(u64 clock, u64 tp) {
-    if (clock > 7) return -EINVAL;
+    u64 ns = 0;
+    int err = cpu_clock(clock) ? cputime_clock((i32)clock, &ns, false) : clock > 7 ? -EINVAL : 0;
+    if (err) return err;
     if (!user_ok(tp, sizeof(struct timespec), true)) return -EFAULT;
-    u64 ns = clock_ns(clock);
+    if (!cpu_clock(clock)) ns = clock_ns(clock);
     *(struct timespec *)tp = (struct timespec){(i64)(ns / NS_PER_SEC), (i64)(ns % NS_PER_SEC)};
     return 0;
 }
@@ -2070,7 +2080,10 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_opaline_spawn: r = run_program(f, AT_FDCWD, a, b, c, 0, true); break;   /* c: SPAWN_* flags */
     case SYS_exit:          thread_exit_user((int)(a & 0xFF));
     case SYS_exit_group:    process_exit((int)(a & 0xFF));
-    case SYS_wait4:         r = sys_wait4((i64)a, b, c); break;
+    case SYS_wait4:         r = sys_wait4((i64)a, b, c, d); break;
+    case SYS_getrusage:     r = sys_getrusage((i64)a, b); break;
+    case SYS_getpriority:   r = process_priority(a, b, false, 0); break;
+    case SYS_setpriority:   r = process_priority(a, b, true, (i64)(i32)c); break;
     case SYS_waitid:        r = sys_waitid(a, (i64)b, c, d, e); break;
     case SYS_times:         r = sys_times(a); break;
     case SYS_getpid:        r = (i64)p->pid; break;
@@ -2155,9 +2168,12 @@ int syscall_dispatch(struct interrupt_frame *f) {
             }
         }
         break;
-    case SYS_clock_getres:
-        r = a > 7 ? -EINVAL : !b ? 0 : user_ok(b, 16, true) ? (*(struct timespec *)b = (struct timespec){0, 1000000}, 0) : -EFAULT;
+    case SYS_clock_getres: {
+        u64 res = 1000000;   /* the timer tick; CPU-time clocks: cputime_clock */
+        r = cpu_clock(a) ? cputime_clock((i32)a, &res, true) : a > 7 ? -EINVAL : 0;
+        if (!r && b) r = user_ok(b, 16, true) ? (*(struct timespec *)b = (struct timespec){0, (i64)res}, 0) : -EFAULT;
         break;
+    }
     case SYS_gettimeofday: {
         u64 ns = time_realtime_ns();
         r = !a ? 0 : user_ok(a, 16, true) ? (((i64 *)a)[0] = (i64)(ns / NS_PER_SEC), ((i64 *)a)[1] = (i64)(ns % NS_PER_SEC) / 1000, 0) : -EFAULT;

@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 The OpalineOS authors */
 /*
- * Pipes: a 4 KiB ring buffer between a read end and a write end.
- * read() waits for data and returns 0 (end of file) once every write end is
- * closed; write() waits for room and fails with -EPIPE once every read end is
- * closed. Writes of up to 4 KiB are atomic.
+ * Pipes: a ring buffer between a read end and a write end, 4 KiB unless
+ * fcntl(F_SETPIPE_SZ) changes it (stage E7.5: a power-of-two number of pages,
+ * up to 1 MiB for a non-root process, as in Linux). read() waits for data and
+ * returns 0 (end of file) once every write end is closed; write() waits for
+ * room and fails with -EPIPE once every read end is closed. Writes of up to
+ * PIPE_BUF (4 KiB) are atomic, whatever the capacity.
  */
+#include <opaline/cred.h>
 #include <opaline/errno.h>
 #include <opaline/proc.h>
 #include <opaline/mm.h>
@@ -14,10 +17,13 @@
 #include <opaline/string.h>
 #include <opaline/vfs.h>
 
-#define PIPE_SIZE 4096
+#define PIPE_BUF 4096              /* the atomic write size (and the smallest capacity) */
+#define PIPE_DEFAULT_SIZE 4096     /* Linux's default is 64 KiB */
+#define PIPE_MAX_SIZE (1u << 20)   /* /proc/sys/fs/pipe-max-size: the most a non-root process may set */
 
 struct pipe {
-    u8 buf[PIPE_SIZE];
+    u8 *buf;                    /* cap bytes (kmalloc) */
+    u32 cap;                    /* a power-of-two number of pages */
     u32 head, len;              /* head: next byte to read */
     int readers, writers;
     struct waitqueue wait;      /* readers and writers both wait here */
@@ -31,7 +37,8 @@ struct pipe {
  */
 static i64 ring_read(struct pipe *p, void *out, u64 n) {
     if (n == 0) return 0;
-    u8 *bounce = kmalloc(MIN(n, (u64)PIPE_SIZE));
+    u64 bsize = MIN(n, (u64)p->cap);   /* the capacity may change meanwhile: no more than bsize is taken */
+    u8 *bounce = kmalloc(bsize);
     if (!bounce) return -ENOMEM;
     u64 f = irq_save();
     i64 err = 0;
@@ -44,9 +51,9 @@ static i64 ring_read(struct pipe *p, void *out, u64 n) {
         kfree(bounce);
         return err;
     }
-    u64 got = MIN(MIN(n, (u64)PIPE_SIZE), (u64)p->len);
-    for (u64 i = 0; i < got; i++) bounce[i] = p->buf[(p->head + i) % PIPE_SIZE];
-    p->head = (u32)((p->head + got) % PIPE_SIZE);
+    u64 got = MIN(bsize, (u64)p->len);
+    for (u64 i = 0; i < got; i++) bounce[i] = p->buf[(p->head + i) % p->cap];
+    p->head = (u32)((p->head + got) % p->cap);
     p->len -= (u32)got;
     irq_restore(f);
     memcpy(out, bounce, got);
@@ -61,25 +68,25 @@ static i64 ring_read(struct pipe *p, void *out, u64 n) {
 /* sigpipe: a write with no reader left raises SIGPIPE (send() with MSG_NOSIGNAL does not) */
 static i64 ring_write(struct pipe *p, const void *in, u64 n, bool sigpipe) {
     if (n == 0) return 0;
-    u8 *bounce = kmalloc(MIN(n, (u64)PIPE_SIZE));
+    u8 *bounce = kmalloc(MIN(n, (u64)PIPE_BUF));
     if (!bounce) return -ENOMEM;
     u64 done = 0;
     i64 err = 0;
     while (done < n && !err) {
-        u64 want = MIN(n - done, (u64)PIPE_SIZE);   /* small writes go in one piece */
+        u64 want = MIN(n - done, (u64)PIPE_BUF);   /* small writes go in one piece */
         memcpy(bounce, (const u8 *)in + done, want);
         u64 f = irq_save();
-        if (thread_current()->io_nonblock && p->readers > 0 && PIPE_SIZE - p->len < want) {
+        if (thread_current()->io_nonblock && p->readers > 0 && p->cap - p->len < want) {
             /* O_NONBLOCK: a small write goes whole or not at all; a big one takes what fits */
-            u64 room = PIPE_SIZE - p->len;
-            if (n - done <= PIPE_SIZE || room == 0) {
+            u64 room = p->cap - p->len;
+            if (n - done <= PIPE_BUF || room == 0) {
                 irq_restore(f);
                 err = -EAGAIN;
                 break;
             }
             want = room;
         }
-        while (p->readers > 0 && PIPE_SIZE - p->len < want && !err)
+        while (p->readers > 0 && p->cap - p->len < want && !err)
             if (waitqueue_wait_intr(&p->wait) < 0) err = -EINTR;
         if (err) {
             irq_restore(f);
@@ -92,7 +99,7 @@ static i64 ring_write(struct pipe *p, const void *in, u64 n, bool sigpipe) {
             err = -EPIPE;
             break;
         }
-        for (u64 i = 0; i < want; i++) p->buf[(p->head + p->len + i) % PIPE_SIZE] = bounce[i];
+        for (u64 i = 0; i < want; i++) p->buf[(p->head + p->len + i) % p->cap] = bounce[i];
         p->len += (u32)want;
         done += want;
         irq_restore(f);
@@ -136,12 +143,14 @@ static u32 pipe_poll(struct vnode *v, u32 flags) {
     if ((flags & O_ACCMODE) == O_RDONLY)
         return (p->len ? POLLIN : 0) | (p->writers == 0 ? POLLHUP : 0);   /* EOF reads as POLLHUP */
     /* writable only if a PIPE_BUF write would not block (as in Linux): a write of up to 4 KiB goes
-       whole or not at all, and the ring is one PIPE_BUF, so that means empty */
-    return (p->readers == 0 ? POLLERR : 0) | (PIPE_SIZE - p->len >= PIPE_SIZE ? POLLOUT : 0);
+       whole or not at all (with the default capacity, one PIPE_BUF, that means empty) */
+    return (p->readers == 0 ? POLLERR : 0) | (p->cap - p->len >= PIPE_BUF ? POLLOUT : 0);
 }
 
 static void pipe_release(struct vnode *v) {
-    kfree(v->priv);
+    struct pipe *p = v->priv;
+    kfree(p->buf);
+    kfree(p);
     kfree(v);
 }
 
@@ -160,11 +169,15 @@ int pipe_create(struct file **read_end, struct file **write_end) {
     static u64 next_ino = 1;
     struct pipe *p = kcalloc(1, sizeof *p);
     struct vnode *v = kcalloc(1, sizeof *v);
-    if (!p || !v) {
+    u8 *buf = kmalloc(PIPE_DEFAULT_SIZE);
+    if (!p || !v || !buf) {
         kfree(p);
         kfree(v);
+        kfree(buf);
         return -ENOMEM;
     }
+    p->buf = buf;
+    p->cap = PIPE_DEFAULT_SIZE;
     p->readers = p->writers = 1;
     v->type = VN_PIPE;
     v->refs = 2;   /* one per end */
@@ -233,6 +246,7 @@ static void fifo_put(struct vnode *v) {
     irq_restore(f);
     if (!last) return;
     vnode_put(fi->node);
+    kfree(fi->p.buf);
     kfree(fi);
     kfree(v);
 }
@@ -244,7 +258,9 @@ static const struct vnode_ops fifo_ops = {
 int fifo_open(struct vnode *node, u32 flags, struct file **out) {
     struct fifo *fresh = kcalloc(1, sizeof *fresh);
     struct vnode *fv = kcalloc(1, sizeof *fv);
-    if (!fresh || !fv) {
+    if (fresh) fresh->p.buf = kmalloc(PIPE_DEFAULT_SIZE);
+    if (!fresh || !fv || !fresh->p.buf) {
+        if (fresh) kfree(fresh->p.buf);
         kfree(fresh);
         kfree(fv);
         vnode_put(node);
@@ -257,6 +273,7 @@ int fifo_open(struct vnode *node, u32 flags, struct file **out) {
     bool made = !v;
     if (made) {   /* the first opener: the new pipe vnode takes over its reference to the inode */
         fresh->node = node;
+        fresh->p.cap = PIPE_DEFAULT_SIZE;
         fv->type = VN_PIPE;
         fv->ino = node->ino;
         fv->ops = &fifo_ops;
@@ -269,6 +286,7 @@ int fifo_open(struct vnode *node, u32 flags, struct file **out) {
     if (acc == O_WRONLY && nb && p->readers == 0) {   /* no reader: nothing to wait for */
         if (made) node->fifo = NULL;
         irq_restore(f);
+        kfree(fresh->p.buf);
         kfree(fresh);
         kfree(fv);
         vnode_put(node);
@@ -297,6 +315,7 @@ int fifo_open(struct vnode *node, u32 flags, struct file **out) {
     }
     irq_restore(f);
     if (!made) {   /* the pipe vnode was there: this reference to the inode is not needed */
+        kfree(fresh->p.buf);
         kfree(fresh);
         kfree(fv);
         vnode_put(node);
@@ -309,4 +328,38 @@ int fifo_open(struct vnode *node, u32 flags, struct file **out) {
     }
     *out = file_new(v, flags);
     return *out ? 0 : -ENOMEM;
+}
+
+/*
+ * fcntl F_GETPIPE_SZ (set false) and F_SETPIPE_SZ (set true, size: the new capacity), as Linux does:
+ * the size is rounded up to a power-of-two number of pages (at least one); growing past
+ * PIPE_MAX_SIZE needs root (-EPERM), less than the bytes in the pipe fails with -EBUSY.
+ * Returns the capacity, or -EBADF if v is not a pipe or FIFO.
+ */
+i64 pipe_size(struct vnode *v, bool set, u32 size) {
+    if (v->ops != &pipe_ops && v->ops != &fifo_ops) return -EBADF;
+    struct pipe *p = v->priv;   /* a fifo starts with its pipe */
+    if (!set) return p->cap;
+    if (size > (1u << 31)) return -EINVAL;
+    u64 cap = PIPE_BUF;
+    while (cap < size) cap <<= 1;
+    if (cap > p->cap && cap > PIPE_MAX_SIZE && cred_current()->euid != 0) return -EPERM;
+    u8 *buf = kmalloc(cap);
+    if (!buf) return -ENOMEM;
+    u64 f = irq_save();
+    if (p->len > cap) {
+        irq_restore(f);
+        kfree(buf);
+        return -EBUSY;
+    }
+    for (u32 i = 0; i < p->len; i++) buf[i] = p->buf[(p->head + i) % p->cap];
+    u8 *old = p->buf;
+    p->buf = buf;
+    p->cap = (u32)cap;
+    p->head = 0;
+    irq_restore(f);
+    kfree(old);
+    waitqueue_wake_all(&p->wait);   /* writers waiting for room */
+    vfs_poll_notify();
+    return (i64)cap;
 }

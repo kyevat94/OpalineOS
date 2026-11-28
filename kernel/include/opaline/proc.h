@@ -73,10 +73,23 @@ int process_wait(struct process *p);
 /* wait4() and waitid() for user processes: waits for a child of `parent` (pid -1 = any, 0 = own group,
    < -1 = that group). options: WNOHANG 1, WUNTRACED/WSTOPPED 2 (report stopped children), WAIT_EXITED
    (report ended ones; wait4 always sets it), WCONTINUED 8, WAIT_NOWAIT (leave the child waitable).
-   *uid: the child's real user id. */
+   *uid: the child's real user id; *usage (if not NULL): the CPU time of a collected child and of the
+   children it collected (zeros if it was not collected). */
 #define WAIT_EXITED 4
 #define WAIT_NOWAIT 0x01000000
-i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options, u32 *uid);
+struct cpu_usage {
+    u64 cycles, uticks, sticks;   /* TSC cycles; timer ticks in user and kernel mode */
+};
+i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options, u32 *uid,
+                       struct cpu_usage *usage);
+/* getpriority (set false) and setpriority (set true): which PRIO_PROCESS 0, PRIO_PGRP 1, PRIO_USER 2,
+   who 0 the caller's; getpriority returns 20 - nice (the highest of those found), as Linux's system
+   call does. -ESRCH: nobody found; -EPERM: not the caller's user; -EACCES: lowering nice as non-root. */
+i64 process_priority(u64 which, u64 who, bool set, i64 nice);
+/* CPU time accounting (kernel/proc/cputime.c) */
+i64 sys_getrusage(i64 who, u64 addr);
+void cputime_rusage(void *ru, const struct cpu_usage *u);   /* a 144-byte struct rusage for wait4/waitid */
+int cputime_clock(i32 clock, u64 *ns, bool res);   /* clock_gettime/getres of a CPU-time clock */
 
 /* Job control: process groups, sessions, signals to a group. */
 i64 process_setpgid(u64 pid, u64 pgid);

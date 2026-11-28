@@ -752,20 +752,20 @@ int vfs_link(const char *old_path, struct vnode *old_cwd, const char *new_path, 
 }
 
 int vfs_path_of(struct vnode *dir, char *out, u64 size) {
-    char *tmp = kmalloc(PATH_MAX);
+    char *tmp = kmalloc(CWD_MAX);
     struct dir_entry *de = kmalloc(sizeof *de);
     if (!tmp || !de) {
         kfree(tmp);
         kfree(de);
         return -ENOMEM;
     }
-    u64 pos = PATH_MAX - 1;
+    u64 pos = CWD_MAX - 1;
     tmp[pos] = 0;
     struct vnode *cur = dir;
     vnode_ref(cur);
     int r = 0;
     for (int depth = 0; cur != root; depth++) {
-        if (depth > 256) {
+        if (depth > CWD_MAX / 2) {
             r = -ELOOP;
             break;
         }
@@ -800,8 +800,8 @@ int vfs_path_of(struct vnode *dir, char *out, u64 size) {
     }
     vnode_put(cur);
     if (r == 0) {
-        if (pos == PATH_MAX - 1) tmp[--pos] = '/';   /* the root itself */
-        u64 n = PATH_MAX - pos;                      /* with the terminating zero */
+        if (pos == CWD_MAX - 1) tmp[--pos] = '/';   /* the root itself */
+        u64 n = CWD_MAX - pos;                      /* with the terminating zero */
         if (n > size) r = -ERANGE;
         else memcpy(out, tmp + pos, n);
     }

@@ -85,19 +85,26 @@ static u64 measure_ticks(void) {
     return 0xFFFFFFFFu - lapic_read(LAPIC_TIMER_COUNT);
 }
 
+u64 tsc_hz;
+
 u64 lapic_timer_start(u8 vector, u32 hz) {
     lapic_write(LAPIC_TIMER_DIV, TIMER_DIVIDE_16);
     lapic_write(LAPIC_LVT_TIMER, LVT_MASKED | vector);
 
     /* median of five 25 ms measurements: in a virtual machine a single one can be far off
        when the host pauses the guest in the middle of it */
-    u64 m[CALIBRATION_RUNS];
+    u64 m[CALIBRATION_RUNS], c[CALIBRATION_RUNS];   /* and the TSC over the same time (stage E7.5) */
     for (int i = 0; i < CALIBRATION_RUNS; i++) {
+        u64 c0 = cpu_rdtsc();
         u64 t = measure_ticks();
+        u64 tc = cpu_rdtsc() - c0;
         int j = i;
         for (; j > 0 && m[j - 1] > t; j--) m[j] = m[j - 1];   /* insertion sort */
         m[j] = t;
+        for (j = i; j > 0 && c[j - 1] > tc; j--) c[j] = c[j - 1];
+        c[j] = tc;
     }
+    tsc_hz = c[CALIBRATION_RUNS / 2] * (1000 / CALIBRATION_MS);
     lapic_write(LAPIC_TIMER_INIT, 0);
     u64 median = m[CALIBRATION_RUNS / 2];
     u64 ticks_per_second = median * (1000 / CALIBRATION_MS);

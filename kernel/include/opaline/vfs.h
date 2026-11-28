@@ -22,6 +22,7 @@
 
 #define NAME_MAX  255
 #define PATH_MAX  1024
+#define CWD_MAX   4096   /* the longest path getcwd gives (Linux's PATH_MAX); longer: -ENAMETOOLONG */
 #define MAX_FDS   64
 
 /* VN_FIFO: a named pipe's inode (opening it gives a VN_PIPE file, kernel/fs/pipe.c); VN_SOCKET: a
@@ -221,6 +222,7 @@ int pipe_create(struct file **read_end, struct file **write_end);
 /* Opens a named pipe (a VN_FIFO, whose reference it takes over) as fifo(7) says: every opener shares
    one pipe; O_RDONLY waits for a writer, O_WRONLY for a reader (-ENXIO with O_NONBLOCK). */
 int fifo_open(struct vnode *node, u32 flags, struct file **out);
+i64 pipe_size(struct vnode *v, bool set, u32 size);   /* fcntl F_GETPIPE_SZ / F_SETPIPE_SZ */
 /* sockets: opaline/net.h */
 struct vnode *tty_vnode(void);
 void powercut_test(u64 cut_after);              /* kernel/fs/powercut.c */

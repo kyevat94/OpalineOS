@@ -6,6 +6,13 @@
 
 #include <opaline/types.h>
 
+/* the time-stamp counter: counts at tsc_hz (opaline/arch/apic.h), interrupts on or off */
+static inline u64 cpu_rdtsc(void) {
+    u32 lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((u64)hi << 32) | lo;
+}
+
 static inline void outb(u16 port, u8 value) { __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port)); }
 
 static inline u8 inb(u16 port) {

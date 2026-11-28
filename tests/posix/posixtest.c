@@ -47,6 +47,7 @@
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
@@ -3500,6 +3501,175 @@ static void test_shm(void) {
     CHECK(d && left == 0, "sem_open's temporary files are gone, and the unlinked names");
 }
 
+static uint64_t gap_ns(clockid_t c) {
+    struct timespec t;
+    if (clock_gettime(c, &t)) return 0;
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static void gap_spin_ms(int ms) {   /* burns CPU for ms of real time */
+    uint64_t end = gap_ns(CLOCK_MONOTONIC) + (uint64_t)ms * 1000000u;
+    while (gap_ns(CLOCK_MONOTONIC) < end) {
+    }
+}
+
+static void *gap_thread(void *arg) {   /* runs until *arg becomes 0 */
+    while (*(volatile clockid_t *)arg) sched_yield();
+    return NULL;
+}
+
+/* Kernel gaps CPython's test suite found (stage E7.5, second part) */
+static void test_kernel_gaps(void) {
+    /* getcwd of a path of ~3000 bytes (15 levels of 200-byte names), and past 4096 bytes */
+    char name[201], start[256], *buf = malloc(8192);
+    memset(name, 'd', 200);
+    name[200] = 0;
+    int ok = getcwd(start, sizeof start) != NULL && chdir("/tmp") == 0 && mkdir("ptest-deep", 0755) == 0 &&
+             chdir("ptest-deep") == 0;
+    int levels = 0;
+    for (; ok && levels < 15; levels++)
+        if (mkdir(name, 0755) || chdir(name)) ok = 0;
+    char small[64];
+    CHECK(ok && getcwd(buf, 4096) == buf && strlen(buf) == strlen("/tmp/ptest-deep") + 15 * 201 &&
+              strncmp(buf, "/tmp/ptest-deep/ddd", 19) == 0,
+          "getcwd of a 3030-byte path (chdir 15 levels deep)");
+    CHECK(getcwd(small, sizeof small) == NULL && errno == ERANGE, "getcwd of a long path into a small buffer: ERANGE");
+    for (; ok && levels < 21; levels++)
+        if (mkdir(name, 0755) || chdir(name)) ok = 0;
+    CHECK(ok && getcwd(buf, 8192) == NULL && errno == ENAMETOOLONG, "getcwd of a path longer than 4096 bytes: ENAMETOOLONG");
+    for (; levels > 0; levels--)
+        if (chdir("..") || rmdir(name)) break;
+    CHECK(levels == 0 && chdir("..") == 0 && rmdir("ptest-deep") == 0 && chdir(start) == 0, "the deep tree is removed");
+    free(buf);
+
+    /* getrusage and wait4's rusage */
+    gap_spin_ms(30);
+    struct rusage ru, rt, rc;
+    ok = getrusage(RUSAGE_SELF, &ru) == 0 && getrusage(RUSAGE_THREAD, &rt) == 0;
+    long self_us = ru.ru_utime.tv_sec * 1000000 + ru.ru_utime.tv_usec + ru.ru_stime.tv_sec * 1000000 + ru.ru_stime.tv_usec;
+    long thr_us = rt.ru_utime.tv_sec * 1000000 + rt.ru_utime.tv_usec + rt.ru_stime.tv_sec * 1000000 + rt.ru_stime.tv_usec;
+    CHECK(ok && self_us >= 20000 && thr_us >= 20000 && thr_us <= self_us + 1000 && ru.ru_utime.tv_usec < 1000000 &&
+              ru.ru_maxrss > 0,
+          "getrusage RUSAGE_SELF / RUSAGE_THREAD: the CPU time spent, ru_maxrss");
+    CHECK(getrusage(5, &ru) == -1 && errno == EINVAL, "getrusage of an unknown who: EINVAL");
+    struct rusage before;
+    getrusage(RUSAGE_CHILDREN, &before);
+    pid_t pid = fork();
+    if (pid == 0) {
+        gap_spin_ms(40);
+        _exit(0);
+    }
+    struct rusage wr;
+    memset(&wr, 0xff, sizeof wr);
+    int status;
+    ok = wait4(pid, &status, 0, &wr) == pid && getrusage(RUSAGE_CHILDREN, &rc) == 0;
+    long w_us = wr.ru_utime.tv_sec * 1000000 + wr.ru_utime.tv_usec + wr.ru_stime.tv_sec * 1000000 + wr.ru_stime.tv_usec;
+    long c_us = (rc.ru_utime.tv_sec - before.ru_utime.tv_sec) * 1000000 + rc.ru_utime.tv_usec - before.ru_utime.tv_usec +
+                (rc.ru_stime.tv_sec - before.ru_stime.tv_sec) * 1000000 + rc.ru_stime.tv_usec - before.ru_stime.tv_usec;
+    CHECK(ok && w_us >= 25000 && w_us < 5000000 && wr.ru_nsignals == 0, "wait4 fills the rusage of the child it collected");
+    CHECK(ok && c_us >= 25000 && c_us < 5000000, "getrusage RUSAGE_CHILDREN counts a collected child");
+
+    /* getpriority / setpriority / nice */
+    errno = 0;
+    ok = getpriority(PRIO_PROCESS, 0) == 0 && errno == 0;
+    CHECK(ok && setpriority(PRIO_PROCESS, 0, 5) == 0 && getpriority(PRIO_PROCESS, getpid()) == 5 &&
+              getpriority(PRIO_PGRP, 0) <= 5 && nice(1) == 6 && getpriority(PRIO_PROCESS, 0) == 6,
+          "setpriority / getpriority / nice of the process");
+    CHECK(setpriority(PRIO_PROCESS, 0, 40) == 0 && getpriority(PRIO_PROCESS, 0) == 19 &&
+              syscall(SYS_getpriority, PRIO_PROCESS, 0) == 1,
+          "a nice value is clamped to 19; the system call returns 20 - nice");
+    CHECK(setpriority(PRIO_PROCESS, 999999, 0) == -1 && errno == ESRCH && getpriority(PRIO_PROCESS, 999999) == -1 &&
+              errno == ESRCH && setpriority(7, 0, 0) == -1 && errno == EINVAL,
+          "setpriority / getpriority: ESRCH for nobody, EINVAL for an unknown which");
+    setpriority(PRIO_PROCESS, 0, 6);
+    int fds[2];
+    pid = fork();
+    if (pid == 0) {
+        int r = 0;
+        if (getpriority(PRIO_PROCESS, 0) != 6) r |= 1;   /* fork keeps it */
+        if (setgid(1000) || setuid(1000)) _exit(200);
+        if (setpriority(PRIO_PROCESS, 0, 3) != -1 || errno != EACCES) r |= 2;   /* lowering it */
+        if (setpriority(PRIO_PROCESS, 0, 8) != 0 || getpriority(PRIO_PROCESS, 0) != 8) r |= 4;
+        if (setpriority(PRIO_PROCESS, getppid(), 10) != -1 || errno != EPERM) r |= 8;   /* root's */
+        if (pipe(fds) || fcntl(fds[0], F_SETPIPE_SZ, 2 << 20) != -1 || errno != EPERM) r |= 16;
+        _exit(r);
+    }
+    ok = waitpid(pid, &status, 0) == pid && WIFEXITED(status);
+    CHECK(ok && WEXITSTATUS(status) == 0, "as a user: EACCES lowering nice, EPERM for root's process, pipe size > 1 MiB EPERM");
+    CHECK(setpriority(PRIO_PROCESS, 0, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 0, "root may lower its nice value");
+
+    /* F_GETPIPE_SZ / F_SETPIPE_SZ */
+    ok = pipe(fds) == 0;
+    CHECK(ok && fcntl(fds[1], F_GETPIPE_SZ) == 4096 && fcntl(fds[0], F_SETPIPE_SZ, 65536) == 65536 &&
+              fcntl(fds[1], F_GETPIPE_SZ) == 65536,
+          "F_GETPIPE_SZ: 4096; F_SETPIPE_SZ 65536 grows the pipe");
+    char *big = calloc(1, 65536);
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    CHECK(write(fds[1], big, 20000) == 20000 && write(fds[1], big, 65536) == 65536 - 20000,
+          "a grown pipe holds 64 KiB");
+    CHECK(fcntl(fds[1], F_SETPIPE_SZ, 4096) == -1 && errno == EBUSY, "F_SETPIPE_SZ below the bytes in the pipe: EBUSY");
+    ok = read(fds[0], big, 65536) == 65536 && big[0] == 0;
+    CHECK(ok && fcntl(fds[1], F_SETPIPE_SZ, 5000) == 8192 && fcntl(fds[1], F_SETPIPE_SZ, 0) == 4096 &&
+              write(fds[1], big, 5000) == 4096,
+          "F_SETPIPE_SZ rounds up to a power-of-two number of pages (at least one)");
+    int fd = open("/tmp/ptest-psz", O_RDWR | O_CREAT, 0600);
+    CHECK(fcntl(fd, F_GETPIPE_SZ) == -1 && errno == EBADF, "F_GETPIPE_SZ of a regular file: EBADF");
+    close(fd);
+    unlink("/tmp/ptest-psz");
+    close(fds[0]);
+    close(fds[1]);
+    free(big);
+
+    /* CPU-time clocks */
+    uint64_t p0 = gap_ns(CLOCK_PROCESS_CPUTIME_ID), t0 = gap_ns(CLOCK_THREAD_CPUTIME_ID);
+    usleep(50000);
+    uint64_t p1 = gap_ns(CLOCK_PROCESS_CPUTIME_ID), t1 = gap_ns(CLOCK_THREAD_CPUTIME_ID);
+    CHECK(p0 && t0 && p1 - p0 < 10000000 && t1 - t0 < 10000000, "CPU-time clocks do not count a 50 ms sleep");
+    uint64_t end = gap_ns(CLOCK_MONOTONIC) + 5000000, last = gap_ns(CLOCK_THREAD_CPUTIME_ID);
+    int changes = 0;
+    while (gap_ns(CLOCK_MONOTONIC) < end) {
+        uint64_t now = gap_ns(CLOCK_THREAD_CPUTIME_ID);
+        if (now != last) changes++;
+        last = now;
+    }
+    uint64_t t2 = gap_ns(CLOCK_THREAD_CPUTIME_ID);
+    CHECK(t2 - t1 >= 3000000 && t2 - t1 < 1000000000 && changes > 50,
+          "CLOCK_THREAD_CPUTIME_ID advances smoothly over 5 ms of spinning");
+    CHECK(gap_ns(CLOCK_PROCESS_CPUTIME_ID) >= t2, "the process clock includes the thread's time");
+    struct timespec res;
+    CHECK(clock_getres(CLOCK_THREAD_CPUTIME_ID, &res) == 0 && res.tv_sec == 0 && res.tv_nsec <= 1000000 &&
+              clock_getres(CLOCK_PROCESS_CPUTIME_ID, &res) == 0 && res.tv_sec == 0 && res.tv_nsec <= 1000000,
+          "clock_getres of the CPU-time clocks: at most 1 ms");
+    clockid_t cid = 0, tid_clock = 0;
+    pthread_t th;
+    ok = clock_getcpuclockid(0, &cid) == 0 && gap_ns(cid) >= t2 && clock_getcpuclockid(getpid(), &cid) == 0 &&
+         gap_ns(cid) >= t2 && pthread_getcpuclockid(pthread_self(), &tid_clock) == 0 && gap_ns(tid_clock) >= t2;
+    CHECK(ok, "clock_getcpuclockid / pthread_getcpuclockid clocks of the caller");
+    clockid_t other = 1;
+    ok = pthread_create(&th, NULL, gap_thread, &other) == 0;
+    clockid_t th_clock = 0;
+    ok = ok && pthread_getcpuclockid(th, &th_clock) == 0 && clock_getres(th_clock, &res) == 0 &&
+         clock_gettime(th_clock, &res) == 0;
+    other = 0;
+    pthread_join(th, NULL);
+    CHECK(ok, "pthread_getcpuclockid of another thread of the process");
+    struct timespec ts;
+    pid = fork();   /* another process: its process clock may be read, not its threads' */
+    if (pid == 0) {
+        pause();
+        _exit(0);
+    }
+    clockid_t virt = (clockid_t)((~0u << 3) | 1), child_thread = (clockid_t)((~(unsigned)pid << 3) | 6);
+    ok = clock_getcpuclockid(pid, &cid) == 0 && clock_gettime(cid, &ts) == 0;
+    CHECK(ok && clock_gettime(virt, &ts) == 0 && clock_gettime((clockid_t)((~0u << 3) | 0), &ts) == 0 &&
+              clock_gettime(child_thread, &ts) == -1 && errno == EINVAL &&
+              clock_gettime((clockid_t)((~0u << 3) | 3), &ts) == -1 && errno == EINVAL &&
+              clock_getcpuclockid(999999, &cid) == ESRCH,
+          "another process's clock, CPUCLOCK_VIRT / PROF; its thread, a bad type and nobody: EINVAL / ESRCH");
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -3587,6 +3757,7 @@ int main(int argc, char **argv) {
     test_unix_msghdr();
     test_shm();
     test_cpython_findings();
+    test_kernel_gaps();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

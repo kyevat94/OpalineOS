@@ -49,6 +49,11 @@ struct sigaction_k {
 
 enum process_state { PROCESS_ALIVE, PROCESS_ZOMBIE };
 
+/* A CPU time split into user and system time, in ns (kernel/proc/cputime.c). */
+struct cputime_split {
+    u64 user, sys;
+};
+
 /* An interval timer (setitimer), in timer ticks. ITIMER_REAL: `value` is the tick it expires at;
    ITIMER_VIRTUAL and ITIMER_PROF: the ticks left. 0 = not running. */
 struct itimer {
@@ -76,7 +81,6 @@ struct process {
     struct file *fds[PROCESS_MAX_FDS];
     u8 fd_flags[PROCESS_MAX_FDS];   /* FD_CLOEXEC */
     struct vnode *cwd;
-    char cwd_path[256];
     /* family and lifetime (stage E6) */
     struct process *parent;   /* NULL: started by the kernel, or its parent ended */
     bool orphan;              /* nobody will wait: freed when it ends */
@@ -98,6 +102,13 @@ struct process {
     /* CPU time for times() (stage E7.5), in timer ticks: its own (counted by itimer_tick, user or
        kernel mode) and that of the children it collected with wait */
     u64 utime, stime, cutime, cstime;
+    /* precise CPU time (stage E7.5, kernel/proc/cputime.c), in TSC cycles: of its threads (charged
+       when they are switched out) and of the children it collected; the last user/system split
+       getrusage gave (it never goes back) */
+    u64 cpu_cycles, ccpu_cycles;
+    struct cputime_split split_self, split_children;
+    u64 maxrss_kb;            /* the most resident memory getrusage saw */
+    int nice;                 /* setpriority (-20..19): kept by fork and execve, not used by the scheduler yet */
     struct process *itimer_next;   /* list of processes whose ITIMER_REAL runs */
     struct process *all_next;
     struct process *reap_next;   /* temporary list while a parent ends */
@@ -112,6 +123,9 @@ struct thread {
     u64 rsp;                  /* saved stack pointer while not running */
     u64 stack_top;            /* 0 for the boot thread (static stack) */
     u64 wake_tick;            /* when a blocked thread times out (0: no timeout) */
+    u64 cpu_cycles;           /* CPU time in TSC cycles, up to its last switch out (stage E7.5) */
+    u64 uticks, sticks;       /* timer ticks it was running in user / kernel mode */
+    struct cputime_split split;   /* the last split getrusage(RUSAGE_THREAD) gave */
     int exit_code;
     bool joinable;
     bool interruptible;       /* blocked in a wait that thread_interrupt may end */
@@ -205,6 +219,10 @@ void mutex_lock(struct mutex *m);
 void mutex_unlock(struct mutex *m);
 
 u64 sched_ticks(void);                /* timer ticks since the timer started */
+/* Precise CPU time in TSC cycles, the running thread's current slice included (interrupts must be
+   disabled): of a thread, and of a process (its threads, those that ended included). */
+u64 sched_thread_cycles(const struct thread *t);
+u64 sched_process_cycles(const struct process *p);
 static inline u64 time_ms(void) { return sched_ticks() * 1000 / TIMER_HZ; }
 u64 sched_context_switches(void);
 u64 sched_task_count(void);           /* threads that have not ended, the idle thread aside */

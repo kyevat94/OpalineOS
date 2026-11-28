@@ -38,6 +38,7 @@ static struct thread *dead;
 static struct thread *all_threads;
 
 static volatile u64 ticks;
+static u64 slice_start;   /* the TSC when the running thread was switched in */
 static u64 slice_left;
 static u64 next_id = 1;
 static u64 switches;
@@ -123,6 +124,12 @@ static void schedule(void) {
         return;
     }
     next->state = THREAD_RUNNING;
+    u64 now = cpu_rdtsc();   /* CPU time: the slice that ends is charged to the old thread (stage E7.5) */
+    if (old->process && old->process->user) {
+        old->cpu_cycles += now - slice_start;
+        old->process->cpu_cycles += now - slice_start;
+    }
+    slice_start = now;
     current = next;
     switches++;
     if (next->stack_top) {
@@ -145,6 +152,10 @@ void sched_tick(bool user_mode) {
         if (t->wake_tick <= ticks) unblock(t, -ETIMEDOUT);
     }
     if (!current) return;   /* scheduler not started yet */
+    if (current != idle_thread && current->process && current->process->user) {
+        if (user_mode) current->uticks++;
+        else current->sticks++;
+    }
     itimer_tick(ticks, current == idle_thread ? NULL : current->process, user_mode);
     if (current == idle_thread ? ready_head != NULL : --slice_left == 0) schedule();
 }
@@ -323,6 +334,14 @@ void thread_detach(struct thread *t) {
 }
 
 u64 sched_ticks(void) { return ticks; }
+
+u64 sched_thread_cycles(const struct thread *t) {
+    return t->cpu_cycles + (t == current ? cpu_rdtsc() - slice_start : 0);
+}
+
+u64 sched_process_cycles(const struct process *p) {
+    return p->cpu_cycles + (current && current->process == p ? cpu_rdtsc() - slice_start : 0);
+}
 u64 sched_context_switches(void) { return switches; }
 
 u64 sched_task_count(void) {
