@@ -260,7 +260,7 @@ void kmain(struct boot_info *bi) {
     run_self_test(bi->cmdline);
 
     console_set_color(COLOR_SUCCESS);
-    kprintf("Stage E6 complete.\n\n");
+    kprintf("OpalineOS %s ready.\n\n", OPALINE_VERSION);
     console_set_color(COLOR_TEXT);
     static const char marker[] = "TEST_OK boot complete\n";
     serial_write(marker, sizeof marker - 1);
