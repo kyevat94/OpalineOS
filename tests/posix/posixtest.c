@@ -292,6 +292,181 @@ static void test_memory(void) {
     signal(SIGSEGV, SIG_DFL);
 }
 
+static char peek(const char *p) { return *(const volatile char *)p; }   /* a real read: faults the page in */
+
+static int all_bytes(const void *p, int byte, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (((const unsigned char *)p)[i] != byte) return 0;
+    return 1;
+}
+
+/* MAP_PRIVATE of a file maps the file's page cache read-only; the first write copies the page */
+static void test_private_file_maps(void) {
+    printf("private file mappings:\n");
+    remove_tree("/tmp/private.bin");
+    int fd = open("/tmp/private.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char data[8192];
+    memset(data, 'a', sizeof data);
+    CHECK(fd >= 0 && write(fd, data, sizeof data) == sizeof data, "write an 8 KiB file");
+    char *m1 = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    char *m2 = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    char *m3 = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(m1 != MAP_FAILED && m2 != MAP_FAILED && m3 != MAP_FAILED, "three private mappings of one file");
+    if (m1 == MAP_FAILED || m2 == MAP_FAILED || m3 == MAP_FAILED) {
+        close(fd);
+        unlink("/tmp/private.bin");
+        return;
+    }
+    char b = 0;
+    /* both read the page first, so both map the same cached page */
+    CHECK(peek(m1) == 'a' && peek(m2) == 'a', "both private mappings show the file");
+    m1[0] = 'b';
+    CHECK(m1[0] == 'b' && m2[0] == 'a' && pread(fd, &b, 1, 0) == 1 && b == 'a',
+          "a write through one private mapping changes neither the other nor the file");
+
+    peek(m2 + 4096);
+    pid_t pid = fork();
+    if (pid == 0) {
+        m2[4096] = 'c';
+        _exit(m2[4096] == 'c' ? 0 : 1);
+    }
+    int status;
+    waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0 && m2[4096] == 'a' && peek(m1 + 4096) == 'a' &&
+              pread(fd, &b, 1, 4096) == 1 && b == 'a',
+          "a forked child's write to a private file page changes neither the parent nor the file");
+
+    CHECK(peek(m3) == 'a' && mprotect(m3, 4096, PROT_READ | PROT_WRITE) == 0, "mprotect a read private file page writable");
+    m3[1] = 'd';
+    CHECK(m3[1] == 'd' && m2[1] == 'a' && pread(fd, &b, 1, 1) == 1 && b == 'a',
+          "writing it after mprotect changes neither the file nor another mapping");
+
+    /* Linux: a private page that was only read follows the file; a written one keeps its copy */
+    CHECK(pwrite(fd, "new", 3, 0) == 3 && !memcmp(m2, "new", 3), "a private page only read shows a later write()");
+    CHECK(m1[0] == 'b' && m3[0] == 'a' && m3[1] == 'd', "a written private page keeps its own copy");
+    munmap(m1, 8192);
+    munmap(m2, 8192);
+    munmap(m3, 4096);
+    close(fd);
+    unlink("/tmp/private.bin");
+
+    /* truncate: cached data past the new end becomes zero (a shared mapping keeps the cache alive) */
+    remove_tree("/tmp/trunc.bin");
+    fd = open("/tmp/trunc.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    memset(data, 'x', sizeof data);
+    char *s = fd >= 0 && write(fd, data, sizeof data) == sizeof data
+                  ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    CHECK(s != MAP_FAILED && peek(s) == 'x' && peek(s + 4096) == 'x', "shared mapping of an 8 KiB file of 'x'");
+    if (s == MAP_FAILED) {
+        if (fd >= 0) close(fd);
+        unlink("/tmp/trunc.bin");
+        return;
+    }
+    CHECK(ftruncate(fd, 100) == 0 && ftruncate(fd, 8192) == 0, "ftruncate to 100 bytes and back to 8 KiB");
+    char back[8192];
+    memset(back, '?', sizeof back);
+    CHECK(pread(fd, back, 8192, 0) == 8192 && all_bytes(back, 'x', 100) && all_bytes(back + 100, 0, 8092),
+          "read() shows zeros past the cut");
+    char *p = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(p != MAP_FAILED && all_bytes(p, 'x', 100) && all_bytes(p + 100, 0, 8092) && all_bytes(s + 100, 0, 8092),
+          "a new private mapping and the shared one show zeros past the cut");
+    if (p != MAP_FAILED) munmap(p, 8192);
+
+    /* O_TRUNC, then shorter content: the rest of its last page is zero */
+    CHECK(pwrite(fd, data, sizeof data, 0) == sizeof data && peek(s) == 'x', "fill the file with 'x' again");
+    int fd2 = open("/tmp/trunc.bin", O_RDWR | O_TRUNC);
+    CHECK(fd2 >= 0 && write(fd2, "short", 5) == 5, "open with O_TRUNC and write 5 bytes");
+    p = fd2 >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd2, 0) : MAP_FAILED;
+    CHECK(p != MAP_FAILED && !memcmp(p, "short", 5) && all_bytes(p + 5, 0, 4091),
+          "a new private mapping shows zeros after the shorter content");
+    if (p != MAP_FAILED) munmap(p, 4096);
+    if (fd2 >= 0) close(fd2);
+    munmap(s, 8192);
+    close(fd);
+    unlink("/tmp/trunc.bin");
+
+    /* a write as the first access to a page copies it at once: the cache stays the file's */
+    remove_tree("/tmp/private2.bin");
+    fd = open("/tmp/private2.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    memset(data, 'a', sizeof data);
+    m1 = fd >= 0 && write(fd, data, sizeof data) == sizeof data
+             ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    if (m1 != MAP_FAILED) m1[4096] = 'w';
+    m2 = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    b = 0;
+    CHECK(m1 != MAP_FAILED && m2 != MAP_FAILED && m1[4096] == 'w' && peek(m2 + 4096) == 'a' &&
+              pread(fd, &b, 1, 4096) == 1 && b == 'a',
+          "a private page written before it was read changes neither the file nor another mapping");
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+    if (m2 != MAP_FAILED) munmap(m2, 8192);
+
+    /* truncate(path) while a private mapping holds the cache: as ftruncate above */
+    memset(data, 'x', sizeof data);
+    m1 = fd >= 0 && pwrite(fd, data, sizeof data, 0) == sizeof data
+             ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(m1 != MAP_FAILED && peek(m1) == 'x' && peek(m1 + 4096) == 'x' && truncate("/tmp/private2.bin", 100) == 0 &&
+              truncate("/tmp/private2.bin", 8192) == 0,
+          "truncate() a privately mapped file to 100 bytes and back to 8 KiB");
+    p = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(p != MAP_FAILED && all_bytes(p, 'x', 100) && all_bytes(p + 100, 0, 8092) &&
+              (m1 == MAP_FAILED || all_bytes(m1 + 100, 0, 8092)),
+          "after truncate(), a new private mapping and the old one show zeros past the cut");
+    if (p != MAP_FAILED) munmap(p, 8192);
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+
+    /* write() from a private mapping of the same file, overlapping its target: the data written is
+       what the mapping showed before the write, in the file and in its cache */
+    static unsigned char pattern[8192], want[8192 + 100], got[8192 + 100];
+    for (size_t i = 0; i < sizeof pattern; i++) pattern[i] = (unsigned char)(i % 251);
+    memcpy(want, pattern, 100);
+    memcpy(want + 100, pattern, sizeof pattern);
+    m1 = fd >= 0 && pwrite(fd, pattern, sizeof pattern, 0) == sizeof pattern
+             ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(m1 != MAP_FAILED && pwrite(fd, m1, 8192, 100) == 8192, "pwrite() a private mapping of the file into it at +100");
+    p = fd >= 0 ? mmap(NULL, sizeof want, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    CHECK(p != MAP_FAILED && !memcmp(p, want, sizeof want) && pread(fd, got, sizeof got, 0) == sizeof got &&
+              !memcmp(got, want, sizeof want),
+          "a new private mapping and read() show the data shifted by 100, not smeared");
+    if (p != MAP_FAILED) munmap(p, sizeof want);
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+
+    /* the last shared munmap writes the pages back, even while a private mapping keeps the cache. This
+       pins "sync before read() stops overlaying the cache"; that the data reaches the disk is only
+       visible after a reboot. */
+    m1 = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    s = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    b = 0;
+    if (m1 != MAP_FAILED) peek(m1);
+    if (s != MAP_FAILED) {
+        s[0] = 'S';
+        munmap(s, 8192);
+    }
+    CHECK(m1 != MAP_FAILED && s != MAP_FAILED && pread(fd, &b, 1, 0) == 1 && b == 'S',
+          "a shared write is in the file after its munmap while a private mapping remains");
+    if (m1 != MAP_FAILED) munmap(m1, 8192);
+
+    /* a private file mapping split by munmap, and its first part moved bigger by mremap */
+    memset(data, 'p', 4096);
+    memset(data + 4096, 'q', 4096);
+    m1 = fd >= 0 && ftruncate(fd, 0) == 0 && pwrite(fd, data, sizeof data, 0) == sizeof data &&
+                 pwrite(fd, "rrrr", 4, 8192) == 4
+             ? mmap(NULL, 3 * 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    m2 = MAP_FAILED;
+    if (m1 != MAP_FAILED) {
+        peek(m1);
+        peek(m1 + 4096);
+        peek(m1 + 8192);
+        if (munmap(m1 + 4096, 4096) == 0) m2 = mremap(m1, 4096, 3 * 4096, MREMAP_MAYMOVE);
+    }
+    CHECK(m2 != MAP_FAILED && all_bytes(m2, 'p', 4096) && all_bytes(m2 + 4096, 'q', 4096) &&
+              all_bytes(m2 + 8192, 'r', 4) && all_bytes(m2 + 8196, 0, 4092) && all_bytes(m1 + 8192, 'r', 4),
+          "munmap the middle of a private file mapping, then mremap its first page bigger");
+    if (m2 != MAP_FAILED) munmap(m2, 3 * 4096);
+    if (m1 != MAP_FAILED) munmap(m1 + 8192, 4096);
+    if (fd >= 0) close(fd);
+    unlink("/tmp/private2.bin");
+}
+
 /* ---- signals -------------------------------------------------------------------------- */
 
 static volatile sig_atomic_t got_usr1, got_usr2_signo;
@@ -1922,12 +2097,6 @@ static void on_alt_old(int sig) {
     memset(&alt_old, 0x5A, sizeof alt_old);
     alt_old_err = sigaltstack(&other, &alt_old) == -1 ? errno : 0;
     free(other.ss_sp);
-}
-
-static int all_bytes(const void *p, int byte, size_t n) {
-    for (size_t i = 0; i < n; i++)
-        if (((const unsigned char *)p)[i] != byte) return 0;
-    return 1;
 }
 
 static void test_kernel_core(void) {
@@ -3868,6 +4037,7 @@ int main(int argc, char **argv) {
     printf("posixtest (%s): musl C library on OpalineOS, pid %d\n", argv[0], (int)getpid());
     test_files();
     test_memory();
+    test_private_file_maps();
     test_signals();
     test_processes();
     test_threads();

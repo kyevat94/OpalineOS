@@ -450,7 +450,7 @@ int vfs_open(const char *path, struct vnode *cwd, u32 flags, u32 mode, struct fi
     }
     if (v->type == VN_FIFO) return fifo_open(v, flags, out);
     if ((flags & O_TRUNC) && acc != O_RDONLY && v->type == VN_FILE && v->ops->truncate) {
-        r = v->ops->truncate(v, 0);
+        r = vnode_truncate(v, 0);
         if (r < 0) {
             vnode_put(v);
             return r;
@@ -494,14 +494,58 @@ i64 vnode_read_at(struct vnode *v, u64 offset, void *buf, u64 len) {
     return r;
 }
 
+#define WRITE_BOUNCE (16 * 1024)
+
+/* A mapped file: the file and its cached pages change together under the cache's lock, so the data goes
+   through a kernel buffer first. buf may be user memory, even a mapping of this very file, and must not be
+   touched (faulted, or copied onto itself) under that lock. */
+static i64 write_through_cache(struct memobj *obj, u64 offset, const void *buf, u64 len) {
+    u8 small[512];   /* out of memory: slower, but the write still goes */
+    u64 size = MIN(len, WRITE_BOUNCE);
+    u8 *heap = kmalloc(size), *bounce = heap ? heap : small;
+    if (!heap) size = MIN(size, sizeof small);
+    i64 done = 0, r = 0;
+    for (u64 n; (u64)done < len; done += r) {
+        n = MIN(len - (u64)done, size);
+        memcpy(bounce, (const u8 *)buf + done, n);
+        r = memobj_write(obj, offset + (u64)done, bounce, n);
+        if (r <= 0) break;
+        if ((u64)r < n) {   /* short: what went is the result */
+            done += r;
+            break;
+        }
+    }
+    kfree(heap);
+    return done ? done : r;
+}
+
 i64 vnode_write_at(struct vnode *v, u64 offset, const void *buf, u64 len) {
     if (!v->ops->write) return -EINVAL;
-    i64 r = v->ops->write(v, offset, buf, len);
-    struct memobj *obj = r > 0 ? vnode_memobj_get(v) : NULL;
+    struct memobj *obj = len ? vnode_memobj_get(v) : NULL;
     if (obj) {
-        memobj_written(obj, offset, buf, (u64)r);   /* the mappings see it */
+        i64 r = write_through_cache(obj, offset, buf, len);
+        memobj_put(obj);
+        return r;
+    }
+    i64 r = v->ops->write(v, offset, buf, len);   /* not mapped: straight from the caller's buffer */
+    /* Mapped meanwhile: a fault may have cached the old data, which a later sync would write back over
+       this write. Writing the same bytes again under the cache's lock puts file and cache in step, as if
+       the write happened now. */
+    if (r > 0 && (obj = vnode_memobj_get(v))) {
+        write_through_cache(obj, offset, buf, (u64)r);
         memobj_put(obj);
     }
+    return r;
+}
+
+int vnode_truncate(struct vnode *v, u64 size) {
+    /* mapped: the cut and the zeroing in one step under the cache's lock, with no write() or sync between */
+    struct memobj *obj = vnode_memobj_get(v);
+    int r = obj ? memobj_truncate(obj, size) : v->ops->truncate(v, size);
+    /* mapped meanwhile: the cache may hold the old data, and a write() may have gone in since. Cutting
+       again under the cache's lock puts file and cache in step, as if the truncate happened now. */
+    if (!obj && r == 0 && (obj = vnode_memobj_get(v))) r = memobj_truncate(obj, size);
+    if (obj) memobj_put(obj);
     return r;
 }
 

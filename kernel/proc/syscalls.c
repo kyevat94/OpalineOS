@@ -1027,7 +1027,7 @@ static i64 sys_ftruncate(u64 fd, i64 size) {
     if (size < 0) return -EINVAL;
     if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     if (f->vn->type != VN_FILE || !f->vn->ops->truncate) return -EINVAL;
-    return f->vn->ops->truncate(f->vn, (u64)size);
+    return vnode_truncate(f->vn, (u64)size);
 }
 
 /* truncate(path, size): as ftruncate, on a file named by path (followed), which the caller must be
@@ -1043,7 +1043,7 @@ static i64 sys_truncate(u64 path_addr, i64 size) {
     if (v->type == VN_DIR) r = -EISDIR;
     else if (v->type != VN_FILE || !v->ops->truncate) r = -EINVAL;
     else r = vfs_permission(v, MAY_WRITE);
-    if (r == 0) r = v->ops->truncate(v, (u64)size);
+    if (r == 0) r = vnode_truncate(v, (u64)size);
     vnode_put(v);
     return r;
 }
