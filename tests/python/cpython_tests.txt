@@ -1,0 +1,117 @@
+# The subset of CPython 3.14.7's regression tests (Lib/test, installed in /system/lib/python3.14/test)
+# that runs on OpalineOS: stage E7.5, run by `tools/vm.py` (session test "cpython").
+#
+# regrtest's --ignorefile has no comment syntax, so this file is the source of truth and
+# cpython_tests.py (next to it) derives the plain ignore file from it. Format:
+#   module NAME [SECS]   run this module (or package submodule) in its own `python3 -m test`;
+#                        SECS: about how long it takes under QEMU TCG (default 30), to balance
+#                        the virtual machines the test runs in parallel
+#   drop NAME: REASON    a module of the planned subset left out, and why
+#   reason: TEXT         starts a group of ignore patterns, one per line, until the next "reason:"
+# Patterns are regrtest's: a full test id, or an fnmatch pattern (a whole class is "Class.*").
+# Nothing is ignored silently: every pattern sits under its reason. "known bug" groups are real
+# OpalineOS bugs not fixed in this stage; the "Known bugs" section below says what is known.
+
+module test_os 170
+module test_posix 90
+module test_signal 65
+module test_threading 200
+module test_thread
+module test_subprocess 450
+module test_select
+module test_selectors
+module test_fcntl
+module test_time
+module test_fileio
+module test_file
+module test_shutil 90
+module test_tempfile 80
+module test_glob 85
+module test_pathlib 175
+module test_stat
+module test_mmap
+module test_asyncio.test_events 100
+module test_asyncio.test_tasks 180
+module test_asyncio.test_unix_events 40
+module test_json 330
+module test_re 40
+module test_str 190
+module test_datetime 105
+module test_zlib
+module test_gzip 60
+module test_zipfile 200
+module test_tarfile 220
+module test_sqlite3 30
+module test_ctypes
+module test_decimal 140
+module test_struct 50
+module test_math 90
+module test_pickle 350
+module test_hashlib
+module test_resource
+module test_grp
+module test_pwd
+module test_termios
+module test_multiprocessing_fork.test_processes 300
+
+drop test_socket: no AF_INET/AF_INET6 until stage E11; the module cannot even be imported (its module-level _have_udp_lite() re-raises EAFNOSUPPORT)
+
+# ---- Known bugs (real OpalineOS gaps, left for a later stage) ---------------------------------
+# * fcntl record locks (F_SETLK/F_SETLKW/F_GETLK) and flock() are accepted and do nothing: every
+#   lock "succeeds" and F_GETLK always answers F_UNLCK. One process cannot see another's lock, so
+#   SQLite never reports "database is locked" between processes. Needs per-inode lock lists,
+#   blocking F_SETLKW, release on any close by the owner, and fork/exec rules.
+# * setrlimit()/prlimit() accept new limits and ignore them: getrlimit still answers the fixed
+#   values (RLIMIT_STACK, RLIMIT_NOFILE, everything else RLIM_INFINITY), and RLIMIT_FSIZE is not
+#   enforced (no SIGXFSZ). Needs per-process limits inherited on fork and the checks themselves.
+
+reason: known bug: fcntl record locks are no-ops, so SQLite cannot see another process's lock
+test.test_sqlite3.test_dbapi.MultiprocessTests.test_ctx_mgr_rollback_if_commit_failed
+
+reason: known bug: setrlimit is accepted but ignored (getrlimit returns the old limit)
+test.test_resource.ResourceTest.test_fsize_not_too_big
+
+# ---- Deliberate: decisions of the project ------------------------------------------------------
+
+reason: OpalineOS file names must be valid UTF-8 (NFC)
+test.test_os.Pep383Tests.*
+
+reason: no AF_INET/AF_INET6 networking until stage E11 (EAFNOSUPPORT)
+test.test_os.TestSendfile.*
+test.test_signal.WakeupFDTests.test_invalid_socket
+test.test_signal.WakeupFDTests.test_set_wakeup_fd_socket_result
+test.test_asyncio.test_events.*EventLoopTests.test_connect_accepted_socket*
+test.test_asyncio.test_events.*EventLoopTests.test_create_connection
+test.test_asyncio.test_events.*EventLoopTests.test_create_connection_local_addr*
+test.test_asyncio.test_events.*EventLoopTests.test_create_datagram_endpoint
+test.test_asyncio.test_events.*EventLoopTests.test_create_datagram_endpoint_sock
+test.test_asyncio.test_events.*EventLoopTests.test_create_server
+test.test_asyncio.test_events.*EventLoopTests.test_create_server_addr_in_use
+test.test_asyncio.test_events.*EventLoopTests.test_create_server_reuse_port
+test.test_asyncio.test_events.*EventLoopTests.test_create_server_sock
+test.test_asyncio.test_events.*EventLoopTests.test_create_server_trsock
+test.test_asyncio.test_events.*EventLoopTests.test_create_unix_server_path_socket_error
+test.test_asyncio.test_events.*EventLoopTests.test_datagram_send_to_non_listening_address
+test.test_asyncio.test_events.*EventLoopTests.test_server_close
+test.test_asyncio.test_events.TestServer.test_get_loop
+test.test_asyncio.test_unix_events.SelectorEventLoopUnixSockSendfileTests.*
+test.test_asyncio.test_unix_events.SelectorEventLoopUnixSocketTests.test_create_unix_connection_path_inetsock
+test.test_asyncio.test_unix_events.SelectorEventLoopUnixSocketTests.test_create_unix_server_path_inetsock
+
+reason: no pseudo-terminals (os.openpty: ENOENT, there is no /dev/ptmx)
+test.test_os.PseudoterminalTests.*
+test.test_asyncio.test_events.*EventLoopTests.test_*_pty*
+test.test_asyncio.test_events.UnixPipeObjectSupportTests.test_read_character_device
+test.test_asyncio.test_events.UnixPipeObjectSupportTests.test_write_character_device
+test.test_termios.TestFunctions.*
+
+reason: no _testcapi/_testinternalcapi modules (not built)
+test.test_posix.PosixTester.test_pipe2_c_limits
+test.test_threading.ThreadTests.test_finalize_daemon_thread_hang
+
+reason: no C compiler or linker on OpalineOS (ctypes.util.find_library runs gcc and ld)
+test.test_ctypes.test_find.FindLibraryLinux.test_find_library_with_gcc
+test.test_ctypes.test_find.FindLibraryLinux.test_find_library_with_ld
+
+reason: musl's C library is its dynamic loader ld-musl-x86_64.so.1: no loaded name contains "libc"
+test.test_ctypes.test_dllist.ListSharedLibraries.test_lists_system

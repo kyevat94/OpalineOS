@@ -36,7 +36,7 @@ struct waitqueue {
     struct thread *head;
 };
 
-#define PROCESS_MAX_FDS 64
+#define PROCESS_MAX_FDS 256       /* RLIMIT_NOFILE; was 64, too few for test_tempfile's 100 open files */
 #define NSIG 65                   /* signals 1..64, as in Linux */
 
 /* What a process does with a signal (struct k_sigaction of Linux rt_sigaction). */

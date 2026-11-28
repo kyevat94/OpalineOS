@@ -12,6 +12,7 @@ Only machines started by this script are stopped.
 """
 import argparse
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -633,9 +634,65 @@ def repl_test():
         os.remove(path)
 
 
+CPYTHON_MODULE_TIMEOUT = 1800     # seconds for one module; regrtest --timeout bounds each test
+
+
+def cpython_test():
+    """Stage E7.5: a subset of CPython's own regression tests (tests/python/cpython_tests.txt: the
+    modules, and the tests ignored with their reasons). On a fresh disk the installed
+    cpython_tests.py writes the plain ignore file regrtest reads, then each module runs in its own
+    `python3 -m test` (one hang cannot take the others down; --timeout ends a hung test). Passes
+    only if every module ends with "Result: SUCCESS". Prints a per-module table and the runtime.
+    The typed lines never contain "Result:", so the shell's echo cannot satisfy a check."""
+    sys.path.insert(0, os.path.join(ROOT, "tests", "python"))
+    import cpython_tests
+    modules, ignores, dropped = cpython_tests.parse()
+    path = os.path.join(BUILD, "cpython-test.img")
+    build.make_image(path)
+    s = QemuSession(path, log_name="serial-cpython.log")
+    start = time.time()
+    try:
+        if not s.wait_for("opaline:/home$ ", timeout=QEMU_TIMEOUT):
+            return False, s.text(), ["the shell prompt never appeared"]
+        problems = []
+        mark = len(s.text())
+        s.type("python3 /system/tests/python/cpython_tests.py ignorefile /tmp/cpython-ignore.txt\n")
+        if not s.wait_for("opaline:/home$ ", timeout=120, start=mark) or \
+                f"{len(ignores)} ignore patterns written" not in s.text()[mark:]:
+            return False, s.text(), ["cpython_tests.py did not write the ignore file"]
+        rows = []
+        for mod, _ in modules:
+            t0 = time.time()
+            mark = len(s.text())
+            s.type(f"python3 -m test -W --timeout 300 --ignorefile /tmp/cpython-ignore.txt {mod}\n")
+            done = s.wait_for("opaline:/home$ ", timeout=CPYTHON_MODULE_TIMEOUT, start=mark)
+            out = re.sub(r"\x1b\[[0-9;]*m", "", s.text()[mark:])
+            result = re.findall(r"^Result: (.*?)\s*$", out, re.M)
+            totals = re.findall(r"^Total tests: (.*?)\s*$", out, re.M)
+            counts = dict(kv.split("=") for kv in (totals[-1].split() if totals else []) if "=" in kv)
+            n_ign = sum(1 for p, _ in ignores if p.startswith(f"test.{mod}."))
+            rows.append((mod, counts.get("run", "?"), counts.get("skipped", "0"), n_ign,
+                         result[-1] if result else "-", time.time() - t0))
+            if not done:
+                problems.append(f"{mod}: the prompt did not come back in {CPYTHON_MODULE_TIMEOUT} s")
+                break
+            if not result or result[-1] != "SUCCESS":
+                bad = [l.strip() for l in out.splitlines() if re.match(r"(FAIL|ERROR): ", l)]
+                problems.append(f"{mod}: {result[-1] if result else 'no Result line'} {bad[:6]}")
+        print(f"    {'module':34} {'run':>5} {'skip':>5} {'ign*':>5}  result        time")
+        for mod, run, skip, ign, res, secs in rows:
+            print(f"    {mod:34} {run:>5} {skip:>5} {ign:>5}  {res:12} {secs:6.0f} s")
+        print(f"    ign* = ignore patterns (tests or whole classes); {len(ignores)} patterns, "
+              f"{len(dropped)} modules dropped; total {time.time() - start:.0f} s")
+        return not problems, s.text(), problems
+    finally:
+        s.close()
+        os.remove(path)
+
+
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
                  ("powercut", "qemu", powercut_test), ("python", "qemu", python_test),
-                 ("repl", "qemu", repl_test)]
+                 ("repl", "qemu", repl_test), ("cpython", "qemu", cpython_test)]
 
 
 # ---- VirtualBox ---------------------------------------------------------

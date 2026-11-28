@@ -3749,6 +3749,30 @@ static void test_scripts(void) {
     unlink("/tmp/ptest-shscript");
 }
 
+/* ---- what the E7.5 CPython test-suite subset found (tests/python/cpython_tests.txt) --------- */
+static void test_cpython_suite(void) {
+    int p[2];
+    char c;
+    CHECK(pipe2(p, O_NONBLOCK | O_CLOEXEC) == 0 && (fcntl(p[0], F_GETFL) & O_NONBLOCK) &&
+              (fcntl(p[1], F_GETFL) & O_NONBLOCK) && read(p[0], &c, 1) == -1 && errno == EAGAIN,
+          "pipe2(O_NONBLOCK): both ends non-blocking, an empty read fails with EAGAIN");
+    close(p[0]);
+    close(p[1]);
+    int n = open("/dev/null", O_RDWR);
+    CHECK(n >= 0 && lseek(n, 10, SEEK_SET) == 0 && lseek(n, 0, SEEK_END) == 0 && lseek(n, 0, 99) == -1 &&
+              errno == EINVAL,
+          "lseek on /dev/null succeeds with 0 (Linux null_lseek); a bad whence is EINVAL");
+    close(n);
+    struct rlimit rl;
+    int got = 0, fds[200];
+    for (int i = 0; i < 200; i++)
+        if ((fds[i] = dup(1)) >= 0) got++;
+    for (int i = 0; i < 200; i++)
+        if (fds[i] >= 0) close(fds[i]);
+    CHECK(getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur >= 256 && got == 200,
+          "200 more open files (test_tempfile keeps 100 open); RLIMIT_NOFILE is 256");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -3842,6 +3866,7 @@ int main(int argc, char **argv) {
     test_cpython_findings();
     test_kernel_gaps();
     test_scripts();
+    test_cpython_suite();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

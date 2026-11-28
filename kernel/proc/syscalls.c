@@ -443,6 +443,14 @@ static i64 sys_linkat(i64 olddir, u64 old_addr, i64 newdir, u64 new_addr, u64 fl
 static i64 sys_lseek(u64 fd, i64 offset, u64 whence) {
     struct file *f = get_file(fd);
     if (!f) return -EBADF;
+    if (f->vn->type == VN_CHARDEV && !f->vn->ops->ioctl) {
+        /* /dev/null and /dev/zero (the devices with no ioctl; the console has one): Linux's
+           null_lseek sets the offset to 0 and succeeds, so open("/dev/null", "r+") makes a seekable
+           buffered file (test_subprocess *_are_single_inout_fd) */
+        if (whence > 4) return -EINVAL;   /* past SEEK_HOLE, as lseek(2) checks first */
+        f->offset = 0;
+        return 0;
+    }
     if (f->vn->type != VN_FILE && f->vn->type != VN_DIR) return -ESPIPE;
     i64 base;
     if (whence == 0) base = 0;
@@ -482,6 +490,10 @@ static i64 sys_pipe2(u64 fds_addr, u64 flags) {
     struct file *r, *w;
     int e = pipe_create(&r, &w);
     if (e < 0) return e;
+    if (flags & O_NONBLOCK) {   /* both ends (test_posix test_pipe2) */
+        r->flags |= O_NONBLOCK;
+        w->flags |= O_NONBLOCK;
+    }
     bool cloexec = flags & O_CLOEXEC;
     int a = install(r, 0, cloexec);
     int b = a >= 0 ? install(w, 0, cloexec) : -EMFILE;
