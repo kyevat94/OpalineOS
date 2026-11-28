@@ -17,7 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
-| 2026-11-28 | Review | Opus verification of the full code review: eight Opus 5.5 reviewers re-checked all 134 Haiku findings (75 confirmed, 30 partly, 23 not bugs, 3 fixed since, 3 unverifiable) and found 15 more; verified priorities in `reports/code-review-2026-11-28.md` (no code changed) | (this commit) | no |
+| 2026-11-28 | Review | Opus verification of the full code review: eight Opus 5.5 reviewers re-checked all 134 Haiku findings (75 confirmed, 30 partly, 23 not bugs, 3 fixed since, 3 unverifiable) and found 15 more; verified priorities in `reports/code-review-2026-11-28.md` (no code changed) | `5849c7f` | 2026-11-28 |
 | 2026-11-28 | E7 ✅ | Closing: full suite green (18 tests, VirtualBox included), docs, README with the REPL, kernel 0.7.0-e7, `test_tarfile` budget 600 s | `c2652f8` | 2026-11-28 |
 | 2026-11-28 | E7.5 | Private file mappings share the page cache: Python starts in 0.22 s instead of 1.26 s | `39076a4`, `8e389ce`, `ff6aa7d` → `0321131` | 2026-11-28 |
 | 2026-11-28 | E7.5 | `multiprocessing` tests that need AF_INET ignored | `ceab272` | 2026-11-28 |
