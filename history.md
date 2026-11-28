@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-28 | Review | Opus verification of the full code review: eight Opus 5.5 reviewers re-checked all 134 Haiku findings (75 confirmed, 30 partly, 23 not bugs, 3 fixed since, 3 unverifiable) and found 15 more; verified priorities in `reports/code-review-2026-11-28.md` (no code changed) | (this commit) | no |
 | 2026-11-28 | E7 ✅ | Closing: full suite green (18 tests, VirtualBox included), docs, README with the REPL, kernel 0.7.0-e7, `test_tarfile` budget 600 s | `c2652f8` | 2026-11-28 |
 | 2026-11-28 | E7.5 | Private file mappings share the page cache: Python starts in 0.22 s instead of 1.26 s | `39076a4`, `8e389ce`, `ff6aa7d` → `0321131` | 2026-11-28 |
 | 2026-11-28 | E7.5 | `multiprocessing` tests that need AF_INET ignored | `ceab272` | 2026-11-28 |
@@ -247,6 +248,22 @@ autoconf/make/WSL) and the standard library as `.py` + `.pyc` files in `/system/
   commit after a failure, `SCM_RIGHTS` descriptors never collected or accounted, a non-cryptographic
   `getrandom`, an AHCI timeout that does not abort the command, and a failed `exec` in the shell that
   powers the machine off.
+
+## Opus verification of the code review — 2026-11-28
+
+- Before E8, the project owner asked for the Haiku review to be checked by Opus 5.5 at high effort,
+  analysis only. Eight Opus reviewers (read-only, fresh context, one or two parts each) re-read every
+  finding against the code at `0db6f9f`; the orchestrator re-checked the three most surprising verdicts.
+  Their tables went into [`reports/code-review-2026-11-28.md`](reports/code-review-2026-11-28.md), next
+  to each Haiku table, with totals and a new priority list.
+- Result: 134 findings — 75 confirmed, 30 partly right, 23 not bugs, 3 already fixed by the E7.5
+  page-cache work, 3 unverifiable — plus 15 bugs the Haiku reviewers missed. Severities were mostly
+  inflated, and both of Haiku's "top" items were wrong (the futex lost wakeup is not a bug; user memory
+  after the lock only kills the process). The real top items: `rt_sigreturn` re-reads RIP and
+  `fpstate` from user memory (an unprivileged kernel panic and a kernel-memory leak), `mm_write`
+  ignores page protection (`CLONE_CHILD_SETTID` can change a read-only file), file descriptors used
+  without a reference while a call sleeps, and `ftruncate` past EFS3's 4 GiB limit.
+- No code changed; the fixes are for a later stage.
 
 ## Documentation — 2026-11-28
 
