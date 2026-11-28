@@ -186,6 +186,7 @@ i64 vnode_write_at(struct vnode *v, u64 offset, const void *buf, u64 len);
 int vfs_mkdir(const char *path, struct vnode *cwd, u32 mode);
 int vfs_remove(const char *path, struct vnode *cwd, bool is_dir);
 int vfs_rename(const char *old_path, const char *new_path, struct vnode *cwd);
+int vfs_rename2(const char *old_path, struct vnode *old_cwd, const char *new_path, struct vnode *new_cwd);
 int vfs_stat(const char *path, struct vnode *cwd, struct vnode_stat *out);
 int vfs_lstat(const char *path, struct vnode *cwd, struct vnode_stat *out);   /* a link itself */
 int vfs_symlink(const char *target, const char *path, struct vnode *cwd);

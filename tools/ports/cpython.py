@@ -126,6 +126,12 @@ VALUES = {
     "HAVE_EXECINFO_H": None, "HAVE_BACKTRACE": None, "HAVE_DLADDR1": None,
     "HAVE_LINK_H": None, "HAVE_GETRANDOM_SYSCALL": None, "_PYTHONFRAMEWORK": "\"\"",
     "HAVE_LARGEFILE_SUPPORT": None, "Py_GIL_DISABLED": None,
+    # stage E7.5 (CPython's test suite): no eventfd, timerfd or memfd_create in the kernel yet (musl
+    # has the wrappers, which fail with ENOSYS); lchmod is off as CPython's configure does on Linux
+    # (musl's lchmod of a symlink fails with EOPNOTSUPP)
+    "HAVE_EVENTFD": None, "HAVE_TIMERFD_CREATE": None, "HAVE_MEMFD_CREATE": None, "HAVE_LCHMOD": None,
+    # configure's value on Linux: thread names are truncated to 15 bytes (prctl's 16 with the NUL)
+    "_PYTHREAD_NAME_MAXLEN": "15",
     # zlib has inflateCopy; SQLite has sqlite3_serialize; its extension loading stays off
     # (tools/ports/sqlite.py: SQLITE_OMIT_LOAD_EXTENSION)
     "HAVE_ZLIB_COPY": "1", "PY_SQLITE_ENABLE_LOAD_EXTENSION": None,

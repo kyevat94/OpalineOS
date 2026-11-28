@@ -130,6 +130,7 @@ i64 sys_sigaltstack(u64 ss, u64 old, u64 sp);
 bool syscall_restartable(u64 nr);
 i64 sys_rt_sigpending(u64 set, u64 size);
 i64 sys_rt_sigsuspend(u64 set, u64 size);
+i64 sys_rt_sigtimedwait(u64 set, u64 info, u64 timeout, u64 size);
 i64 signal_suspend(u64 mask);   /* waits for a signal with `mask` blocked; -EINTR */
 
 /* Interval timers (kernel/proc/itimer.c): setitimer, getitimer, alarm. */

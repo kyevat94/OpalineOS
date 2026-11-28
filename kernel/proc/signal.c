@@ -410,6 +410,57 @@ i64 signal_suspend(u64 mask) {
     return -EINTR;
 }
 
+/* rt_sigtimedwait(set, info, timeout, size): takes a pending signal of `set` (the thread's own first,
+ * then the process's) without running its handler and returns its number; EAGAIN when the timeout
+ * passes, EINTR when another (unblocked) signal comes. While it waits the signals of `set` are
+ * unblocked, so that sending one wakes this thread, as Linux's real_blocked mask does. */
+i64 sys_rt_sigtimedwait(u64 set, u64 info, u64 timeout, u64 size) {
+    if (size != 8) return -EINVAL;
+    if (!user_ok(set, 8, false)) return -EFAULT;
+    if (info && !user_ok(info, sizeof(struct siginfo_k), true)) return -EFAULT;
+    u64 wait = *(const u64 *)set & ~UNBLOCKABLE, deadline = 0;
+    if (timeout) {
+        if (!user_ok(timeout, 16, false)) return -EFAULT;
+        i64 sec = ((const i64 *)timeout)[0], nsec = ((const i64 *)timeout)[1];
+        if (sec < 0 || nsec < 0 || nsec >= 1000000000) return -EINVAL;
+        deadline = time_ms() + (u64)sec * 1000 + ((u64)nsec + 999999) / 1000000;
+    }
+    struct thread *t = self_thread();
+    struct process *p = t->process;
+    u64 old = t->sigmask, f = irq_save();
+    t->sigmask = old & ~wait;
+    i64 r;
+    for (;;) {
+        u64 mine = t->sigpending & wait, shared = p->sigpending & wait;
+        if (mine || shared) {
+            int sig = __builtin_ctzll(mine ? mine : shared) + 1;
+            if (mine) t->sigpending &= ~BIT(sig);
+            else p->sigpending &= ~BIT(sig);
+            r = sig;
+            break;
+        }
+        if (((t->sigpending | p->sigpending) & ~t->sigmask) || p->exiting) {
+            r = -EINTR;   /* another signal: its handler runs on the way out */
+            break;
+        }
+        u64 now = time_ms();
+        if (timeout && now >= deadline) {
+            r = -EAGAIN;
+            break;
+        }
+        if (thread_block(timeout ? deadline - now : 0, true) == -EINTR) t->intr = false;   /* checked above */
+    }
+    t->sigmask = old;
+    if (r == -EINTR || ((t->sigpending | p->sigpending) & ~t->sigmask)) t->intr = true;
+    irq_restore(f);
+    if (r > 0 && info) {
+        struct siginfo_k *si = (struct siginfo_k *)info;
+        memset(si, 0, sizeof *si);
+        si->si_signo = (i32)r;   /* si_code SI_USER: the sender is not recorded */
+    }
+    return r;
+}
+
 i64 sys_rt_sigreturn(struct interrupt_frame *f) {
     struct thread *t = self_thread();
     u64 addr = f->rsp - 8;   /* the handler's RET already popped pretcode */

@@ -3342,6 +3342,60 @@ static struct timespec realtime_in_ms(long ms) {
     return t;
 }
 
+/* Stage E7.5: what CPython's own tests (test_posix, test_signal) found */
+static void test_cpython_findings(void) {
+    /* renameat() with two different directory descriptors (test_posix test_rename_dir_fd) */
+    mkdir("/tmp/ptest-rd1", 0755);
+    mkdir("/tmp/ptest-rd2", 0755);
+    int d1 = open("/tmp/ptest-rd1", O_RDONLY | O_DIRECTORY), d2 = open("/tmp/ptest-rd2", O_RDONLY | O_DIRECTORY);
+    close(open("/tmp/ptest-rd1/f", O_WRONLY | O_CREAT, 0644));
+    struct stat st;
+    CHECK(renameat(d1, "f", d2, "g") == 0 && stat("/tmp/ptest-rd2/g", &st) == 0 && stat("/tmp/ptest-rd1/f", &st) == -1,
+          "renameat() between two directory descriptors (relative names)");
+    unlink("/tmp/ptest-rd2/g");
+    close(d1);
+    close(d2);
+    rmdir("/tmp/ptest-rd1");
+    rmdir("/tmp/ptest-rd2");
+
+    /* sched_getaffinity: size, then pid, then buffer, as Linux (test_posix test_sched_getaffinity) */
+    unsigned long mask = 0;
+    CHECK(syscall(SYS_sched_getaffinity, -1, sizeof mask, &mask) == -1 && errno == ESRCH,
+          "sched_getaffinity(-1): ESRCH");
+    CHECK(syscall(SYS_sched_getaffinity, 0, 4, &mask) == -1 && errno == EINVAL, "sched_getaffinity size 4: EINVAL");
+    CHECK(syscall(SYS_sched_getaffinity, 0, sizeof mask, &mask) == 8 && mask == 1, "sched_getaffinity(0): CPU 0");
+
+    /* rt_sigtimedwait (sigwait, sigwaitinfo, sigtimedwait; test_signal PendingSignalsTests) */
+    sigset_t set, old;
+    sigemptyset(&set);
+    sigaddset(&set, SIGUSR1);
+    sigaddset(&set, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &set, &old);
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    kill(getpid(), SIGUSR1);
+    struct timespec ts = {1, 0};
+    CHECK(sigtimedwait(&set, &si, &ts) == SIGUSR1 && si.si_signo == SIGUSR1, "sigtimedwait takes a pending signal");
+    sigset_t pend;
+    sigpending(&pend);
+    CHECK(!sigismember(&pend, SIGUSR1), "the signal taken by sigtimedwait is no longer pending");
+    ts = (struct timespec){0, 50000000};
+    CHECK(sigtimedwait(&set, &si, &ts) == -1 && errno == EAGAIN, "sigtimedwait: EAGAIN after its timeout");
+    pid_t child = fork();
+    if (child == 0) {
+        usleep(100000);
+        kill(getppid(), SIGUSR2);
+        _exit(0);
+    }
+    CHECK(sigwaitinfo(&set, &si) == SIGUSR2 && si.si_signo == SIGUSR2,
+          "sigwaitinfo wakes up for a blocked signal sent later");
+    waitpid(child, NULL, 0);
+    int sig = 0;
+    kill(getpid(), SIGUSR2);
+    CHECK(sigwait(&set, &sig) == 0 && sig == SIGUSR2, "sigwait");
+    sigprocmask(SIG_SETMASK, &old, NULL);
+}
+
 static void test_shm(void) {
     struct stat st;
     CHECK(stat("/dev/shm", &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 01777 && st.st_uid == 0,
@@ -3532,6 +3586,7 @@ int main(int argc, char **argv) {
     test_unix_messages();
     test_unix_msghdr();
     test_shm();
+    test_cpython_findings();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

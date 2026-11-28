@@ -650,13 +650,18 @@ static int not_busy(struct vnode *dir, const char *name, u32 len) {
 }
 
 int vfs_rename(const char *old_path, const char *new_path, struct vnode *cwd) {
+    return vfs_rename2(old_path, cwd, new_path, cwd);
+}
+
+/* renameat(): each relative name has its own base directory. */
+int vfs_rename2(const char *old_path, struct vnode *old_cwd, const char *new_path, struct vnode *new_cwd) {
     struct vnode *od, *nd;
     char on[NAME_MAX + 1], nn[NAME_MAX + 1];
     u32 ol, nl;
     bool os, ns;
-    int r = lookup_parent(old_path, cwd, &od, on, &ol, &os);
+    int r = lookup_parent(old_path, old_cwd, &od, on, &ol, &os);
     if (r < 0) return r;
-    r = lookup_parent(new_path, cwd, &nd, nn, &nl, &ns);
+    r = lookup_parent(new_path, new_cwd, &nd, nn, &nl, &ns);
     if (r < 0) {
         vnode_put(od);
         return r;

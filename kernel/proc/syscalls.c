@@ -39,7 +39,7 @@ enum {
     SYS_fchmod = 91, SYS_chown = 92, SYS_fchown = 93, SYS_umask = 95, SYS_gettimeofday = 96, SYS_getrlimit = 97,
     SYS_getuid = 102, SYS_getgid = 104, SYS_setuid = 105, SYS_setgid = 106, SYS_geteuid = 107, SYS_getegid = 108,
     SYS_setpgid = 109, SYS_getppid = 110, SYS_getpgrp = 111, SYS_setsid = 112, SYS_getgroups = 115,
-    SYS_getpgid = 121, SYS_getsid = 124, SYS_rt_sigpending = 127, SYS_rt_sigsuspend = 130, SYS_sigaltstack = 131,
+    SYS_getpgid = 121, SYS_getsid = 124, SYS_rt_sigpending = 127, SYS_rt_sigtimedwait = 128, SYS_rt_sigsuspend = 130, SYS_sigaltstack = 131,
     SYS_arch_prctl = 158, SYS_setrlimit = 160, SYS_sync = 162, SYS_reboot = 169, SYS_gettid = 186,
     SYS_tkill = 200, SYS_time = 201, SYS_futex = 202, SYS_sched_getaffinity = 204, SYS_getdents64 = 217,
     SYS_set_tid_address = 218, SYS_clock_gettime = 228, SYS_clock_getres = 229, SYS_clock_nanosleep = 230,
@@ -1207,8 +1207,7 @@ static i64 sys_renameat(i64 olddir, u64 old_addr, i64 newdir, u64 new_addr) {
     struct vnode *da = NULL, *db = NULL;
     if (a[0] != '/' && (r = at_dir(olddir, &da)) < 0) return r;
     if (b[0] != '/' && (r = at_dir(newdir, &db)) < 0) return r;
-    if (a[0] != '/' && b[0] != '/' && da != db) return -EXDEV;   /* vfs_rename takes one base directory */
-    return vfs_rename(a, b, a[0] != '/' ? da : db);
+    return vfs_rename2(a, da, b, db);
 }
 
 /* ---- poll ------------------------------------------------------------------------------------- */
@@ -1928,7 +1927,7 @@ static i64 sys_groups(bool set, u64 size, u64 list) {
 bool syscall_restartable(u64 nr) {
     switch (nr) {
     case SYS_pause: case SYS_rt_sigsuspend: case SYS_poll: case SYS_ppoll: case SYS_select:
-    case SYS_pselect6: case SYS_nanosleep: case SYS_clock_nanosleep:
+    case SYS_pselect6: case SYS_nanosleep: case SYS_clock_nanosleep: case SYS_rt_sigtimedwait:
         return false;
     default:
         return true;
@@ -2087,8 +2086,9 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_sched_get_priority_max: r = sys_sched_priority(a, true); break;
     case SYS_sched_get_priority_min: r = sys_sched_priority(a, false); break;
     case SYS_sched_setaffinity: r = sys_sched_setaffinity(a, b, c); break;
-    case SYS_sched_getaffinity:
-        r = c && b >= 8 && user_ok(c, 8, true) ? (*(u64 *)c = 1, 8) : -EINVAL;   /* one CPU */
+    case SYS_sched_getaffinity:   /* one CPU; Linux checks the size, then the pid, then the buffer */
+        r = b < 8 || (b & 7) ? -EINVAL : (i32)a && !thread_by_tid((u64)(i64)(i32)a) ? -ESRCH
+            : !user_ok(c, 8, true) ? -EFAULT : (*(u64 *)c = 1, 8);
         break;
     case SYS_getpgid:       r = process_getpgid(a); break;
     case SYS_getpgrp:       r = (i64)p->pgid; break;
@@ -2128,6 +2128,7 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_rt_sigreturn:  r = sys_rt_sigreturn(f); break;
     case SYS_rt_sigpending: r = sys_rt_sigpending(a, b); break;
     case SYS_rt_sigsuspend: r = sys_rt_sigsuspend(a, b); break;
+    case SYS_rt_sigtimedwait: r = sys_rt_sigtimedwait(a, b, c, d); break;
     case SYS_sigaltstack:   r = sys_sigaltstack(a, b, f->rsp); break;
     case SYS_pause:         r = signal_suspend(t->sigmask); break;
     case SYS_kill:          r = sys_kill((i64)a, b); break;
