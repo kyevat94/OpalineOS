@@ -1,7 +1,7 @@
 # OpalineOS — E7 report: CPython
 
-As of 2026-11-28 · stage E7 · status: **done** (E7.1–E7.5); kernel 0.7.0-e7; not pushed yet (the last
-push was SE4, `4cbb140`)
+As of 2026-11-28 · stage E7 · status: **done** (E7.1–E7.5); kernel 0.7.0-e7; pushed to GitHub on
+2026-11-28 (`c2652f8`)
 
 ## Summary
 
@@ -10,7 +10,7 @@ REPL on the console. E7's criterion ("the Python REPL on the console; a subset o
 passes") is met: **41 modules of CPython's official test suite pass**, each skipped test listed under
 its reason. The kernel gained everything the suite showed was missing — complete AF_UNIX sockets, named
 pipes, `/dev/shm`, `#!` scripts, `/bin/sh` — and private file mappings now share the page cache, which
-made starting Python almost 6 times faster. Everything is on the local `main`.
+made starting Python almost 6 times faster. Everything is on `main`, pushed.
 
 - **Python:** `/system/bin/python3` dynamic (`libpython3.14.so` + 50 `.so` modules) and
   `/system/bin/python3-static` as a fallback; `multiprocessing`, `ctypes`, `sqlite3`, `asyncio` and

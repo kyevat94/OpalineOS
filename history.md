@@ -17,31 +17,31 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
-| 2026-11-28 | E7 ✅ | Closing: full suite green (18 tests, VirtualBox included), docs, README with the REPL, kernel 0.7.0-e7, `test_tarfile` budget 600 s | (this commit) | no |
-| 2026-11-28 | E7.5 | Private file mappings share the page cache: Python starts in 0.22 s instead of 1.26 s | `39076a4`, `8e389ce`, `ff6aa7d` → `0321131` | no |
-| 2026-11-28 | E7.5 | `multiprocessing` tests that need AF_INET ignored | `ceab272` | no |
-| 2026-11-28 | E7.5 | `test_subprocess`: AF_INET and `sleep`-command tests ignored, 450 s budget | `160fc75` | no |
-| 2026-11-28 | E7.5 | `test_tarfile` budget raised to 450 s | `460e81c` | no |
-| 2026-11-28 | E7.5 | `PATH_MAX` 1024 → 4096 as on Linux (found by `test_tarfile`) | `f7297b7` → `4f11871` | no |
-| 2026-11-28 | Review | Full code review E0–E7.5 by ten Haiku 5.5 analysts, consolidated in `reports/code-review-2026-11-28.md` (no code changed) | `411f895` | no |
-| 2026-11-28 | Docs | Reports moved to `reports/` and translated to English; this file in English | `f52b141`, `0fe62de` | no |
-| 2026-11-28 | Docs | This history file | `dcb27ba` | no |
-| 2026-11-28 | E7.5 | `cpython` test in 3 parallel QEMU sessions (not yet run in full) | `06ac9df` | no |
-| 2026-11-28 | E7.5 | CPython test list, `pipe2(O_NONBLOCK)`, `lseek` on `/dev/null`, 256 descriptors | `024de28` | no |
-| 2026-11-28 | E7.5 | `#!` scripts, `/bin/sh` and `/usr/bin/env`, the shell runs scripts and accepts `;` `&&` `\|\|` | `75d0952` | no |
-| 2026-11-27 | E7.5 | Long `getcwd`, `getrusage`, priorities, pipe size, CPU clocks | `ff5dcb0` | no |
-| 2026-11-27 | E7.5 | CPython test-suite findings: `renameat`, `sched_getaffinity`, `rt_sigtimedwait` | `7d5be16` | no |
-| 2026-11-27 | E7.5 | `/dev/shm`, `multiprocessing` | `c32a0e3` | no |
-| 2026-11-27 | E7.5 | `sendmsg`/`recvmsg`, `SCM_RIGHTS`, `SCM_CREDENTIALS`, socket options | `ec01176` | no |
-| 2026-11-27 | E7.5 | AF_UNIX sockets: message queues, datagrams, seqpacket | `17a2d66` | no |
-| 2026-11-27 | E7.5 | AF_UNIX stream sockets | `935b6b0` | no |
-| 2026-11-27 | E7.5 | Named pipes, socket inodes, `mknod`, `fallocate` | `229b2a7` | no |
-| 2026-11-27 | E7.5 | `execveat`, `times`, `waitid`, `sched_*`, `fadvise64`, `fchmodat2` | `c0aeccc` | no |
-| 2026-11-27 | E7.5 | `truncate`, CPython tests on the disk, incremental kernel build | `5631582`, `c4eaef2`, `35d4061` | no |
-| 2026-11-27 | E7.4 | Dynamic Python, `ctypes`, headers, third-party C extension, `statfs` | `9da868d`, `6af93f0`, `3af8708` | no |
-| 2026-11-27 | E7.3 | zlib 1.4, SQLite 3.54.1, libffi 3.8.2, new system calls | `ad3f948`, `34b7018`, `7f245fb` | no |
-| 2026-11-27 | E7.2 | Python REPL on the console | `77f54fa` | no |
-| 2026-11-27 | E7.1 | Static CPython 3.14.7, stdlib on the disk | `3a092a0`, `a948455` | no |
+| 2026-11-28 | E7 ✅ | Closing: full suite green (18 tests, VirtualBox included), docs, README with the REPL, kernel 0.7.0-e7, `test_tarfile` budget 600 s | `c2652f8` | 2026-11-28 |
+| 2026-11-28 | E7.5 | Private file mappings share the page cache: Python starts in 0.22 s instead of 1.26 s | `39076a4`, `8e389ce`, `ff6aa7d` → `0321131` | 2026-11-28 |
+| 2026-11-28 | E7.5 | `multiprocessing` tests that need AF_INET ignored | `ceab272` | 2026-11-28 |
+| 2026-11-28 | E7.5 | `test_subprocess`: AF_INET and `sleep`-command tests ignored, 450 s budget | `160fc75` | 2026-11-28 |
+| 2026-11-28 | E7.5 | `test_tarfile` budget raised to 450 s | `460e81c` | 2026-11-28 |
+| 2026-11-28 | E7.5 | `PATH_MAX` 1024 → 4096 as on Linux (found by `test_tarfile`) | `f7297b7` → `4f11871` | 2026-11-28 |
+| 2026-11-28 | Review | Full code review E0–E7.5 by ten Haiku 5.5 analysts, consolidated in `reports/code-review-2026-11-28.md` (no code changed) | `411f895` | 2026-11-28 |
+| 2026-11-28 | Docs | Reports moved to `reports/` and translated to English; this file in English | `f52b141`, `0fe62de` | 2026-11-28 |
+| 2026-11-28 | Docs | This history file | `dcb27ba` | 2026-11-28 |
+| 2026-11-28 | E7.5 | `cpython` test in 3 parallel QEMU sessions (not yet run in full) | `06ac9df` | 2026-11-28 |
+| 2026-11-28 | E7.5 | CPython test list, `pipe2(O_NONBLOCK)`, `lseek` on `/dev/null`, 256 descriptors | `024de28` | 2026-11-28 |
+| 2026-11-28 | E7.5 | `#!` scripts, `/bin/sh` and `/usr/bin/env`, the shell runs scripts and accepts `;` `&&` `\|\|` | `75d0952` | 2026-11-28 |
+| 2026-11-27 | E7.5 | Long `getcwd`, `getrusage`, priorities, pipe size, CPU clocks | `ff5dcb0` | 2026-11-28 |
+| 2026-11-27 | E7.5 | CPython test-suite findings: `renameat`, `sched_getaffinity`, `rt_sigtimedwait` | `7d5be16` | 2026-11-28 |
+| 2026-11-27 | E7.5 | `/dev/shm`, `multiprocessing` | `c32a0e3` | 2026-11-28 |
+| 2026-11-27 | E7.5 | `sendmsg`/`recvmsg`, `SCM_RIGHTS`, `SCM_CREDENTIALS`, socket options | `ec01176` | 2026-11-28 |
+| 2026-11-27 | E7.5 | AF_UNIX sockets: message queues, datagrams, seqpacket | `17a2d66` | 2026-11-28 |
+| 2026-11-27 | E7.5 | AF_UNIX stream sockets | `935b6b0` | 2026-11-28 |
+| 2026-11-27 | E7.5 | Named pipes, socket inodes, `mknod`, `fallocate` | `229b2a7` | 2026-11-28 |
+| 2026-11-27 | E7.5 | `execveat`, `times`, `waitid`, `sched_*`, `fadvise64`, `fchmodat2` | `c0aeccc` | 2026-11-28 |
+| 2026-11-27 | E7.5 | `truncate`, CPython tests on the disk, incremental kernel build | `5631582`, `c4eaef2`, `35d4061` | 2026-11-28 |
+| 2026-11-27 | E7.4 | Dynamic Python, `ctypes`, headers, third-party C extension, `statfs` | `9da868d`, `6af93f0`, `3af8708` | 2026-11-28 |
+| 2026-11-27 | E7.3 | zlib 1.4, SQLite 3.54.1, libffi 3.8.2, new system calls | `ad3f948`, `34b7018`, `7f245fb` | 2026-11-28 |
+| 2026-11-27 | E7.2 | Python REPL on the console | `77f54fa` | 2026-11-28 |
+| 2026-11-27 | E7.1 | Static CPython 3.14.7, stdlib on the disk | `3a092a0`, `a948455` | 2026-11-28 |
 | 2026-11-27 | SE4 ✅ | Independent review with subagents, about 40 fixes | `4cbb140` | 2026-11-27 |
 | 2026-11-26 | Design | Dark theme in the mockup | `385943c` | 2026-11-27 |
 | 2026-11-21 | SE3 ✅ | termios, `select`, `O_NONBLOCK`, new shell on musl | `1365e04` | 2026-11-21 |
