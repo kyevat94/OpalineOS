@@ -17,8 +17,14 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
-| 2026-11-28 | Review | Full code review E0–E7.5 by ten Haiku 5.5 analysts, consolidated in `reports/code-review-2026-11-28.md` (no code changed) | — | no |
-| 2026-11-28 | Docs | Reports moved to `reports/` and translated to English; this file in English | — | no |
+| 2026-11-28 | E7 ✅ | Closing: full suite green (18 tests, VirtualBox included), docs, README with the REPL, kernel 0.7.0-e7, `test_tarfile` budget 600 s | (this commit) | no |
+| 2026-11-28 | E7.5 | Private file mappings share the page cache: Python starts in 0.22 s instead of 1.26 s | `39076a4`, `8e389ce`, `ff6aa7d` → `0321131` | no |
+| 2026-11-28 | E7.5 | `multiprocessing` tests that need AF_INET ignored | `ceab272` | no |
+| 2026-11-28 | E7.5 | `test_subprocess`: AF_INET and `sleep`-command tests ignored, 450 s budget | `160fc75` | no |
+| 2026-11-28 | E7.5 | `test_tarfile` budget raised to 450 s | `460e81c` | no |
+| 2026-11-28 | E7.5 | `PATH_MAX` 1024 → 4096 as on Linux (found by `test_tarfile`) | `f7297b7` → `4f11871` | no |
+| 2026-11-28 | Review | Full code review E0–E7.5 by ten Haiku 5.5 analysts, consolidated in `reports/code-review-2026-11-28.md` (no code changed) | `411f895` | no |
+| 2026-11-28 | Docs | Reports moved to `reports/` and translated to English; this file in English | `f52b141`, `0fe62de` | no |
 | 2026-11-28 | Docs | This history file | `dcb27ba` | no |
 | 2026-11-28 | E7.5 | `cpython` test in 3 parallel QEMU sessions (not yet run in full) | `06ac9df` | no |
 | 2026-11-28 | E7.5 | CPython test list, `pipe2(O_NONBLOCK)`, `lseek` on `/dev/null`, 256 descriptors | `024de28` | no |
@@ -176,7 +182,7 @@ Full report: [`reports/se4-review.md`](reports/se4-review.md).
 - `posixtest` went from 149 to 257 checks; full suite (15 tests, QEMU and VirtualBox) green.
   Kernel 0.6.4-se4.
 
-## E7 — CPython (in progress since 2026-11-27)
+## E7 — CPython (2026-11-27 to 2026-11-28, done)
 
 Report: [`reports/e7-cpython.md`](reports/e7-cpython.md). Project owner's decisions: **CPython 3.14.7**
 (same as the Windows Python used by the build), **our own build script** (`tools/ports/cpython.py`, no
@@ -203,9 +209,29 @@ autoconf/make/WSL) and the standard library as `.py` + `.pyc` files in `/system/
   - Project owner's decision (2026-11-28): **file names must be valid UTF-8** (the kernel rejects
     invalid ones with EINVAL, unlike Linux); CPython tests that depend on it are ignored with that
     reason.
-  - `posixtest` at 529 checks. Module list and exceptions in `tests/python/cpython_tests.txt`.
-  - In progress: the `cpython` test running in three parallel virtual machines; fixing an intermittent
-    hang in `test_subprocess` and a directory cycle in `test_tarfile`.
+  - Module list and exceptions in `tests/python/cpython_tests.txt`.
+  - **The `cpython` test** runs 41 modules in three parallel QEMU sessions. The first full run found
+    two problems, neither a kernel hang: `test_tarfile`'s "endless" `rmtree` was a slow fallback
+    walk after the old 64-descriptor limit (already raised to 256), and the module also found
+    `PATH_MAX` at 1024 (Linux's is 4096; fixed); and the `test_subprocess` "hang" was its own timeout on tests that need
+    AF_INET or a `sleep` command (ignored with those reasons, budget raised). Five `multiprocessing`
+    tests that need AF_INET were ignored too. In the end: 41 modules, 40 ignore patterns, each under
+    its reason, all `SUCCESS`.
+  - **Speed** (2026-11-28): private file mappings now share the file's page cache instead of copying
+    every page of `libc`, `libpython` and the modules on each `execve`. A cache page is mapped
+    read-only and copied on the first write; a page not yet written follows the file, as on Linux;
+    truncation and `write()` update the cache under its lock. `python3 -c pass` went from 1.26 s to
+    0.22 s, and most CPython test modules became 2 to 6 times faster (`test_subprocess`: 1256 s →
+    288 s). Two fresh reviews; their findings (truncate and write atomicity, sync at the last shared
+    unmap, races with the cache's creation) were fixed before the merge. `posixtest` at 555 checks.
+  - `test_tarfile` looked slower after the change (2088 s in the full run, 1909 s alone), but a builder
+    could not reproduce it (410 s and 444 s alone), and running both kernels side by side showed the
+    new one slightly faster (345 s against 385 s of test time). Its time depends on how busy the host
+    is (from 410 s to 1995 s on the same commit), so its budget went from 450 s to 600 s.
+- **Closing** (2026-11-28): full suite green, 18 tests (boot and the 9 exception tests, terminal echo,
+  shell, persistence, power cut, `python`, `repl`, `cpython`; boot on VirtualBox with the 512 MiB
+  disk). `project.md` (E7 ✅, section 10.1.12, decisions), README with a REPL screenshot, kernel
+  0.7.0-e7.
 
 ## Full code review — 2026-11-28
 

@@ -4,21 +4,20 @@ A light, fast and modern operating system with its own kernel, where **Python is
 the desktop and the apps are written in Python (official CPython) using `opaline-relief`, the
 system's GUI toolkit.
 
-> **Status:** stage **E6** — 64-bit kernel with memory management, a preemptive scheduler,
-> isolated user processes, storage (AHCI disk, the EFS3 file system with UTF-8 file names), pipes,
-> a terminal and a small shell, plus a **POSIX layer**: ordinary C programs built against
-> **musl** run unmodified, statically linked or through the dynamic linker, with `fork`/`execve`,
-> `mmap`, signals and threads. Since sub-stage **SE1**: copy-on-write `fork`, shared memory, the real
-> clock, users and POSIX permissions, and job control (Ctrl+C / Ctrl+Z in the shell). Since **SE2**:
-> a journaled file system that survives power cuts, and symbolic and hard links. Since **SE3**:
-> terminal settings (canonical and raw mode), `select`, non-blocking I/O, and a new shell written
-> against musl that runs programs with `fork`/`execve` and passes them its environment variables.
-> **SE4** was an independent review of all of it: about 40 findings fixed (security holes, kernel
-> crashes a user program could cause, Linux compatibility, performance), each with a test that
-> fails without the fix; interval timers (`setitimer`, `alarm`) were added. Self-tests for memory,
-> scheduling, user space, files and POSIX (257 checks) run on every boot.
+> **Status:** stage **E7** — the official **CPython 3.14.7** runs on OpalineOS, with the
+> interactive REPL on the console. Under it: a 64-bit kernel with memory management, a preemptive
+> scheduler, isolated user processes, storage (AHCI disk, the journaled EFS3 file system with UTF-8
+> file names, symbolic and hard links), a terminal and a small shell, and a **POSIX layer** that
+> implements the Linux x86-64 system calls, so ordinary C programs built against **musl** run
+> unmodified, statically linked or through the dynamic linker. E7 added a dynamic Python
+> (`libpython3.14.so` and 50 extension modules, with a static `python3-static` as a fallback),
+> zlib, SQLite and libffi (`ctypes`), complete AF_UNIX sockets, named pipes, `/dev/shm`
+> (`multiprocessing`) and `#!` scripts. **41 modules of CPython's own test suite pass**, with every
+> skipped test listed under its reason in
+> [`tests/python/cpython_tests.txt`](tests/python/cpython_tests.txt). Self-tests for memory,
+> scheduling, user space, files and POSIX (555 checks) run on every boot.
 
-![Shell](docs/screenshots/se4-shell.png)
+![Python REPL](docs/screenshots/e7-repl.png)
 > The full plan is in [`project.md`](project.md) (in Portuguese) and the toolkit API in
 > [`opaline-relief.md`](opaline-relief.md).
 
@@ -37,7 +36,8 @@ python tools/build.py              # builds build/opaline.img (add --clean for a
                                    # the first build downloads musl 1.2.6 and checks its SHA-256)
 python tools/vm.py run             # boots in QEMU (window)
 python tools/vm.py run vbox        # boots in VirtualBox (creates the "OpalineOS" VM the first time)
-python tools/vm.py test            # automated boot and exception tests in QEMU and VirtualBox
+python tools/vm.py test            # automated tests in QEMU and VirtualBox (boot, exceptions, shell,
+                                   # power cut, Python, REPL and the CPython test-suite subset)
 python tools/vm.py run --cmdline test=pagefault   # see the panic screen
 python tools/efs3.py tree build/opaline.img        # list the files on the disk image (from the host)
 ```

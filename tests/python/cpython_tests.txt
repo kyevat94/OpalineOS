@@ -40,7 +40,7 @@ module test_datetime 105
 module test_zlib
 module test_gzip 60
 module test_zipfile 200
-module test_tarfile 450
+module test_tarfile 600
 module test_sqlite3 30
 module test_ctypes
 module test_decimal 140

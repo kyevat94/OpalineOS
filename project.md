@@ -419,7 +419,7 @@ isso funcionando.
 
 | Camada | Como fica |
 |---|---|
-| Kernel | strings em UTF-8. Nomes de arquivo são bytes UTF-8 (como no Linux) |
+| Kernel | strings em UTF-8. Nomes de arquivo precisam ser **UTF-8 válido**: o kernel recusa os outros com `EINVAL` (o Linux aceita quaisquer bytes), assim a interface, o terminal e o Python sempre mostram os nomes corretamente (decisão de 2026-11-28) |
 | Sistema de arquivos (EFS3) | nomes em UTF-8, normalizados em **NFC** ao criar (assim "ação" digitado de formas diferentes é o mesmo nome). Comparação sensível a maiúsculas |
 | libc / POSIX | locale padrão `C.UTF-8` |
 | Python | modo UTF-8 ligado (`PYTHONUTF8=1`): `open()`, `print()` e o terminal usam UTF-8 |
@@ -460,7 +460,7 @@ isso funcionando.
 | **SE2** ✅ | Sub-etapa: sistema de arquivos — journal no EFS3, links simbólicos e físicos | queda de energia simulada no meio de uma escrita não corrompe o disco (fsck limpo). **Concluída em 2026-11-21** (QEMU e VirtualBox) |
 | **SE3** ✅ | Sub-etapa: terminal e shell — `select`/`pselect6`, termios (modo canônico/cru, `TCGETS`/`TCSETS`), shell com `fork`/`execve` e ambiente herdado | um programa em modo cru lê teclas uma a uma; o shell passa variáveis de ambiente. **Concluída em 2026-11-21** (QEMU e VirtualBox) |
 | **SE4** ✅ | Sub-etapa: revisão independente do código da E6 e das SEs, imagem nova no README | achados da revisão corrigidos ou registrados. **Concluída em 2026-11-27** (QEMU e VirtualBox) |
-| **E7** | **CPython** portado (estático → dinâmico) + zlib, libffi, sqlite | REPL do Python no console; subconjunto da suíte de testes do CPython passa |
+| **E7** ✅ | **CPython** portado (estático → dinâmico) + zlib, libffi, sqlite | REPL do Python no console; subconjunto da suíte de testes do CPython passa. **Concluída em 2026-11-28** (QEMU e VirtualBox; 41 módulos da suíte oficial) |
 | **E8** | Compositor + renderizador (alfa, relevo com sombras em cache, TrueType com fontes de reserva) + entrada (mouse; teclado com layouts US, US-International e ABNT2, teclas mortas) | janela em relevo arrastável a 60 fps; digitar "ação, über, ñ" funciona |
 | **E9** | **`opaline.relief`** (núcleo C + API Python) + `opaline.system` + **`opaline.i18n`** + shell (barra superior com as tarefas, lançador, central de notificações) | o app Counter da seção 4.4 roda; a área de trabalho segue o design; trocar en-US ↔ pt-BR atualiza a interface sem reiniciar |
 | **E10** | Apps em Python: Terminal, Files, Editor, System Monitor, Settings (com a página **Language & Region**) | uso diário básico, nos dois idiomas |
@@ -1052,7 +1052,53 @@ OpalineOS/
 - **Registrado, não feito**: `timer_create` (POSIX timers), `statfs`, SIGHUP ao fim da sessão do
   terminal, e o eco do terminal ainda é O(n) por tecla no começo de uma linha longa (o custo dos
   próprios bytes).
-- O relatório completo da revisão ficou num documento à parte (Claude Docs).
+- O relatório completo da revisão está em [`reports/se4-review.md`](reports/se4-review.md).
+
+### 10.1.12 Como a E7 funciona (CPython)
+
+- **Build**: o CPython **3.14.7** oficial é compilado de forma cruzada por um script próprio
+  (`tools/ports/cpython.py`, sem autoconf, make ou WSL), como a musl; o `pyconfig.h` é gerado a
+  partir dos cabeçalhos e símbolos da musl. Nenhum patch no código do CPython foi preciso: as
+  diferenças ficam no `pyconfig.h` e nas opções de build. Ports com hash conferido: **zlib 1.4**,
+  **SQLite 3.54.1** (FTS5, funções matemáticas) e **libffi 3.8.2**.
+- **Dois Pythons**: `/system/bin/python3` dinâmico (`libpython3.14.so` + 50 módulos `.so` em
+  `lib-dynload`) e `/system/bin/python3-static` como reserva, que funciona mesmo se o carregador
+  dinâmico quebrar (sem `ctypes`: a musl estática não tem `dlopen`). A biblioteca padrão fica em
+  `/system/lib/python3.14` como `.py` + `.pyc` (hash sem checagem), editável dentro do sistema;
+  cabeçalhos em `/system/include/python3.14`, e uma extensão em C de terceiros (`_opalinetest`)
+  carrega de `site-packages`. Disco de 512 MiB.
+- **REPL**: o `_pyrepl` novo do 3.14 com `TERM=linux` (cores, realce de sintaxe, histórico,
+  Ctrl+C); o console aprendeu as sequências ANSI de cursor, apagar e cores do terminal do Linux.
+- **Kernel**: dezenas de syscalls novas, quase todas pedidas pelo próprio CPython — `statfs`,
+  `truncate`, `execveat`, `times`, `waitid`, `sched_*`, `prctl`, `sendfile`, `copy_file_range`,
+  `preadv2`/`pwritev2`, `membarrier`, `getrusage`, prioridades, `rt_sigtimedwait`, relógios de CPU
+  pelo TSC (1 ns) —, **sockets AF_UNIX completos** (stream, datagrama, seqpacket, `SCM_RIGHTS`,
+  `SCM_CREDENTIALS`, opções), pipes com nome, `mknod`, `fallocate`, `/dev/shm` (para o
+  `multiprocessing`), scripts `#!`, `/bin/sh` e `/usr/bin/env` como links simbólicos, 256
+  descritores por processo e `PATH_MAX` de 4096 como no Linux (o `test_tarfile` achou o 1024).
+- **Velocidade**: mapeamentos privados de arquivo agora compartilham o cache de páginas do arquivo
+  (página do cache mapeada só de leitura; a primeira escrita copia; uma página ainda não escrita
+  acompanha o arquivo, como no Linux). Antes cada `execve` copiava todas as páginas da `libc`, da
+  `libpython` e dos módulos. Iniciar o Python (`python3 -c pass`) caiu de **1,26 s para 0,22 s**
+  (QEMU sem aceleração, mesmo host carregado), e a suíte do CPython ficou 2 a 6 vezes mais rápida
+  na maioria dos módulos.
+- **Suíte oficial (E7.5)**: o teste `cpython` do `vm.py` roda **41 módulos** de `Lib/test`
+  (`test_os`, `test_posix`, `test_signal`, `test_threading`, `test_subprocess`, `test_asyncio`,
+  `test_pathlib`, `test_tarfile`, `test_sqlite3`, `test_ctypes`, `test_multiprocessing_fork` etc.)
+  em **3 VMs QEMU em paralelo**, cada módulo num `python3 -m test` próprio com tempo-limite, e só
+  passa se todos terminam com `SUCCESS`. A lista fica em `tests/python/cpython_tests.txt`, com
+  **40 padrões ignorados, cada um sob o seu motivo**: rede AF_INET (até a E11), pseudo-terminais,
+  nomes que não são UTF-8 (decisão acima), módulos de teste em C não compilados, sem compilador no
+  sistema, sem comando `sleep`, e dois bugs conhecidos (locks de `fcntl` que não fazem nada;
+  `setrlimit` aceito e ignorado). `test_socket` fica de fora até a E11 (nem importa sem AF_INET).
+- **Testes**: `posixtest` foi de 257 para **555** verificações; teste `python` (script com 54
+  verificações no dinâmico e 46 no estático), `repl` (o QEMU digita no REPL e confere a saída e os
+  pixels da tela) e `cpython`. Suíte completa: **18 testes, todos verdes**, VirtualBox incluído.
+- **Registrado, não feito**: locks de arquivo reais (`F_SETLK`/`flock`), limites reais de
+  `setrlimit`, `clone` com `CLONE_FS`/`CLONE_FILES` sem `CLONE_THREAD` copiando em vez de
+  compartilhar, coleta de sockets passados por `SCM_RIGHTS` em ciclo, `nice` ignorado pelo
+  escalonador, `/proc`, pipes (`|`) e redirecionamento de entrada no shell, `timer_create`. Relatório
+  completo: [`reports/e7-cpython.md`](reports/e7-cpython.md).
 
 ### 10.2 Geral
 
@@ -1115,6 +1161,8 @@ OpalineOS/
 | 2026-11-21 | **SE3 concluída**: termios no terminal (canônico e cru, `VMIN`/`VTIME`, Enter manda `\r` + `ICRNL`), `select`/`pselect6` sobre o laço do `poll`, `O_NONBLOCK` real em pipes e no terminal; **shell novo em C sobre a musl** (`programs/sh`, estático) com `fork`/`execve`, ambiente herdado, `$VAR`/`$?`, `export`/`unset`/`env`, `ln`, termios restaurado após cada programa. O shell da E5 (`user/sh`) saiu |
 | 2026-11-26 | **Tema escuro** no mockup, a partir de uma referência do usuário: o mesmo relevo sobre grafite (`#25262A`), destaque teal mais claro (`#23897D`), botão **Dark Mode / Light Mode** nos atalhos rápidos; tokens na seção 6.1 |
 | 2026-11-27 | **SE4 concluída**: revisão independente da E6 e das SE1–SE3 por quatro revisores, cerca de 30 achados (6 de segurança: arquivo só de leitura reescrito, troca no `execve` setuid, quatro jeitos de derrubar o kernel) corrigidos com testes negativos, e uma segunda revisão das correções com mais 8. Barra final igual ao Linux; Esc sozinho ignorado no modo canônico; `TIOCSCTTY` com EPERM e sessão limpa ao fim. Novos `setitimer`/`alarm`. `posixtest` com 257 verificações |
+| 2026-11-28 | **Nomes de arquivo só em UTF-8 válido** (o kernel recusa outros com `EINVAL`, ao contrário do Linux); testes do CPython que criam nomes inválidos são ignorados com esse motivo |
+| 2026-11-28 | **E7 concluída**: CPython 3.14.7 oficial, sem patches, compilado por script próprio; `python3` dinâmico + `python3-static` de reserva; biblioteca padrão como `.py` + `.pyc`; zlib 1.4, SQLite 3.54.1, libffi 3.8.2; REPL `_pyrepl` no console. Kernel com sockets AF_UNIX completos, pipes com nome, `/dev/shm`, scripts `#!` e dezenas de syscalls. Mapeamentos privados de arquivo compartilham o cache de páginas (Python inicia em 0,22 s em vez de 1,26 s). 41 módulos da suíte oficial passam, com cada teste ignorado sob um motivo registrado. `posixtest` com 555 verificações |
 ---
 
 ## Apêndice A — Candidatos a nome do sistema

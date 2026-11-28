@@ -1,22 +1,24 @@
 # OpalineOS — E7 report: CPython
 
-As of 2026-11-28 · stage E7 · status: **in progress** (E7.1–E7.4 done, E7.5 in its final part); nothing
-of E7 pushed yet (the last push was SE4, `4cbb140`)
+As of 2026-11-28 · stage E7 · status: **done** (E7.1–E7.5); kernel 0.7.0-e7; not pushed yet (the last
+push was SE4, `4cbb140`)
 
 ## Summary
 
 The official CPython 3.14.7 runs on OpalineOS, statically and dynamically linked, with the interactive
-REPL on the console. Steps E7.1 to E7.4 are done. E7.5 (a subset of CPython's official test suite) is
-in its final part: the kernel gained everything the suite showed was missing — complete AF_UNIX
-sockets, named pipes, `/dev/shm`, `#!` scripts, `/bin/sh` — and the `cpython` test with its list of
-exceptions is being finished. Everything is on the local `main`.
+REPL on the console. E7's criterion ("the Python REPL on the console; a subset of CPython's test suite
+passes") is met: **41 modules of CPython's official test suite pass**, each skipped test listed under
+its reason. The kernel gained everything the suite showed was missing — complete AF_UNIX sockets, named
+pipes, `/dev/shm`, `#!` scripts, `/bin/sh` — and private file mappings now share the page cache, which
+made starting Python almost 6 times faster. Everything is on the local `main`.
 
 - **Python:** `/system/bin/python3` dynamic (`libpython3.14.so` + 50 `.so` modules) and
   `/system/bin/python3-static` as a fallback; `multiprocessing`, `ctypes`, `sqlite3`, `asyncio` and
   AF_UNIX sockets work.
 - **Ported libraries:** zlib 1.4, SQLite 3.54.1 and libffi 3.8.2, with verified hashes.
 - **Kernel:** dozens of new system calls, almost all requested by CPython itself; `posixtest` went from
-  257 to 529 checks, all with 0 failures.
+  257 to 555 checks, all with 0 failures.
+- **Speed:** `python3 -c pass` from 1.26 s to 0.22 s (QEMU without acceleration).
 
 ## Decisions
 
@@ -47,6 +49,12 @@ Commits, newest first. The E7.5 commits after `c0aeccc` came from parallel branc
 
 | Step | Commit | What went in |
 | --- | --- | --- |
+| E7 | (closing commit) | Docs, README with the REPL screenshot, kernel 0.7.0-e7 |
+| E7.5 | `0321131` (`39076a4`, `8e389ce`, `ff6aa7d`) | Private file mappings share the file's page cache: a cache page is mapped read-only and copied on the first write; a page not yet written follows the file, as on Linux; `write()` and truncation update the cache under its lock (through a kernel buffer, never touching user memory under the lock); a shared mapping is synced when its last user unmaps it; a write or truncate that raced the cache's creation is repeated under the lock. 26 new `posixtest` checks |
+| E7.5 | `ceab272` | Five `multiprocessing` tests that need AF_INET ignored |
+| E7.5 | `160fc75` | `test_subprocess`: tests that need AF_INET or a `sleep` command ignored; budget 450 s |
+| E7.5 | `460e81c` | `test_tarfile` budget 450 s (it takes about 411 s alone) |
+| E7.5 | `4f11871` (`f7297b7`) | `PATH_MAX` 1024 → 4096, as on Linux (a 3.8 KB path in `test_tarfile` got ENAMETOOLONG); path buffers moved off the kernel stack. The `rmtree` "loop" was no loop: with the old 64-descriptor limit `rmtree` fell back to a slow walk of a 126-deep tree and ran past the timeout (fixed by 256 descriptors, `024de28`) |
 | E7.5 | `06ac9df` | The `cpython` test runs in 3 parallel QEMU sessions, with per-module timeouts (not yet run in full) |
 | E7.5 | `024de28` | CPython test list and exceptions (`tests/python/cpython_tests.txt`); `pipe2(O_NONBLOCK)`, `lseek` on `/dev/null`, 256 descriptors per process |
 | E7.5 | `75d0952` | `#!` scripts in `execve`, `/bin/sh` and `/usr/bin/env`, the shell runs scripts (`sh FILE`) and accepts `;`, `&&` and `\|\|` |
@@ -81,35 +89,95 @@ restore).
 
 | Test | What it checks | Result |
 | --- | --- | --- |
-| `posixtest` (every boot) | The kernel's POSIX layer, dynamic and static builds: files, processes, signals, AF_UNIX sockets, named pipes, `/dev/shm`, clocks, `#!` scripts | 529 checks, 0 failures |
+| `posixtest` (every boot) | The kernel's POSIX layer, dynamic and static builds: files, processes, signals, AF_UNIX sockets, named pipes, `/dev/shm`, clocks, `#!` scripts, `PATH_MAX`, private file mappings over the page cache | 555 checks, 0 failures |
 | `python` | Smoke script with both Pythons: threads, subprocess, signals, asyncio, hashlib, accented names, zlib/gzip/zip/tar, sqlite3 with FTS5, decimal, xml, ctypes, a C extension, `statvfs`, AF_UNIX sockets, `send_fds`, `multiprocessing` | 54 checks dynamic, 46 static |
 | `repl` | QEMU types into the REPL and checks the output and the screen pixels | Passes |
 | `shell`, persistence, power cut | The SE4 tests, on the 512 MiB disk | Pass |
-| `cpython` (being finished) | About 40 modules of the official suite; in a first run 18 already passed whole | Pending |
+| `cpython` | 41 modules of the official suite in 3 parallel QEMU sessions, each in its own `python3 -m test` | All 41 `SUCCESS` |
 
-Startup time (`python3 -c pass`, in QEMU without acceleration): about 0.95 s dynamic and 0.75 s static.
-Full build from scratch: about 92 s; build with no changes: 24 s, almost all spent writing the 512 MiB
-image.
+**Full suite** (`python tools/vm.py test`, 2026-11-28, after the page-cache merge `0321131`): **18 tests,
+all `TEST_OK`** — boot on VirtualBox (512 MiB disk) and QEMU, the 9 exception tests, terminal echo,
+shell, persistence, power cut, `python`, `repl` and `cpython` (wall clock 2804 s; the whole suite about
+90 minutes).
 
-The full suite (15 tests, VirtualBox included) has not run since E7 started: VirtualBox has not been
-tested with the new 512 MiB disk.
+The `cpython` run, module by module. "Before" is the first full run (2026-11-28, before the page-cache
+change; same three parallel machines on the same host):
 
-## In progress and what is left
+| Module | Run | Skipped | Ignore patterns | Time | Before the page-cache change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `test_os` | 359 | 85 | 3 | 70 s | 477 s |
+| `test_posix` | 178 | 43 | 1 | 42 s | 149 s |
+| `test_signal` | 55 | 14 | 2 | 44 s | 83 s |
+| `test_threading` | 227 | 11 | 1 | 126 s | 306 s |
+| `test_thread` | 35 | 0 | 0 | 14 s | 17 s |
+| `test_subprocess` | 350 | 54 | 2 | 288 s | 1256 s |
+| `test_select` | 6 | 0 | 0 | 19 s | 24 s |
+| `test_selectors` | 121 | 65 | 0 | 26 s | 33 s |
+| `test_fcntl` | 12 | 5 | 0 | 22 s | 26 s |
+| `test_time` | 64 | 14 | 0 | 17 s | 16 s |
+| `test_fileio` | 99 | 3 | 0 | 12 s | 14 s |
+| `test_file` | 36 | 0 | 0 | 12 s | 18 s |
+| `test_shutil` | 224 | 61 | 0 | 44 s | 109 s |
+| `test_tempfile` | 118 | 8 | 0 | 32 s | 71 s |
+| `test_glob` | 24 | 2 | 0 | 28 s | 37 s |
+| `test_pathlib` | 1,369 | 403 | 0 | 130 s | 227 s |
+| `test_stat` | 22 | 4 | 0 | 11 s | 10 s |
+| `test_mmap` | 51 | 10 | 0 | 14 s | 22 s |
+| `test_asyncio.test_events` | 165 | 24 | 17 | 69 s | 107 s |
+| `test_asyncio.test_tasks` | 1,052 | 1 | 0 | 141 s | 237 s |
+| `test_asyncio.test_unix_events` | 77 | 0 | 3 | 17 s | 26 s |
+| `test_json` | 225 | 3 | 0 | 181 s | 741 s |
+| `test_re` | 165 | 4 | 0 | 44 s | 66 s |
+| `test_str` | 139 | 9 | 0 | 124 s | 165 s |
+| `test_datetime` | 1,106 | 66 | 0 | 66 s | 147 s |
+| `test_zlib` | 76 | 2 | 0 | 16 s | 19 s |
+| `test_gzip` | 75 | 0 | 0 | 44 s | 93 s |
+| `test_zipfile` | 380 | 102 | 0 | 121 s | 206 s |
+| `test_tarfile` | 756 | 310 | 0 | 2088 s | 1137 s |
+| `test_sqlite3` | 509 | 10 | 1 | 23 s | 22 s |
+| `test_ctypes` | 312 | 58 | 3 | 27 s | 28 s |
+| `test_decimal` | 733 | 8 | 0 | 142 s | 165 s |
+| `test_struct` | 44 | 2 | 0 | 46 s | 87 s |
+| `test_math` | 89 | 3 | 0 | 68 s | 80 s |
+| `test_pickle` | 1,008 | 57 | 0 | 400 s | 407 s |
+| `test_hashlib` | 82 | 16 | 0 | 15 s | 21 s |
+| `test_resource` | 12 | 0 | 1 | 24 s | 12 s |
+| `test_grp` | 3 | 0 | 0 | 10 s | 12 s |
+| `test_pwd` | 3 | 0 | 0 | 13 s | 11 s |
+| `test_termios` | 3 | 0 | 1 | 11 s | 9 s |
+| `test_multiprocessing_fork.test_processes` | 155 | 9 | 5 | 152 s | 312 s |
 
-E7's criterion is "the Python REPL on the console; a subset of CPython's test suite passes". The first
-half is done; the second is E7.5.
+`test_tarfile` is the exception in this table, and it is the host, not the kernel. Run alone on the same
+commit it took 410 s and 444 s on a quiet host, and 1385 s, 1909 s and 1995 s while other programs
+were busy on the same 4-core machine (QEMU without acceleration slows down several times over under
+load). A clean build gave the same spread, so the build is not the cause either. The fair comparison ran
+the old kernel (`ceab272`) and the new one (`0321131`) side by side at the same time, with
+`python3 -m unittest --durations`: 385 s of test time on the old kernel against 345 s on the new, with
+the same slowest tests on both (the 28 `NoneInfoExtractTests_*` extract tests at 7–10 s each). Its
+budget was raised to 600 s so that a loaded host stays inside the harness's limit.
 
-1. **In progress:** the `cpython` test in `vm.py`. A tracked file (`tests/python/cpython_tests.txt`)
-   lists the modules and every ignored test with its reason (AF_INET networking until E11, ptys,
-   `/proc`, names that are not UTF-8, C test modules that are not built); the test passes only if every
-   module reports SUCCESS. `test_socket` is left out until E11 (it cannot even be imported without
-   AF_INET). It now runs in 3 parallel QEMU sessions; the full run is still owed.
-2. **Being fixed:** `test_subprocess` hung in `wait4` during full runs, at a moving point (a race, not
-   state left by earlier tests); `test_tarfile` loops forever in `rmtree`, which suggests a directory
-   cycle.
-3. **Closing:** full suite with VirtualBox (512 MiB disk not yet tested there), `project.md` (E7 ✅, new
-   section, decision log, a clearer sentence in section 7.3 about UTF-8 names), README with the REPL
-   screenshot, project memory, commit and push when the project owner asks.
+Startup time (`python3 -c pass`, QEMU without acceleration, host loaded with three other QEMUs): 1.26 s
+before the page-cache change, 0.22 s after. Full build from scratch: about 92 s; build with no changes:
+24 s, almost all spent writing the 512 MiB image.
+
+## Closing
+
+E7's criterion — "the Python REPL on the console; a subset of CPython's test suite passes" — is met.
+The list of modules and every ignored test, each under its reason, is
+[`tests/python/cpython_tests.txt`](../tests/python/cpython_tests.txt): 41 modules, 40 ignore patterns
+(AF_INET networking until E11, pseudo-terminals, names that are not UTF-8, C test modules that are not
+built, no C compiler, no `sleep` command, and two known bugs: no-op file locks and an ignored
+`setrlimit`). `test_socket` is left out until E11 (it cannot even be imported without AF_INET).
+
+What the first full run had flagged turned out not to be kernel hangs: the `test_subprocess` "hang" was
+the module's own timeout on tests that need AF_INET or a `sleep` command, and `test_tarfile`'s endless
+`rmtree` was a slow fallback walk caused by the old 64-descriptor limit. Both are resolved (ignores with
+reasons, 256 descriptors, larger budgets), and `test_tarfile` also found `PATH_MAX` at 1024 (fixed).
+
+Known and not fixed in the page-cache work (all older than it): `read()` overlays the cache without
+its lock; `O_APPEND` is not atomic; a user fault in the direct write path while holding the file
+system's lock could deadlock; the fallback when the cache cannot give a page has no test. Next speed
+target: each `execve` reads and copies all 782 KB of `ld-musl` (`kernel/proc/elf.c`).
 
 ## Recorded for later
 
