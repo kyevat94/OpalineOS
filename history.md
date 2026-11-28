@@ -210,5 +210,5 @@ autoconf/make/WSL) and the standard library as `.py` + `.pyc` files in `/system/
 
 - This history file created (`history.md`), then translated to English.
 - Stage reports moved into [`reports/`](reports/) as Markdown files in English (SE4 and E7); future
-  reports are written there, in English. The earlier copies in Claude Docs (Portuguese) are no longer
-  maintained.
+  reports are written there, in English. The earlier Portuguese copies in Claude Docs were deleted
+  at the project owner's request.
