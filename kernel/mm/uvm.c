@@ -154,12 +154,6 @@ int memobj_truncate(struct memobj *obj, u64 size) {
     return r;
 }
 
-void memobj_truncated(struct memobj *obj, u64 size) {
-    mutex_lock(&obj->lock);
-    zero_past(obj, size);
-    mutex_unlock(&obj->lock);
-}
-
 void memobj_put(struct memobj *obj) {
     if (obj->file) mutex_lock(&files_lock);   /* nobody may find it while it goes */
     bool last = __atomic_sub_fetch(&obj->refs, 1, __ATOMIC_ACQ_REL) == 0;

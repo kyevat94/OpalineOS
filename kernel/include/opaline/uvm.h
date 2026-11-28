@@ -133,9 +133,8 @@ void memobj_read(struct memobj *obj, u64 offset, void *buf, u64 len);
    and sync see both or neither. `data` is kernel memory (no fault under the lock). */
 i64 memobj_write(struct memobj *obj, u64 offset, const void *data, u64 len);
 /* truncate of the file, with the cached data past `size` zeroed in the same step (zeroed, not
-   freed: other address spaces may map the pages). memobj_truncated only zeroes. */
+   freed: other address spaces may map the pages). */
 int memobj_truncate(struct memobj *obj, u64 size);
-void memobj_truncated(struct memobj *obj, u64 size);
 /* The file's page cache with a reference (NULL: not mapped); memobj_put releases it. */
 struct memobj *vnode_memobj_get(struct vnode *v);
 void memobj_put(struct memobj *obj);        /* the last reference syncs and frees it */

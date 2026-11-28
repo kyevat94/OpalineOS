@@ -430,7 +430,9 @@ static void test_private_file_maps(void) {
     if (p != MAP_FAILED) munmap(p, sizeof want);
     if (m1 != MAP_FAILED) munmap(m1, 8192);
 
-    /* the last shared munmap writes the pages back, even while a private mapping keeps the cache */
+    /* the last shared munmap writes the pages back, even while a private mapping keeps the cache. This
+       pins "sync before read() stops overlaying the cache"; that the data reaches the disk is only
+       visible after a reboot. */
     m1 = fd >= 0 ? mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
     s = fd >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     b = 0;
