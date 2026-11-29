@@ -373,24 +373,25 @@ def make_image(path, cmdline=None):
     run(args, quiet=True)
 
 
-def write_vmdk():
-    """A 'monolithicFlat' VMDK lets VirtualBox use the raw image directly. VirtualBox stores its own
-    UUIDs in this file, so it is only rewritten when the image size changes, and then only the
-    extent and geometry lines (the ddb.uuid.* lines VirtualBox added are kept)."""
-    sectors = os.path.getsize(IMAGE) // 512
+def write_vmdk(image=IMAGE, vmdk=VMDK):
+    """A 'monolithicFlat' VMDK lets VirtualBox use the raw image directly (`image`, in the same
+    folder as `vmdk`). VirtualBox stores its own UUIDs in this file, so it is only rewritten when
+    the image size changes, and then only the extent and geometry lines (the ddb.uuid.* lines
+    VirtualBox added are kept)."""
+    sectors = os.path.getsize(image) // 512
     cylinders = min(sectors // (16 * 63), 16383)
-    extent = f'RW {sectors} FLAT "{os.path.basename(IMAGE)}" 0'
-    if os.path.isfile(VMDK):
-        with open(VMDK, encoding="utf-8") as f:
+    extent = f'RW {sectors} FLAT "{os.path.basename(image)}" 0'
+    if os.path.isfile(vmdk):
+        with open(vmdk, encoding="utf-8") as f:
             text = f.read()
         if extent in text:
             return
         text = re.sub(r'^RW \d+ FLAT .*$', extent, text, flags=re.M)
         text = re.sub(r'^ddb\.geometry\.cylinders=.*$', f'ddb.geometry.cylinders="{cylinders}"', text, flags=re.M)
-        with open(VMDK, "w", newline="\n") as f:
+        with open(vmdk, "w", newline="\n") as f:
             f.write(text)
         return
-    with open(VMDK, "w", newline="\n") as f:
+    with open(vmdk, "w", newline="\n") as f:
         f.write(f"""# Disk DescriptorFile
 version=1
 CID=0a11e05e

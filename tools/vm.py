@@ -8,7 +8,8 @@
 
 Each test boots an image headless, reads the serial port (COM1) and checks
 for expected and forbidden text. It prints TEST_OK / TEST_FAILED per test.
-Only machines started by this script are stopped.
+Only machines started by this script are stopped. The normal image boots straight to the shell;
+the tests that check the boot self-tests boot with "selftest" on the command line (SELFTEST).
 """
 import argparse
 import os
@@ -30,8 +31,12 @@ VMDK = build.VMDK
 QEMU_DIRS = [r"C:\Program Files\qemu"]
 VBOX_DIRS = [r"C:\Program Files\Oracle\VirtualBox"]
 VM_NAME = "OpalineOS"
-# Seconds a test may take until the kernel reports it finished. Every boot runs the whole
-# POSIX test (twice) before the shell or a test=... step: 30-40 s in QEMU and close to
+# The command-line word that makes the kernel run its boot self-tests (memory, scheduler, user
+# space, files, POSIX) before the shell; a normal boot skips them. Every test below that checks
+# their markers, or boots the way the tests always have, passes it.
+SELFTEST = "selftest"
+# Seconds a test may take until the kernel reports it finished. A boot with SELFTEST runs the
+# whole POSIX test (twice) before the shell or a test=... step: 30-40 s in QEMU and close to
 # 4 minutes in VirtualBox (measured). The limits leave 2.5-4 times that, for a busy host; a
 # test that ends (or panics) returns at once, only a hang waits this long.
 QEMU_TIMEOUT = 120
@@ -40,9 +45,10 @@ VBOX_TIMEOUT = 600
 # (name, emulator, command line or None, text that must appear, text that must not appear)
 BOOT_OK = "TEST_OK boot complete"
 PANIC_END = "The system has stopped."
+SELFTEST_OK = "Boot self-tests passed (OpalineOS "
 
 TESTS = [
-    ("boot", "qemu", None,
+    ("boot", "qemu", SELFTEST,
      ["Hello, OpalineOS!", "Olá, mundo! Ação", "Breakpoint (#BP)", "no-execute on",
       "Memory self-test passed", "TEST_OK E2 memory",
       "Timer: local APIC", "Threads A and B alternating without yielding: ABAB",
@@ -57,46 +63,46 @@ TESTS = [
       "Disk sata0:", "Root file system: EFS3", "persist:", "fstest: all checks passed", "TEST_OK E5 files",
       "posixtest (/apps/posixtest): musl", "posixtest (/apps/posixtest-static): musl",
       "POSIXTEST_OK /apps/posixtest-static", "POSIX self-test passed", "TEST_OK E6 posix",
-      BOOT_OK],
+      SELFTEST_OK, BOOT_OK],
      ["PANIC", "FAILED", "  FAIL ", "unexpected interrupt", "this must not happen"]),
-    ("stack-overflow", "qemu", "test=stackoverflow",
+    ("stack-overflow", "qemu", f"{SELFTEST} test=stackoverflow",
      ["PANIC: Double fault (#DF)", 'Thread: "overflow"', "Cause: kernel stack overflow", PANIC_END],
      [BOOT_OK]),
-    ("thread-fault", "qemu", "test=threadfault",
+    ("thread-fault", "qemu", f"{SELFTEST} test=threadfault",
      ["PANIC: Page fault (#PF)", 'Thread: "faulty"', "CR2=0x0000000000000000", PANIC_END],
      [BOOT_OK]),
-    ("page-fault", "qemu", "test=pagefault",
+    ("page-fault", "qemu", f"{SELFTEST} test=pagefault",
      ["PANIC: Page fault (#PF)", "CR2=0xffffc00000000000", "not-present page on read in kernel mode",
       "Stack trace:", PANIC_END],
      [BOOT_OK]),
-    ("null-pointer", "qemu", "test=null",
+    ("null-pointer", "qemu", f"{SELFTEST} test=null",
      ["PANIC: Page fault (#PF)", "CR2=0x0000000000000000", "not-present page on read", PANIC_END],
      [BOOT_OK]),
-    ("write-protect", "qemu", "test=wp",
+    ("write-protect", "qemu", f"{SELFTEST} test=wp",
      ["PANIC: Page fault (#PF)", "protection violation on write in kernel mode", PANIC_END],
      [BOOT_OK]),
-    ("no-execute", "qemu", "test=nx",
+    ("no-execute", "qemu", f"{SELFTEST} test=nx",
      ["PANIC: Page fault (#PF)", "protection violation on instruction fetch", PANIC_END],
      [BOOT_OK]),
-    ("double-free", "qemu", "test=doublefree",
+    ("double-free", "qemu", f"{SELFTEST} test=doublefree",
      ["PANIC: kfree: double free of", PANIC_END],
      [BOOT_OK]),
-    ("invalid-opcode", "qemu", "test=ud",
+    ("invalid-opcode", "qemu", f"{SELFTEST} test=ud",
      ["PANIC: Invalid opcode (#UD)", PANIC_END],
      [BOOT_OK]),
-    ("divide-error", "qemu", "test=divide",
+    ("divide-error", "qemu", f"{SELFTEST} test=divide",
      ["PANIC: Divide error (#DE)", PANIC_END],
      [BOOT_OK]),
     # SE4: one key typed at the start of a long line costs about one write of what it redraws
-    ("tty-echo", "qemu", "test=tty",
+    ("tty-echo", "qemu", f"{SELFTEST} test=tty",
      ["tty: a key at the start of a 1006-byte line", BOOT_OK],
      ["FAILED", "PANIC"]),
-    ("boot", "vbox", None,
+    ("boot", "vbox", SELFTEST,
      ["Hello, OpalineOS!", "Olá, mundo! Ação", "Memory self-test passed", "TEST_OK E2 memory",
       "Threads A and B alternating without yielding: ABAB", "Scheduler self-test passed",
       "TEST_OK E3 scheduler", "usertest: all checks passed", "User-space self-test passed",
       "TEST_OK E4 userspace", "Disk sata0:", "fstest: all checks passed", "TEST_OK E5 files",
-      "POSIXTEST_OK /apps/posixtest-static", "POSIX self-test passed", "TEST_OK E6 posix", BOOT_OK,
+      "POSIXTEST_OK /apps/posixtest-static", "POSIX self-test passed", "TEST_OK E6 posix", SELFTEST_OK, BOOT_OK,
       "ACPI: power off via PM1a control port", "Shutting down..."],
      ["PANIC", "FAILED", "  FAIL ", "unexpected interrupt", "this must not happen", "the VM did not power off"]),
 ]
@@ -453,11 +459,12 @@ def shell_test():
 
 
 def persistence_test():
-    """Boots the same disk twice: the second boot must see what the first wrote. The disk is
+    """Boots the same disk twice: the second boot must see what the first wrote (/apps/fstest,
+    one of the SELFTEST boot self-tests, counts the boots in /home/persist.txt). The disk is
     also read on the host (tools/efs3.py) and checked for consistency after each boot."""
     import efs3
     path = os.path.join(BUILD, "persist.img")
-    build.make_image(path)   # a fresh disk
+    build.make_image(path, SELFTEST)   # a fresh disk
     problems, log = [], ""
     for boot, expect in ((1, "persist: first boot of this disk"), (2, "persist: found from a previous boot (boot 1)")):
         s = QemuSession(path, log_name="serial-persist.log")
@@ -482,7 +489,8 @@ def persistence_test():
 def powercut_test():
     """Stage SE2: the disk loses power in the middle of a file system workload (the kernel drops every
     block write after the N-th: "test=powercut:N"); the next normal boot must repair it from the EFS3
-    journal, and the host's fsck must then find nothing wrong. N runs over the whole workload."""
+    journal, and the host's fsck must then find nothing wrong. N runs over the whole workload.
+    Both boots also run the SELFTEST boot self-tests, so /apps/fstest works on the repaired disk."""
     import re
     import efs3
     path = os.path.join(BUILD, "powercut.img")
@@ -500,12 +508,12 @@ def powercut_test():
 
     def cut_and_repair(n):
         cmd = f"test=powercut:{n}"
-        build.make_image(path, cmd)
+        build.make_image(path, f"{SELFTEST} {cmd}")
         text1 = boot(path)
         texts.append(text1)
         if POWERCUT_OK not in text1:
             return False, [f"cut after {n} writes: the workload did not reach its end"], text1
-        with open(path, "r+b") as f:   # the second boot is a normal one: blank out the command line
+        with open(path, "r+b") as f:   # the second boot has no power cut: blank out that word
             data = f.read()
             at = data.find(cmd.encode())
             if at < 0:
@@ -520,7 +528,7 @@ def powercut_test():
         return "journal replayed" in text2, [f"cut after {n} writes: fsck: {e}" for e in errors[:4]], text2
 
     # first the whole workload, to learn how many writes it makes
-    build.make_image(path, "test=powercut:0")
+    build.make_image(path, f"{SELFTEST} test=powercut:0")
     text = boot(path)
     m = re.search(r"POWERCUT workload finished: (\d+) writes", text)
     if not m:
@@ -663,7 +671,7 @@ def cpython_session(i, image, mods, ignores, rows, problems, texts):
     s = QemuSession(image, log_name=f"serial-cpython-{i}.log", port=monitor_port() + i,
                     vars_name=f"ovmf-vars-cpython-{i}.fd")
     try:
-        if not s.wait_for("opaline:/home$ ", timeout=600):   # the boot self-tests are slow with several machines
+        if not s.wait_for("opaline:/home$ ", timeout=600):   # generous: several machines boot at once
             problems.append(f"vm{i}: the shell prompt never appeared")
             return
         mark = len(s.text())
@@ -789,11 +797,46 @@ def vbox_running():
     return False
 
 
-def vbox_prepare(serial_log):
+# The VirtualBox test boots its own disk, with a command line (build/opaline.img has none and
+# must boot fast); the VM gets build/opaline.vmdk back afterwards.
+VBOX_TEST_IMAGE = os.path.join(BUILD, "vbox-test.img")
+VBOX_TEST_VMDK = os.path.join(BUILD, "vbox-test.vmdk")
+
+
+def vbox_exists():
+    return f'"{VM_NAME}"' in vbox("list", "vms")
+
+
+def vbox_attach(vmdk):
+    """Puts `vmdk` on the VM's SATA port 0 (the VM must be off). VirtualBox may hold the VM's
+    session lock for a few seconds after a power-off, so a refusal is retried."""
+    exe = find("VBoxManage", VBOX_DIRS)
+    cmd = [exe, "storageattach", VM_NAME, "--storagectl", "SATA", "--port", "0", "--device", "0",
+           "--type", "hdd", "--medium", vmdk]
+    for _ in range(15):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            return
+        time.sleep(1)
+    sys.exit(f"ERROR: VBoxManage storageattach {vmdk}\n{result.stderr.strip()}")
+
+
+def vbox_drop_test_disk():
+    """Gives the VM its normal disk back, unregisters the test disk and deletes its files."""
+    if vbox_exists():
+        vbox_attach(VMDK)
+    if os.path.isfile(VBOX_TEST_VMDK):
+        vbox("closemedium", "disk", VBOX_TEST_VMDK, check=False)
+    for path in (VBOX_TEST_VMDK, VBOX_TEST_IMAGE, os.path.splitext(VBOX_TEST_IMAGE)[0] + ".cmdline.txt"):
+        if os.path.isfile(path):
+            os.remove(path)
+
+
+def vbox_prepare(serial_log, vmdk=VMDK):
     need_image()
     if not os.path.isfile(VMDK):
         sys.exit("ERROR: build/opaline.vmdk not found. Run: python tools/build.py")
-    if f'"{VM_NAME}"' not in vbox("list", "vms"):
+    if not vbox_exists():
         print(f"Creating VirtualBox VM '{VM_NAME}'...")
         vbox("createvm", "--name", VM_NAME, "--ostype", "Other_64", "--register")
         vbox("modifyvm", VM_NAME, "--firmware", "efi", "--memory", "512", "--cpus", "1",
@@ -801,8 +844,7 @@ def vbox_prepare(serial_log):
              "--nic1", "none", "--boot1", "disk", "--boot2", "none", "--boot3", "none", "--boot4", "none")
         vbox("storagectl", VM_NAME, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci",
              "--portcount", "1")
-        vbox("storageattach", VM_NAME, "--storagectl", "SATA", "--port", "0", "--device", "0",
-             "--type", "hdd", "--medium", VMDK)
+    vbox_attach(vmdk)
     vbox("modifyvm", VM_NAME, "--uart1", "0x3F8", "4", "--uart-mode1", "file", serial_log,
          "--rtc-use-utc", "on")   # the RTC holds UTC, as the kernel expects
 
@@ -821,15 +863,22 @@ def vbox_run(cmdline):
 
 
 def vbox_test(cmdline):
-    assert cmdline is None, "VirtualBox tests use the normal image"
+    """Boots the VM headless from its own disk (VBOX_TEST_IMAGE with `cmdline`; the normal disk if
+    None), waits for the end of the boot, then types "exit" and expects the VM to power off."""
     log = os.path.join(BUILD, "serial-vbox.log")
     if vbox_running():
         sys.exit(f"ERROR: the '{VM_NAME}' VM is already running. Close it and run the test again.")
-    vbox_prepare(log)
-    if os.path.isfile(log):
-        os.remove(log)
-    vbox("startvm", VM_NAME, "--type", "headless")
+    vmdk = VMDK
+    if cmdline is not None:
+        vbox_drop_test_disk()   # left over from an interrupted run
+        build.make_image(VBOX_TEST_IMAGE, cmdline)
+        build.write_vmdk(VBOX_TEST_IMAGE, VBOX_TEST_VMDK)
+        vmdk = VBOX_TEST_VMDK
     try:
+        vbox_prepare(log, vmdk)
+        if os.path.isfile(log):
+            os.remove(log)
+        vbox("startvm", VM_NAME, "--type", "headless")
         text = wait_for_done(log, vbox_running, VBOX_TIMEOUT)
         if BOOT_OK not in text:
             return text, log
@@ -849,6 +898,8 @@ def vbox_test(cmdline):
     finally:
         if vbox_running():
             vbox("controlvm", VM_NAME, "poweroff", check=False)
+        if vmdk != VMDK:
+            vbox_drop_test_disk()
 
 
 # ---- main ---------------------------------------------------------------

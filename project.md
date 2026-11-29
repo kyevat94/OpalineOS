@@ -507,7 +507,7 @@ OpalineOS/
 | `python tools/build.py` | compila o bootloader (`build/BOOTX64.EFI`) e gera a imagem `build/opaline.img` (128 MiB, GPT + ESP FAT32 de 64 MiB); `--clean` recomeça do zero |
 | `python tools/vm.py run [--cmdline "..."]` | abre o QEMU (q35, OVMF) com a imagem; `--cmdline` cria uma variante com `CMDLINE.TXT` |
 | `python tools/vm.py run vbox` | abre a VM **OpalineOS** no VirtualBox (criada na primeira vez: EFI, 512 MB, SATA, COM1 em arquivo) |
-| `python tools/vm.py test` | roda a lista `TESTS` de `tools/vm.py`: cada caso boota sem janela (QEMU ou VirtualBox), lê a COM1 e confere textos esperados e proibidos. Saída `TEST_OK`/`TEST_FAILED` por caso e código ≠ 0 se algum falhar |
+| `python tools/vm.py test` | roda a lista `TESTS` de `tools/vm.py`: cada caso boota sem janela (QEMU ou VirtualBox), lê a COM1 e confere textos esperados e proibidos. Saída `TEST_OK`/`TEST_FAILED` por caso e código ≠ 0 se algum falhar. Os casos que dependem dos autotestes de boot passam `selftest` na linha de comando (ver 10.1.13) |
 | `python tools/vm.py screenshot OUT.png [--cmdline "..."]` | screenshot do QEMU quando o kernel termina ou entra em pânico |
 | `python tools/gen_font.py FONTE.ttf` | regenera `assets/fonts/console.fnt` (precisa de Pillow e fontTools; o arquivo gerado é versionado) |
 | `python tools/mkimage.py IMG --verify` | relê uma imagem e confere GPT (CRCs, cópia de reserva) e FAT32 |
@@ -566,7 +566,7 @@ OpalineOS/
   vieram do `kmalloc`.
 - **Ainda não é seguro para várias threads**: não há preempção nem outros núcleos até a E3, que
   adiciona travas (*locks*).
-- **Autoteste de memória** (`kernel/mm/selftest.c`, roda em todo boot): 512 páginas com padrão
+- **Autoteste de memória** (`kernel/mm/selftest.c`, roda em todo boot com `selftest` — ver 10.1.13): 512 páginas com padrão
   verificado, uma sequência de 64 páginas contíguas, mapear/desmapear e traduzir endereços, e 40 mil
   operações aleatórias de `kmalloc`/`kfree` (de 1 byte a 64 KiB) conferindo o conteúdo de cada bloco.
   No fim, nada pode ter vazado.
@@ -597,7 +597,7 @@ OpalineOS/
 - **Travas**: `spinlock_t` com `spin_lock`/`spin_unlock`, que também desligam as interrupções.
   Protegem o alocador de páginas, o heap, as tabelas de páginas e o console (`kprintf` inteiro, para
   linhas de threads diferentes não se misturarem). Durante um pânico a trava do console é ignorada.
-- **Autoteste do escalonador** (todo boot): duas threads que **nunca cedem a vez** precisam alternar
+- **Autoteste do escalonador** (todo boot com `selftest`): duas threads que **nunca cedem a vez** precisam alternar
   (só o timer pode trocá-las: ~30 alternâncias em 300 ms); `thread_sleep_ms(50)` precisa levar 50-80 ms;
   32 threads somam 32.000 num contador com trava; o código de saída chega ao `thread_join`; no fim,
   nenhuma página pode ter vazado. Verificado que o teste **falha** se a preempção for desligada.
@@ -630,7 +630,7 @@ OpalineOS/
   uma biblioteca mínima (`user/lib`: `_start`, `printf`, `write`, `sleep_ms`... **LGPL-3.0-or-later**),
   que a musl substitui na E6. Sem sistema de arquivos ainda, os ELFs vão **embutidos no kernel**
   (`build/gen/user_programs.asm`, gerado pelo `build.py`).
-- **Autoteste de usuário** (todo boot): `usertest` confere as syscalls a partir do ring 3 (resultados,
+- **Autoteste de usuário** (todo boot com `selftest`): `usertest` confere as syscalls a partir do ring 3 (resultados,
   `-ENOSYS`, `-EFAULT` para ponteiro do kernel e endereço não mapeado, `-EBADF`, `-EINVAL`, sleep,
   estado SSE preservado); dois `hello` rodam ao mesmo tempo; `crashnull`, `crashpriv` e `crashkernel`
   são encerrados e o kernel continua; no fim, nenhuma página vazou. Verificado que o teste **falha**
@@ -682,7 +682,7 @@ OpalineOS/
   `pwd`, `help`, `exit`, redirecionamento `>`/`>>`, aspas; o resto roda programas de `/apps` e
   `/system/bin`. O kernel inicia o shell no fim do boot e o reinicia se ele sair.
 - **Testes da E5**:
-  - `fstest` (todo boot, do ring 3): arquivo com acento criado no build, nomes NFD achando o arquivo
+  - `fstest` (todo boot com `selftest`, do ring 3): arquivo com acento criado no build, nomes NFD achando o arquivo
     NFC, arquivo de 300 KiB (blocos indiretos), `lseek`, `ftruncate`, `O_APPEND`, `rename`, erros
     (`ENOENT`, `EEXIST`, `ENOTEMPTY`, `EISDIR`, `ENOTDIR`, `ESPIPE`, `EPIPE`, `EBADF`), `/dev/null`,
     `/dev/zero`, pipes, `dup2` desviando o stdout para arquivo, `spawn` + `wait4` (inclusive filho que
@@ -774,7 +774,7 @@ OpalineOS/
 - **Ambiente padrão** dos programas iniciados pelo kernel: `HOME=/home`, `PATH=/apps:/system/bin`,
   `LANG=C.UTF-8`. Aleatoriedade (`AT_RANDOM`, `getrandom`): RDRAND quando existe, misturado ao TSC.
 - **Testes da E6**: `tests/posix/posixtest.c`, programa C comum, compilado duas vezes —
-  `/apps/posixtest` (dinâmico, pelo `ld.so`) e `/apps/posixtest-static` — e executado em todo boot
+  `/apps/posixtest` (dinâmico, pelo `ld.so`) e `/apps/posixtest-static` — e executado em todo boot com `selftest`
   (63 verificações cada): arquivos e diretórios com stdio, `malloc` (2000 blocos + 8 MiB),
   `mmap`/`mprotect`/`munmap` com `SIGSEGV` capturado por `siglongjmp`, mapeamento de arquivo, sinais
   (bloqueio, pendentes, `SA_SIGINFO`), `fork` + pipe, 200 KB entre processos, `execve` com argumentos e
@@ -933,8 +933,8 @@ OpalineOS/
     - 20 arquivos criados e 10 apagados, remover diretório;
     - um arquivo apagado enquanto aberto.
   - Depois de N escritas no disco, as próximas são descartadas em silêncio ("o disco perdeu energia")
-    e a máquina para sem *flush*. O `vm.py` então apaga o parâmetro da imagem, dá um boot normal e roda
-    o fsck do host.
+    e a máquina para sem *flush*. O `vm.py` então apaga o parâmetro da imagem, dá um boot sem o corte
+    (os dois boots têm `selftest`, então o `fstest` roda no disco reparado) e roda o fsck do host.
   - A primeira rodada mede o total de escritas da carga (1178); depois corta em 10 pontos espalhados
     por ela.
   - Resultado: fsck limpo em todos os pontos, o journal foi reaplicado em 5 deles e o órfão foi
@@ -1099,6 +1099,32 @@ OpalineOS/
   compartilhar, coleta de sockets passados por `SCM_RIGHTS` em ciclo, `nice` ignorado pelo
   escalonador, `/proc`, pipes (`|`) e redirecionamento de entrada no shell, `timer_create`. Relatório
   completo: [`reports/e7-cpython.md`](reports/e7-cpython.md).
+
+### 10.1.13 Boot rápido e autotestes sob demanda (depois da E7)
+
+- **Boot normal** (sem `CMDLINE.TXT`, como `build/opaline.img`, `vm.py run` e `vm.py run vbox`): o
+  kernel **não roda os autotestes** e vai direto ao shell, em ~4 s no QEMU (antes ~51 s, quase todo
+  gasto nos dois `posixtest`). A tela mostra só o cabeçalho (`OpalineOS 0.7.0-e7`, firmware), a linha
+  `Memory: ...`, as linhas do ACPI, do relógio, do disco e do sistema de arquivos, e termina em
+  `OpalineOS 0.7.0-e7 ready.` (de `OPALINE_VERSION`).
+- **Com a palavra `selftest`** na linha de comando, o boot é o de antes: as linhas informativas
+  (`Hello, OpalineOS!`, a linha UTF-8, tela, kernel, RSDP, linha de comando, GDT/páginas, timer,
+  syscalls), o `int3` (`Breakpoint (#BP)`), `mm_selftest`, `sched_selftest`, `user_selftest`
+  (`usertest` e os `crash*`), `/apps/fstest` e `posix_selftest`, cada um com seu marcador
+  `TEST_OK E2 memory` … `TEST_OK E6 posix`; qualquer falha é pânico. A última linha passa a ser
+  `Boot self-tests passed (OpalineOS 0.7.0-e7).`. Para ver: `python tools/vm.py run --cmdline selftest`.
+- **Nos dois modos**: o mapa de memória detalhado vai para a serial (ajuda a depurar) e o marcador
+  `TEST_OK boot complete`, que o `vm.py` espera, é impresso. As palavras `test=...` funcionam com ou
+  sem `selftest`.
+- **Quem passa `selftest`** (`SELFTEST` em `tools/vm.py`): os dois testes de boot (QEMU e VirtualBox),
+  as 9 exceções, `tty-echo`, `persistence` (o contador `/home/persist.txt` é do `fstest`) e os dois
+  boots de cada ponto do `powercut`. Os testes `shell`, `python`, `repl` e `cpython` só precisam do
+  shell e bootam sem ela (ficam mais rápidos).
+- **VirtualBox**: o teste não toca `build/opaline.img`; grava um disco próprio com `selftest`
+  (`build/vbox-test.img` + `vbox-test.vmdk`), troca o disco da VM só durante o teste e, no fim,
+  devolve `opaline.vmdk`, desregistra o disco de teste e apaga os arquivos.
+- **Gate negativo**: com o `vm.py` sem `selftest`, o teste de boot do QEMU falha com 30 marcadores
+  ausentes.
 
 ### 10.2 Geral
 

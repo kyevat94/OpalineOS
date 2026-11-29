@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-29 | E7 fast boot | A normal boot skips the self-tests and reaches the shell in about 4 s in QEMU (was about 51 s); `selftest` on the command line runs them, and `vm.py` passes it in every test that needs them; full suite green (18 tests) | (this commit) | no |
 | 2026-11-28 | E7 | The boot ends with "OpalineOS 0.7.0-e7 ready." (from `OPALINE_VERSION`) instead of the fixed "Stage E6 complete." | (this commit) | no |
 | 2026-11-28 | Review | Opus verification of the full code review: eight Opus 5.5 reviewers re-checked all 134 Haiku findings (75 confirmed, 30 partly, 23 not bugs, 3 fixed since, 3 unverifiable) and found 15 more; verified priorities in `reports/code-review-2026-11-28.md` (no code changed) | `5849c7f` | 2026-11-28 |
 | 2026-11-28 | E7 ✅ | Closing: full suite green (18 tests, VirtualBox included), docs, README with the REPL, kernel 0.7.0-e7, `test_tarfile` budget 600 s | `c2652f8` | 2026-11-28 |
@@ -265,6 +266,29 @@ autoconf/make/WSL) and the standard library as `.py` + `.pyc` files in `/system/
   ignores page protection (`CLONE_CHILD_SETTID` can change a read-only file), file descriptors used
   without a reference while a call sleeps, and `ftruncate` past EFS3's 4 GiB limit.
 - No code changed; the fixes are for a later stage.
+
+## Fast boot — 2026-11-29
+
+Report: [`reports/e7-fast-boot.md`](reports/e7-fast-boot.md). The first fix sub-stage after the code
+review, chosen by the project owner.
+
+- Every boot used to run the kernel self-tests (memory, scheduler, `usertest` and the crash programs,
+  `/apps/fstest`, `posixtest` dynamic and static), so opening the OS in VirtualBox meant waiting
+  through them. Now they run only with the word `selftest` on the boot command line
+  (`\OPALINE\CMDLINE.TXT`). A normal boot (`build/opaline.img`, `vm.py run`, `vm.py run vbox`) reaches
+  the shell prompt in about 4 s in QEMU, against about 51 s before (measured twice each).
+- A normal boot shows a short screen: the header, the memory line, ACPI, clock, disk and root file
+  system, then `OpalineOS 0.7.0-e7 ready.`. With `selftest`, the boot is the old one: every
+  informational line (`Hello, OpalineOS!`, the UTF-8 line, screen, kernel, RSDP, command line, GDT,
+  timer, system calls), the `int3` check and all the self-test markers, ending in
+  `Boot self-tests passed (OpalineOS 0.7.0-e7).`. The memory map still goes to the serial log, and
+  `TEST_OK boot complete` is printed in both modes.
+- `tools/vm.py` passes `selftest` (`SELFTEST`) in both boot tests, the 9 exception tests, `tty-echo`,
+  `persistence` and both boots of every `powercut` point. `shell`, `python`, `repl` and `cpython` need
+  only the shell and boot without it. The VirtualBox test boots its own disk (`build/vbox-test.img`),
+  and gives the VM `opaline.vmdk` back at the end.
+- Negative gate: with the `vm.py` change set aside, the QEMU boot test fails with 30 markers missing.
+  Full suite: 18 of 18 `TEST_OK`.
 
 ## Documentation — 2026-11-28
 

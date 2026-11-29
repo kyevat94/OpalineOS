@@ -6,7 +6,10 @@
  * Boot order: console, GDT/TSS/IDT, physical page allocator, the kernel's own
  * page tables, heap, memory self-test.
  *
- * Command line options (\OPALINE\CMDLINE.TXT) used by the automated tests:
+ * A normal boot (no command line) goes straight to the shell. Command line options
+ * (\OPALINE\CMDLINE.TXT, written by tools/vm.py) used by the automated tests:
+ *   selftest         run the boot self-tests (memory, scheduler, user space, files, POSIX) and
+ *                    print the detailed boot information; any failure panics
  *   test=pagefault   read an unmapped kernel address
  *   test=null        read address 0 (the identity map is gone after vmm_init)
  *   test=wp          write to read-only kernel data (.rodata)
@@ -185,23 +188,30 @@ void kmain(struct boot_info *bi) {
     console_set_color(COLOR_SECONDARY);
     kprintf("x86-64 kernel · %s firmware\n\n", bi->firmware_vendor);
 
-    console_set_color(COLOR_TEXT);
-    kprintf("Hello, OpalineOS!\n");
-    kprintf("Olá, mundo! Ação, coração, über, ñandú, Ελληνικά, Русский — € (UTF-8)\n\n");
+    /* the self-tests and the detailed boot information only on request (tools/vm.py's tests) */
+    const bool selftest = has_word(bi->cmdline, "selftest");
+    if (selftest) {
+        console_set_color(COLOR_TEXT);
+        kprintf("Hello, OpalineOS!\n");
+        kprintf("Olá, mundo! Ação, coração, über, ñandú, Ελληνικά, Русский — € (UTF-8)\n\n");
 
-    console_set_color(COLOR_SECONDARY);
-    if (bi->fb.base)
-        kprintf("Screen: %ux%u, %u bytes per row\n", bi->fb.width, bi->fb.height, bi->fb.pitch);
-    else
-        kprintf("Screen: none (serial console only)\n");
-    kprintf("Kernel: %lu KiB at physical %p\n", bi->kernel_size / KiB, (void *)bi->kernel_phys);
-    kprintf("ACPI RSDP: %p\n", (void *)bi->rsdp_phys);
-    kprintf("Command line: \"%s\"\n", bi->cmdline);
-    log_memory_map(bi);
+        console_set_color(COLOR_SECONDARY);
+        if (bi->fb.base)
+            kprintf("Screen: %ux%u, %u bytes per row\n", bi->fb.width, bi->fb.height, bi->fb.pitch);
+        else
+            kprintf("Screen: none (serial console only)\n");
+        kprintf("Kernel: %lu KiB at physical %p\n", bi->kernel_size / KiB, (void *)bi->kernel_phys);
+        kprintf("ACPI RSDP: %p\n", (void *)bi->rsdp_phys);
+        kprintf("Command line: \"%s\"\n", bi->cmdline);
+    } else if (bi->cmdline[0]) {
+        console_set_color(COLOR_SECONDARY);
+        kprintf("Command line: \"%s\"\n", bi->cmdline);
+    }
+    log_memory_map(bi);   /* serial only; kept in every boot as a debugging aid */
 
     gdt_init();
     idt_init();
-    __asm__ volatile("int3");   /* the breakpoint handler must return here */
+    if (selftest) __asm__ volatile("int3");   /* the breakpoint handler must return here */
 
     pmm_init(bi);
     vmm_init(bi);
@@ -211,11 +221,13 @@ void kmain(struct boot_info *bi) {
             ps.free_pages * PAGE_SIZE / MiB, vmm_nx_enabled() ? "on" : "off");
 
     console_set_color(COLOR_TEXT);
-    kprintf("GDT, TSS and IDT loaded.\n");
-    kprintf("Kernel page tables active: text read-only, data no-execute, NULL unmapped.\n");
-    if (!mm_selftest()) panic("memory self-test failed");
-    static const char mm_marker[] = "TEST_OK E2 memory\n";
-    serial_write(mm_marker, sizeof mm_marker - 1);
+    if (selftest) {
+        kprintf("GDT, TSS and IDT loaded.\n");
+        kprintf("Kernel page tables active: text read-only, data no-execute, NULL unmapped.\n");
+        if (!mm_selftest()) panic("memory self-test failed");
+        static const char mm_marker[] = "TEST_OK E2 memory\n";
+        serial_write(mm_marker, sizeof mm_marker - 1);
+    }
 
     /* interrupts and scheduling */
     pic_disable();
@@ -225,13 +237,16 @@ void kmain(struct boot_info *bi) {
     sched_init();
     u64 timer_hz = lapic_timer_start(VECTOR_TIMER, TIMER_HZ);
     cpu_sti();
-    kprintf("Timer: local APIC at %lu MHz, %d interrupts per second, %d ms time slice\n",
-            timer_hz / 1000000, TIMER_HZ, TIME_SLICE_MS);
+    if (selftest)
+        kprintf("Timer: local APIC at %lu MHz, %d interrupts per second, %d ms time slice\n",
+                timer_hz / 1000000, TIMER_HZ, TIME_SLICE_MS);
     console_start_cursor_blink();
-    if (!sched_selftest()) panic("scheduler self-test failed");
+    if (selftest && !sched_selftest()) panic("scheduler self-test failed");
     time_init();   /* the wall clock: the RTC plus the timer from now on */
-    static const char sched_marker[] = "TEST_OK E3 scheduler\n";
-    serial_write(sched_marker, sizeof sched_marker - 1);
+    if (selftest) {
+        static const char sched_marker[] = "TEST_OK E3 scheduler\n";
+        serial_write(sched_marker, sizeof sched_marker - 1);
+    }
 
     /* storage, files and the terminal */
     mount_root_file_system();
@@ -242,25 +257,30 @@ void kmain(struct boot_info *bi) {
 
     /* user mode */
     syscall_init();
-    kprintf("System calls ready (SYSCALL/SYSRET, Linux x86-64 numbering).\n");
-    if (!user_selftest()) panic("user-space self-test failed");
-    static const char user_marker[] = "TEST_OK E4 userspace\n";
-    serial_write(user_marker, sizeof user_marker - 1);
+    if (selftest) {
+        kprintf("System calls ready (SYSCALL/SYSRET, Linux x86-64 numbering).\n");
+        if (!user_selftest()) panic("user-space self-test failed");
+        static const char user_marker[] = "TEST_OK E4 userspace\n";
+        serial_write(user_marker, sizeof user_marker - 1);
 
-    int fs_result = run_program("/apps/fstest");
-    if (fs_result != 0) panic("file system self-test (/apps/fstest) failed (result %d)", fs_result);
-    static const char fs_marker[] = "TEST_OK E5 files\n";
-    serial_write(fs_marker, sizeof fs_marker - 1);
+        int fs_result = run_program("/apps/fstest");
+        if (fs_result != 0) panic("file system self-test (/apps/fstest) failed (result %d)", fs_result);
+        static const char fs_marker[] = "TEST_OK E5 files\n";
+        serial_write(fs_marker, sizeof fs_marker - 1);
 
-    /* C programs on musl: through the dynamic linker, then statically linked */
-    if (!posix_selftest()) panic("POSIX self-test failed");
-    static const char posix_marker[] = "TEST_OK E6 posix\n";
-    serial_write(posix_marker, sizeof posix_marker - 1);
+        /* C programs on musl: through the dynamic linker, then statically linked */
+        if (!posix_selftest()) panic("POSIX self-test failed");
+        static const char posix_marker[] = "TEST_OK E6 posix\n";
+        serial_write(posix_marker, sizeof posix_marker - 1);
+    }
 
     run_self_test(bi->cmdline);
 
     console_set_color(COLOR_SUCCESS);
-    kprintf("OpalineOS %s ready.\n\n", OPALINE_VERSION);
+    if (selftest)
+        kprintf("Boot self-tests passed (OpalineOS %s).\n\n", OPALINE_VERSION);
+    else
+        kprintf("OpalineOS %s ready.\n\n", OPALINE_VERSION);
     console_set_color(COLOR_TEXT);
     static const char marker[] = "TEST_OK boot complete\n";
     serial_write(marker, sizeof marker - 1);

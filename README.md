@@ -14,8 +14,10 @@ system's GUI toolkit.
 > zlib, SQLite and libffi (`ctypes`), complete AF_UNIX sockets, named pipes, `/dev/shm`
 > (`multiprocessing`) and `#!` scripts. **41 modules of CPython's own test suite pass**, with every
 > skipped test listed under its reason in
-> [`tests/python/cpython_tests.txt`](tests/python/cpython_tests.txt). Self-tests for memory,
-> scheduling, user space, files and POSIX (555 checks) run on every boot.
+> [`tests/python/cpython_tests.txt`](tests/python/cpython_tests.txt). A normal boot goes straight to
+> the shell (about 4 s in QEMU); with `selftest` on the boot command line, self-tests for memory,
+> scheduling, user space, files and POSIX (555 checks) run first, and every automated boot test
+> passes it.
 
 ![Python REPL](docs/screenshots/e7-repl.png)
 > The full plan is in [`project.md`](project.md) (in Portuguese) and the toolkit API in
@@ -38,6 +40,7 @@ python tools/vm.py run             # boots in QEMU (window)
 python tools/vm.py run vbox        # boots in VirtualBox (creates the "OpalineOS" VM the first time)
 python tools/vm.py test            # automated tests in QEMU and VirtualBox (boot, exceptions, shell,
                                    # power cut, Python, REPL and the CPython test-suite subset)
+python tools/vm.py run --cmdline selftest         # boot with the self-tests, as the tests do
 python tools/vm.py run --cmdline test=pagefault   # see the panic screen
 python tools/efs3.py tree build/opaline.img        # list the files on the disk image (from the host)
 ```
