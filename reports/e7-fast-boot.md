@@ -1,6 +1,6 @@
 # OpalineOS — fast boot (E7 sub-stage)
 
-As of 2026-11-29 · after E7 · kernel 0.7.0-e7 · status: **done**, committed locally
+As of 2026-11-29 · after E7 · kernel 0.7.0-e7 · status: **done**, pushed to GitHub on 2026-11-29 (`3afa0c0`)
 
 ## Summary
 

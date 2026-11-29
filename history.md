@@ -17,8 +17,8 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
-| 2026-11-29 | E7 fast boot | A normal boot skips the self-tests and reaches the shell in about 4 s in QEMU (was about 51 s); `selftest` on the command line runs them, and `vm.py` passes it in every test that needs them; full suite green (18 tests) | (this commit) | no |
-| 2026-11-28 | E7 | The boot ends with "OpalineOS 0.7.0-e7 ready." (from `OPALINE_VERSION`) instead of the fixed "Stage E6 complete." | (this commit) | no |
+| 2026-11-29 | E7 fast boot | A normal boot skips the self-tests and reaches the shell in about 4 s in QEMU (was about 51 s); `selftest` on the command line runs them, and `vm.py` passes it in every test that needs them; full suite green (18 tests) | `3afa0c0` | 2026-11-29 |
+| 2026-11-28 | E7 | The boot ends with "OpalineOS 0.7.0-e7 ready." (from `OPALINE_VERSION`) instead of the fixed "Stage E6 complete." | `ac88cf7` | 2026-11-29 |
 | 2026-11-28 | Review | Opus verification of the full code review: eight Opus 5.5 reviewers re-checked all 134 Haiku findings (75 confirmed, 30 partly, 23 not bugs, 3 fixed since, 3 unverifiable) and found 15 more; verified priorities in `reports/code-review-2026-11-28.md` (no code changed) | `5849c7f` | 2026-11-28 |
 | 2026-11-28 | E7 ✅ | Closing: full suite green (18 tests, VirtualBox included), docs, README with the REPL, kernel 0.7.0-e7, `test_tarfile` budget 600 s | `c2652f8` | 2026-11-28 |
 | 2026-11-28 | E7.5 | Private file mappings share the page cache: Python starts in 0.22 s instead of 1.26 s | `39076a4`, `8e389ce`, `ff6aa7d` → `0321131` | 2026-11-28 |
