@@ -1123,8 +1123,10 @@ OpalineOS/
 - **VirtualBox**: o teste não toca `build/opaline.img`; grava um disco próprio com `selftest`
   (`build/vbox-test.img` + `vbox-test.vmdk`), troca o disco da VM só durante o teste e, no fim,
   devolve `opaline.vmdk`, desregistra o disco de teste e apaga os arquivos.
-- **Gate negativo**: com o `vm.py` sem `selftest`, o teste de boot do QEMU falha com 30 marcadores
-  ausentes.
+- **Gates negativos**: com o `vm.py` sem `selftest`, o teste de boot do QEMU falha com 30 marcadores
+  ausentes; com o kernel rodando sempre os autotestes, o `qemu/fast-boot` falha (a imagem normal
+  não pode imprimir nada dos autotestes). O `fast-boot` roda também no VirtualBox; lá o gate
+  negativo não foi executado.
 
 ### 10.2 Geral
 

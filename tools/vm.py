@@ -47,7 +47,16 @@ BOOT_OK = "TEST_OK boot complete"
 PANIC_END = "The system has stopped."
 SELFTEST_OK = "Boot self-tests passed (OpalineOS "
 
+# What a boot without SELFTEST must not do: run the self-tests or print their information.
+FAST_BOOT_FORBID = ["PANIC", "FAILED", "Hello, OpalineOS!", "Breakpoint (#BP)", "self-test passed",
+                    "TEST_OK E", "usertest", "fstest", "posixtest", "crashed:", SELFTEST_OK]
+
 TESTS = [
+    # the normal image (build/opaline.img, no command line) goes straight to the shell
+    ("fast-boot", "qemu", None, ["Root file system: EFS3", " ready.", BOOT_OK], FAST_BOOT_FORBID),
+    ("fast-boot", "vbox", None,
+     ["Root file system: EFS3", " ready.", BOOT_OK, "opaline:/home$ ", "Shutting down..."],
+     FAST_BOOT_FORBID + ["the VM did not power off"]),
     ("boot", "qemu", SELFTEST,
      ["Hello, OpalineOS!", "Olá, mundo! Ação", "Breakpoint (#BP)", "no-execute on",
       "Memory self-test passed", "TEST_OK E2 memory",

@@ -48,7 +48,14 @@ a fresh copy of the image.
 
 ## Verification
 
-- Fresh build (`python tools/build.py`).
+- **Correction (2026-11-29, after the push).** The first version of this report said "fresh build", but
+  the build was incremental. It also had no test for the kernel side (a kernel that ran the
+  self-tests on every boot would have passed all 18 tests), and the normal boot had not been tried
+  in VirtualBox. All three were done during E7.6: see [`e7.6-sigreturn.md`](e7.6-sigreturn.md).
+- **Tests `fast-boot`** (QEMU and VirtualBox, added with the correction): the normal image must reach
+  the shell without any self-test output. Negative gate: with `selftest` forced on in `kernel/main.c`,
+  `qemu/fast-boot` fails (1 text missing, 9 unexpected).
+- Incremental build (`python tools/build.py`).
 - A normal QEMU boot reaches the prompt without running `posixtest` (the serial log has no
   `posixtest (/apps/posixtest)` line and no `TEST_OK E2`…`E6` markers).
 - **Negative gate**: with the `vm.py` change set aside (`git apply -R` of its diff against `HEAD`), the
