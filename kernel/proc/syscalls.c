@@ -8,6 +8,12 @@
  * Every user pointer is checked against the calling process's memory areas
  * before the kernel touches it (-EFAULT otherwise); the check also brings the
  * pages in, so the kernel can then read and write them directly.
+ *
+ * Another thread of the process may close a descriptor or change the current
+ * directory at any moment (system calls sleep, and are preempted), so a call
+ * uses only referenced files and directories (stage E7.8): get_file, get_sock,
+ * at_dir and process_cwd give a reference, which FILE_REF and VNODE_REF
+ * variables drop on every way out of their block.
  */
 #include <opaline/arch/cpu.h>
 #include <opaline/arch/idt.h>
@@ -114,51 +120,106 @@ static void path_buf_free(char **p) { kfree(*p); }
 
 /* ---- file descriptors ----------------------------------------------------------- */
 
+/* A variable that drops its reference when it goes out of scope (NULL: none). */
+static void file_drop(struct file **f) { file_put(*f); }
+static void vnode_drop(struct vnode **v) { vnode_put(*v); }
+#define FILE_REF __attribute__((cleanup(file_drop))) struct file
+#define VNODE_REF __attribute__((cleanup(vnode_drop))) struct vnode
+
+/* The open file of fd, referenced (NULL: none). */
 static struct file *get_file(u64 fd) {
-    return fd < PROCESS_MAX_FDS ? self()->fds[fd] : NULL;
+    if (fd >= PROCESS_MAX_FDS) return NULL;
+    struct process *p = self();
+    u64 fl = spin_lock(&p->files_lock);
+    struct file *f = p->fds[fd];
+    if (f) file_ref(f);
+    spin_unlock(&p->files_lock, fl);
+    return f;
+}
+
+/* Puts the n files (1 or 2) in the lowest free descriptors from min_fd on, which take over the
+   references: all of them or (-EMFILE, the references stay with the caller) none. */
+static int install_files(struct file *const *f, int n, int min_fd, bool cloexec, int *fds) {
+    struct process *p = self();
+    int found = 0;
+    u64 fl = spin_lock(&p->files_lock);
+    for (int i = min_fd; i < PROCESS_MAX_FDS && found < n; i++)
+        if (!p->fds[i]) fds[found++] = i;
+    for (int k = 0; k < n && found == n; k++) {
+        p->fds[fds[k]] = f[k];
+        p->fd_flags[fds[k]] = cloexec ? FD_CLOEXEC : 0;
+    }
+    spin_unlock(&p->files_lock, fl);
+    return found == n ? 0 : -EMFILE;
 }
 
 static int install(struct file *f, int min_fd, bool cloexec) {
-    struct process *p = self();
-    for (int i = min_fd; i < PROCESS_MAX_FDS; i++)
-        if (!p->fds[i]) {
-            p->fds[i] = f;
-            p->fd_flags[i] = cloexec ? FD_CLOEXEC : 0;
-            return i;
-        }
-    return -EMFILE;
+    int fd;
+    int r = install_files(&f, 1, min_fd, cloexec, &fd);
+    return r < 0 ? r : fd;
 }
 
-/* The directory a *at() call starts from: the current one, or an open directory. */
+/* Both ends of a new pipe or socket pair; on failure both are closed. */
+static i64 install_pair(struct file *a, struct file *b, bool cloexec, u64 fds_addr) {
+    struct file *f[2] = {a, b};
+    int fds[2];
+    int r = install_files(f, 2, 0, cloexec, fds);
+    if (r < 0) {
+        file_put(a);
+        file_put(b);
+        return r;
+    }
+    ((int *)fds_addr)[0] = fds[0];
+    ((int *)fds_addr)[1] = fds[1];
+    return 0;
+}
+
+/* The file that was in fd, now free or holding f: its reference goes to the caller. */
+static struct file *replace_file(u64 fd, struct file *f, bool cloexec) {
+    struct process *p = self();
+    u64 fl = spin_lock(&p->files_lock);
+    struct file *old = p->fds[fd];
+    p->fds[fd] = f;
+    p->fd_flags[fd] = cloexec ? FD_CLOEXEC : 0;
+    spin_unlock(&p->files_lock, fl);
+    return old;
+}
+
+/* The directory a *at() call starts from, referenced: the current one, or an open directory. */
 static int at_dir(i64 dirfd, struct vnode **out) {
     if (dirfd == AT_FDCWD) {
-        *out = self()->cwd;
+        *out = process_cwd(self());
         return 0;
     }
-    struct file *f = get_file((u64)dirfd);
+    FILE_REF *f = get_file((u64)dirfd);
     if (!f) return -EBADF;
     if (f->vn->type != VN_DIR) return -ENOTDIR;
+    vnode_ref(f->vn);
     *out = f->vn;
     return 0;
 }
 
-static i64 sys_read(u64 fd, u64 buf, u64 len) {
-    struct file *f = get_file(fd);
-    if (!f) return -EBADF;
+static i64 do_read(struct file *f, u64 buf, u64 len) {
     if (!user_ok(buf, len, true)) return -EFAULT;
     return file_read(f, (void *)buf, len);
 }
 
-static i64 sys_write(u64 fd, u64 buf, u64 len) {
-    struct file *f = get_file(fd);
-    if (!f) return -EBADF;
+static i64 do_write(struct file *f, u64 buf, u64 len) {
     if (!user_ok(buf, len, false)) return -EFAULT;
     return file_write(f, (const void *)buf, len);
 }
 
-static i64 sys_pread(u64 fd, u64 buf, u64 len, i64 off, bool write) {
-    struct file *f = get_file(fd);
-    if (!f) return -EBADF;
+static i64 sys_read(u64 fd, u64 buf, u64 len) {
+    FILE_REF *f = get_file(fd);
+    return f ? do_read(f, buf, len) : -EBADF;
+}
+
+static i64 sys_write(u64 fd, u64 buf, u64 len) {
+    FILE_REF *f = get_file(fd);
+    return f ? do_write(f, buf, len) : -EBADF;
+}
+
+static i64 do_pread(struct file *f, u64 buf, u64 len, i64 off, bool write) {
     if (off < 0) return -EINVAL;
     if (f->vn->type != VN_FILE) return -ESPIPE;
     if (!user_ok(buf, len, !write)) return -EFAULT;
@@ -168,19 +229,30 @@ static i64 sys_pread(u64 fd, u64 buf, u64 len, i64 off, bool write) {
     return vnode_read_at(f->vn, (u64)off, (void *)buf, len);
 }
 
-static i64 sys_rwv(u64 fd, u64 iov_addr, u64 count, bool write) {
+static i64 sys_pread(u64 fd, u64 buf, u64 len, i64 off, bool write) {
+    FILE_REF *f = get_file(fd);
+    return f ? do_pread(f, buf, len, off, write) : -EBADF;
+}
+
+/* The whole vector goes to one file, even if another thread closes its descriptor meanwhile. */
+static i64 do_rwv(struct file *f, u64 iov_addr, u64 count, bool write) {
     if (count > 1024) return -EINVAL;
     if (!user_ok(iov_addr, count * sizeof(struct iovec), false)) return -EFAULT;
     const struct iovec *iov = (const struct iovec *)iov_addr;
     i64 total = 0;
     for (u64 i = 0; i < count; i++) {
         if (!iov[i].len) continue;
-        i64 r = write ? sys_write(fd, iov[i].base, iov[i].len) : sys_read(fd, iov[i].base, iov[i].len);
+        i64 r = write ? do_write(f, iov[i].base, iov[i].len) : do_read(f, iov[i].base, iov[i].len);
         if (r < 0) return total ? total : r;
         total += r;
         if ((u64)r < iov[i].len) break;   /* short read/write */
     }
     return total;
+}
+
+static i64 sys_rwv(u64 fd, u64 iov_addr, u64 count, bool write) {
+    FILE_REF *f = get_file(fd);
+    return f ? do_rwv(f, iov_addr, count, write) : -EBADF;
 }
 
 /* preadv/pwritev and preadv2/pwritev2: vectors at an offset; for the v2 calls offset -1 means the
@@ -193,14 +265,14 @@ static i64 sys_rwv(u64 fd, u64 iov_addr, u64 count, bool write) {
 #define RWF_APPEND 0x10
 #define RWF_NOAPPEND 0x20
 
-static i64 sys_fsync(u64 fd);
+static i64 do_fsync(struct file *f);
 
 static i64 sys_prwv(u64 fd, u64 iov_addr, u64 count, i64 off, u64 flags, bool write) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (flags & ~(u64)(RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_APPEND | RWF_NOAPPEND)) return -EOPNOTSUPP;
     if (off < -1) return -EINVAL;
-    if (off == -1 && f->vn->type != VN_FILE) return sys_rwv(fd, iov_addr, count, write);   /* pipes, sockets... */
+    if (off == -1 && f->vn->type != VN_FILE) return do_rwv(f, iov_addr, count, write);   /* pipes, sockets... */
     u32 mode = f->flags & O_ACCMODE;
     if (write ? mode == O_RDONLY : mode == O_WRONLY) return -EBADF;
     if (f->vn->type != VN_FILE) return -ESPIPE;
@@ -217,7 +289,7 @@ static i64 sys_prwv(u64 fd, u64 iov_addr, u64 count, i64 off, u64 flags, bool wr
     i64 total = 0;
     for (u64 i = 0; i < count; i++) {
         if (!iov[i].len) continue;
-        i64 r = sys_pread(fd, iov[i].base, iov[i].len, (i64)(pos + (u64)total), write);
+        i64 r = do_pread(f, iov[i].base, iov[i].len, (i64)(pos + (u64)total), write);
         if (r < 0) {
             if (!total) return r;
             break;
@@ -226,7 +298,7 @@ static i64 sys_prwv(u64 fd, u64 iov_addr, u64 count, i64 off, u64 flags, bool wr
         if ((u64)r < iov[i].len) break;
     }
     if (off == -1) f->offset = pos + (u64)total;
-    if (write && total > 0 && (flags & (RWF_DSYNC | RWF_SYNC))) sys_fsync(fd);
+    if (write && total > 0 && (flags & (RWF_DSYNC | RWF_SYNC))) do_fsync(f);
     return total;
 }
 
@@ -262,7 +334,7 @@ static i64 copy_between(struct file *in, u64 in_pos, struct file *out, i64 out_p
 /* sendfile(out, in, offset, count): from a regular file to any writable file (no O_APPEND). A NULL
    offset uses and advances in's file offset; otherwise *offset is used and updated instead. */
 static i64 sys_sendfile(u64 out_fd, u64 in_fd, u64 off_addr, u64 count) {
-    struct file *in = get_file(in_fd), *out = get_file(out_fd);
+    FILE_REF *in = get_file(in_fd), *out = get_file(out_fd);
     if (!in || (in->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
     if (!out || (out->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     if (in->vn->type != VN_FILE || (out->flags & O_APPEND)) return -EINVAL;
@@ -286,7 +358,7 @@ static i64 sys_sendfile(u64 out_fd, u64 in_fd, u64 off_addr, u64 count) {
    (flags must be 0); each NULL offset pointer means that file's offset, which then advances. */
 static i64 sys_copy_file_range(u64 in_fd, u64 in_addr, u64 out_fd, u64 out_addr, u64 len, u64 flags) {
     if (flags) return -EINVAL;
-    struct file *in = get_file(in_fd), *out = get_file(out_fd);
+    FILE_REF *in = get_file(in_fd), *out = get_file(out_fd);
     if (!in || !out) return -EBADF;
     if (in->vn->type == VN_DIR || out->vn->type == VN_DIR) return -EISDIR;
     if (in->vn->type != VN_FILE || out->vn->type != VN_FILE) return -EINVAL;
@@ -325,9 +397,8 @@ static i64 sys_openat(i64 dirfd, u64 path_addr, u64 flags, u64 mode) {
     PATH_BUF(path);
     int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
-    struct vnode *dir;
+    VNODE_REF *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
-    if (path[0] == '/') dir = NULL;
     struct file *f;
     r = vfs_open(path, dir, (u32)flags & ~(u32)O_CLOEXEC, (u32)mode, &f);
     if (r < 0) return r;
@@ -337,11 +408,9 @@ static i64 sys_openat(i64 dirfd, u64 path_addr, u64 flags, u64 mode) {
 }
 
 static i64 sys_close(u64 fd) {
-    struct file *f = get_file(fd);
+    struct file *f = fd < PROCESS_MAX_FDS ? replace_file(fd, NULL, false) : NULL;
     if (!f) return -EBADF;
-    self()->fds[fd] = NULL;
-    self()->fd_flags[fd] = 0;
-    file_put(f);
+    file_put(f);   /* the descriptor's reference: the file stays while another thread's call uses it */
     return 0;
 }
 
@@ -363,7 +432,7 @@ static void to_linux_stat(const struct vnode_stat *s, struct linux_stat *out) {
 }
 
 static i64 sys_fstat(u64 fd, u64 buf) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (!user_ok(buf, sizeof(struct linux_stat), true)) return -EFAULT;
     struct vnode_stat s;
@@ -383,7 +452,7 @@ static i64 sys_fstatat(i64 dirfd, u64 path_addr, u64 buf, u64 flags) {
         return sys_fstat((u64)dirfd, buf);
     }
     if (!user_ok(buf, sizeof(struct linux_stat), true)) return -EFAULT;
-    struct vnode *dir = NULL;
+    VNODE_REF *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
     struct vnode_stat s;
     r = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_lstat(path, dir, &s) : vfs_stat(path, dir, &s);
@@ -398,7 +467,7 @@ static i64 sys_faccessat(i64 dirfd, u64 path_addr, u64 mode, u64 flags) {
     if (mode & ~7ULL) return -EINVAL;
     int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
-    struct vnode *dir = NULL;
+    VNODE_REF *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
     return vfs_access(path, dir, (int)mode, !(flags & 0x200 /* AT_EACCESS */));
 }
@@ -408,7 +477,7 @@ static i64 sys_readlinkat(i64 dirfd, u64 path_addr, u64 buf, i64 size) {
     if (size <= 0) return -EINVAL;
     int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
-    struct vnode *dir = NULL;
+    VNODE_REF *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
     if (!user_ok(buf, (u64)size, true)) return -EFAULT;
     char *target = kmalloc(PATH_MAX);
@@ -427,7 +496,7 @@ static i64 sys_symlinkat(u64 target_addr, i64 dirfd, u64 path_addr) {
     PATH_BUF(path);
     int r = copy_string(target_addr, target, PATH_MAX);
     if (r == 0) r = copy_string(path_addr, path, PATH_MAX);
-    struct vnode *dir = NULL;
+    VNODE_REF *dir = NULL;
     if (r == 0 && path[0] != '/') r = at_dir(dirfd, &dir);
     if (r == 0) r = vfs_symlink(target, path, dir);
     return r;
@@ -441,14 +510,14 @@ static i64 sys_linkat(i64 olddir, u64 old_addr, i64 newdir, u64 new_addr, u64 fl
     if (r < 0) return r;
     r = copy_string(new_addr, b, PATH_MAX);
     if (r < 0) return r;
-    struct vnode *da = NULL, *db = NULL;
+    VNODE_REF *da = NULL, *db = NULL;
     if (a[0] != '/' && (r = at_dir(olddir, &da)) < 0) return r;
     if (b[0] != '/' && (r = at_dir(newdir, &db)) < 0) return r;
     return vfs_link(a, da, b, db, flags & AT_SYMLINK_FOLLOW);
 }
 
 static i64 sys_lseek(u64 fd, i64 offset, u64 whence) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (f->vn->type == VN_CHARDEV && !f->vn->ops->ioctl) {
         /* /dev/null and /dev/zero (the devices with no ioctl; the console has one): Linux's
@@ -474,7 +543,7 @@ static i64 sys_lseek(u64 fd, i64 offset, u64 whence) {
 }
 
 static i64 sys_ioctl(u64 fd, u64 request, u64 arg) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (request == 0x5421) {   /* FIONBIO: works on any file, like fcntl(F_SETFL, O_NONBLOCK) */
         if (!user_ok(arg, 4, false)) return -EFAULT;
@@ -501,27 +570,19 @@ static i64 sys_pipe2(u64 fds_addr, u64 flags) {
         r->flags |= O_NONBLOCK;
         w->flags |= O_NONBLOCK;
     }
-    bool cloexec = flags & O_CLOEXEC;
-    int a = install(r, 0, cloexec);
-    int b = a >= 0 ? install(w, 0, cloexec) : -EMFILE;
-    if (b < 0) {
-        if (a >= 0) self()->fds[a] = NULL;
-        file_put(r);
-        file_put(w);
-        return -EMFILE;
-    }
-    ((int *)fds_addr)[0] = a;
-    ((int *)fds_addr)[1] = b;
-    return 0;
+    return install_pair(r, w, flags & O_CLOEXEC, fds_addr);
 }
 
 /* ---- sockets (AF_UNIX only: kernel/net/unix.c) ------------------------------------ */
 
-/* The socket file of fd: -EBADF, or -ENOTSOCK for another file */
+/* The socket file of fd, referenced: -EBADF, or -ENOTSOCK for another file */
 static int get_sock(u64 fd, struct file **out) {
     struct file *f = get_file(fd);
     if (!f) return -EBADF;
-    if (f->vn->type != VN_SOCKET) return -ENOTSOCK;
+    if (f->vn->type != VN_SOCKET) {
+        file_put(f);
+        return -ENOTSOCK;
+    }
     *out = f;
     return 0;
 }
@@ -585,22 +646,11 @@ static i64 sys_socketpair(u64 domain, u64 type, u64 protocol, u64 fds_addr) {
         x->flags |= O_NONBLOCK;
         y->flags |= O_NONBLOCK;
     }
-    bool cloexec = type & SOCK_CLOEXEC;
-    int a = install(x, 0, cloexec);
-    int b = a >= 0 ? install(y, 0, cloexec) : -EMFILE;
-    if (b < 0) {
-        if (a >= 0) self()->fds[a] = NULL;
-        file_put(x);
-        file_put(y);
-        return -EMFILE;
-    }
-    ((int *)fds_addr)[0] = a;
-    ((int *)fds_addr)[1] = b;
-    return 0;
+    return install_pair(x, y, type & SOCK_CLOEXEC, fds_addr);
 }
 
 static i64 sys_bind(u64 fd, u64 addr, u64 len) {
-    struct file *f;
+    FILE_REF *f = NULL;
     struct sock_addr a;
     int e = get_sock(fd, &f);
     if (!e) e = get_sockaddr(addr, len, &a);
@@ -608,7 +658,7 @@ static i64 sys_bind(u64 fd, u64 addr, u64 len) {
 }
 
 static i64 sys_connect(u64 fd, u64 addr, u64 len) {
-    struct file *f;
+    FILE_REF *f = NULL;
     struct sock_addr a;
     int e = get_sock(fd, &f);
     if (!e) e = get_sockaddr(addr, len, &a);
@@ -616,29 +666,36 @@ static i64 sys_connect(u64 fd, u64 addr, u64 len) {
 }
 
 static i64 sys_listen(u64 fd, u64 backlog) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     return e ? e : unix_listen(f, (int)backlog);
 }
 
 static i64 sys_shutdown(u64 fd, u64 how) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     return e ? e : unix_shutdown(f, (int)how);
+}
+
+static bool free_descriptor(void) {
+    struct process *p = self();
+    u64 fl = spin_lock(&p->files_lock);
+    int i = 0;
+    while (i < PROCESS_MAX_FDS && p->fds[i]) i++;
+    spin_unlock(&p->files_lock, fl);
+    return i < PROCESS_MAX_FDS;
 }
 
 /* accept/accept4: the new socket gets SOCK_NONBLOCK and SOCK_CLOEXEC from flags; addr (if given)
    the client's address. With no free descriptor the call fails before taking a connection. */
 static i64 sys_accept4(u64 fd, u64 addr, u64 len_addr, u64 flags) {
     if (flags & ~(u64)(SOCK_CLOEXEC | SOCK_NONBLOCK)) return -EINVAL;
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     if (e) return e;
     int len = 0;
     if (addr && (e = check_addr_out(addr, len_addr, &len))) return e;
-    int fd_free = install(f, 0, false);   /* is there a descriptor for it? */
-    if (fd_free < 0) return fd_free;
-    self()->fds[fd_free] = NULL;
+    if (!free_descriptor()) return -EMFILE;
     struct file *nf;
     struct sock_addr peer;
     e = unix_accept(f, &nf, &peer);
@@ -657,7 +714,7 @@ static i64 sys_accept4(u64 fd, u64 addr, u64 len_addr, u64 flags) {
    (MSG_OOB: EOPNOTSUPP). A stream socket takes no address (sendto with one: EISCONN when connected,
    EOPNOTSUPP otherwise); recvfrom reports the sender's address (length 0 if unnamed). */
 static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrlen, bool send) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     if (e) return e;
     int alen = 0;
@@ -676,7 +733,7 @@ static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrl
 /* getsockname/getpeername: the bound name (a path, an abstract name), or for an unnamed socket the
    family alone (length 2, as Linux); getpeername without a peer: ENOTCONN */
 static i64 sys_getname(u64 fd, u64 addr, u64 len_addr, bool peer) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     if (e) return e;
     int len;
@@ -765,8 +822,7 @@ static int scm_send(const u8 *ctl, u64 clen, struct unix_msg *um) {
                 memcpy(&fd, d + 4 * i, 4);
                 struct file *f = fd < 0 ? NULL : get_file((u64)fd);
                 if (!f) return -EBADF;
-                file_ref(f);
-                um->fds[um->nfds++] = f;
+                um->fds[um->nfds++] = f;   /* the message takes over the reference */
             }
         } else if (h.type == SCM_CREDENTIALS) {
             if (dlen != 12) return -EINVAL;
@@ -895,7 +951,7 @@ static i64 do_recvmsg(struct file *f, u64 addr, u64 flags) {
 }
 
 static i64 sys_msg(u64 fd, u64 addr, u64 flags, bool send) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     if (e) return e;
     return send ? do_sendmsg(f, addr, flags) : do_recvmsg(f, addr, flags);
@@ -905,7 +961,7 @@ static i64 sys_msg(u64 fd, u64 addr, u64 flags, bool send) {
    number done, or the first one's error. recvmmsg: MSG_WAITFORONE stops waiting after the first;
    the timeout (EINVAL if invalid) is looked at after each message, as Linux, and gets the time left. */
 static i64 sys_mmsg(u64 fd, u64 vec, u64 vlen, u64 flags, u64 timeout, bool send) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     if (e) return e;
     u64 deadline = 0;
@@ -943,7 +999,7 @@ static i64 sys_mmsg(u64 fd, u64 vec, u64 vlen, u64 flags, u64 timeout, bool send
 
 /* getsockopt: *optlen (read first, negative EINVAL) gets the length written, at most the value's */
 static i64 sys_getsockopt(u64 fd, u64 level, u64 name, u64 val, u64 len_addr) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     if (e) return e;
     if (!user_ok(len_addr, 4, true)) return -EFAULT;
@@ -961,7 +1017,7 @@ static i64 sys_getsockopt(u64 fd, u64 level, u64 name, u64 val, u64 len_addr) {
 
 /* setsockopt: optlen negative or shorter than an int EINVAL, an unreadable value EFAULT */
 static i64 sys_setsockopt(u64 fd, u64 level, u64 name, u64 val, u64 len) {
-    struct file *f;
+    FILE_REF *f = NULL;
     int e = get_sock(fd, &f);
     if (e) return e;
     if ((i32)len < 0) return -EINVAL;
@@ -975,31 +1031,28 @@ static i64 sys_setsockopt(u64 fd, u64 level, u64 name, u64 val, u64 len) {
 }
 
 static i64 sys_dup(u64 fd, int min_fd, bool cloexec) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (min_fd < 0 || min_fd >= PROCESS_MAX_FDS) return -EINVAL;
-    file_ref(f);
+    file_ref(f);   /* the new descriptor's */
     int r = install(f, min_fd, cloexec);
     if (r < 0) file_put(f);
     return r;
 }
 
 static i64 sys_dup3(u64 fd, u64 newfd, u64 flags, bool dup2) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (newfd >= PROCESS_MAX_FDS) return -EBADF;
     if (fd == newfd) return dup2 ? (i64)newfd : -EINVAL;
     if (flags & ~(u64)O_CLOEXEC) return -EINVAL;
-    file_ref(f);
-    struct file *old = self()->fds[newfd];
-    self()->fds[newfd] = f;
-    self()->fd_flags[newfd] = flags & O_CLOEXEC ? FD_CLOEXEC : 0;
-    file_put(old);
+    file_ref(f);   /* the new descriptor's */
+    file_put(replace_file(newfd, f, flags & O_CLOEXEC));
     return (i64)newfd;
 }
 
 static i64 sys_fcntl(u64 fd, u64 cmd, u64 arg) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     struct process *p = self();
     switch (cmd) {
@@ -1022,7 +1075,7 @@ static i64 sys_fcntl(u64 fd, u64 cmd, u64 arg) {
 }
 
 static i64 sys_ftruncate(u64 fd, i64 size) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (size < 0) return -EINVAL;
     if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
@@ -1038,7 +1091,8 @@ static i64 sys_truncate(u64 path_addr, i64 size) {
     if (r < 0) return r;
     if (size < 0) return -EINVAL;
     struct vnode *v;
-    r = vfs_lookup(path, self()->cwd, &v);
+    VNODE_REF *cwd = process_cwd(self());
+    r = vfs_lookup(path, cwd, &v);
     if (r < 0) return r;
     if (v->type == VN_DIR) r = -EISDIR;
     else if (v->type != VN_FILE || !v->ops->truncate) r = -EINVAL;
@@ -1048,9 +1102,7 @@ static i64 sys_truncate(u64 path_addr, i64 size) {
     return r;
 }
 
-static i64 sys_fsync(u64 fd) {
-    struct file *f = get_file(fd);
-    if (!f) return -EBADF;
+static i64 do_fsync(struct file *f) {
     struct memobj *obj = vnode_memobj_get(f->vn);   /* shared mappings first */
     if (obj) {
         memobj_sync(obj);
@@ -1059,8 +1111,18 @@ static i64 sys_fsync(u64 fd) {
     return f->vn->ops->sync ? f->vn->ops->sync(f->vn) : 0;
 }
 
+static i64 sys_fsync(u64 fd) {
+    FILE_REF *f = get_file(fd);
+    return f ? do_fsync(f) : -EBADF;
+}
+
+static i64 sys_flock(u64 fd) {   /* one user: a lock always succeeds */
+    FILE_REF *f = get_file(fd);
+    return f ? 0 : -EBADF;
+}
+
 static i64 sys_getdents64(u64 fd, u64 buf, u64 len) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (f->vn->type != VN_DIR) return -ENOTDIR;
     if (!user_ok(buf, len, true)) return -EFAULT;
@@ -1108,8 +1170,11 @@ static i64 set_cwd(struct vnode *v) {
         vnode_put(v);
         return r;
     }
-    vnode_put(p->cwd);
+    u64 fl = spin_lock(&p->files_lock);
+    struct vnode *old = p->cwd;
     p->cwd = v;
+    spin_unlock(&p->files_lock, fl);
+    vnode_put(old);   /* it stays while another thread's call uses it */
     return 0;
 }
 
@@ -1118,7 +1183,8 @@ static i64 sys_chdir(u64 path_addr) {
     int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *v;
-    r = vfs_lookup(path, self()->cwd, &v);
+    VNODE_REF *cwd = process_cwd(self());
+    r = vfs_lookup(path, cwd, &v);
     return r < 0 ? r : set_cwd(v);
 }
 
@@ -1150,19 +1216,20 @@ static i64 sys_statfs(u64 path_addr, u64 buf) {
     int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
     struct vnode *v;
-    if ((r = vfs_lookup(path, self()->cwd, &v)) < 0) return r;
+    VNODE_REF *cwd = process_cwd(self());
+    if ((r = vfs_lookup(path, cwd, &v)) < 0) return r;
     i64 res = statfs_of(v, buf);
     vnode_put(v);
     return res;
 }
 
 static i64 sys_fstatfs(u64 fd, u64 buf) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     return f ? statfs_of(f->vn, buf) : -EBADF;
 }
 
 static i64 sys_fchdir(u64 fd) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     vnode_ref(f->vn);
     return set_cwd(f->vn);
@@ -1171,7 +1238,8 @@ static i64 sys_fchdir(u64 fd) {
 static i64 sys_getcwd(u64 buf, u64 size) {
     char *path = kmalloc(CWD_MAX);
     if (!path) return -ENOMEM;
-    int r = vfs_path_of(self()->cwd, path, CWD_MAX);   /* where the directory is now (it may have moved) */
+    VNODE_REF *cwd = process_cwd(self());
+    int r = vfs_path_of(cwd, path, CWD_MAX);   /* where the directory is now (it may have moved) */
     u64 n = r < 0 ? 0 : strlen(path) + 1;
     if (r == 0 && size < n) r = -ERANGE;
     if (r == 0 && !user_ok(buf, n, true)) r = -EFAULT;
@@ -1185,7 +1253,7 @@ static i64 path_call(i64 dirfd, u64 path_addr, int op, u64 mode) {
     PATH_BUF(path);
     int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
-    struct vnode *dir = NULL;
+    VNODE_REF *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
     if (op == 0) return vfs_mkdir(path, dir, (u32)mode);
     return vfs_remove(path, dir, op == 1);
@@ -1196,7 +1264,7 @@ static i64 sys_mknodat(i64 dirfd, u64 path_addr, u64 mode) {
     PATH_BUF(path);
     int r = copy_string(path_addr, path, PATH_MAX);
     if (r < 0) return r;
-    struct vnode *dir = NULL;
+    VNODE_REF *dir = NULL;
     if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
     return vfs_mknod(path, dir, (u32)mode);
 }
@@ -1204,7 +1272,7 @@ static i64 sys_mknodat(i64 dirfd, u64 path_addr, u64 mode) {
 /* fallocate(fd, mode, offset, len): mode 0 or FALLOC_FL_KEEP_SIZE on a regular file (efs3), in
    Linux's order of checks; punching holes and the other modes are EOPNOTSUPP */
 static i64 sys_fallocate(u64 fd, u64 mode, i64 offset, i64 len) {
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (offset < 0 || len <= 0) return -EINVAL;
     if (mode & ~(u64)FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
@@ -1224,7 +1292,7 @@ static i64 sys_renameat(i64 olddir, u64 old_addr, i64 newdir, u64 new_addr) {
     if (r < 0) return r;
     r = copy_string(new_addr, b, PATH_MAX);
     if (r < 0) return r;
-    struct vnode *da = NULL, *db = NULL;
+    VNODE_REF *da = NULL, *db = NULL;
     if (a[0] != '/' && (r = at_dir(olddir, &da)) < 0) return r;
     if (b[0] != '/' && (r = at_dir(newdir, &db)) < 0) return r;
     return vfs_rename2(a, da, b, db);
@@ -1237,37 +1305,68 @@ struct pollfd_k {
     i16 events, revents;
 };
 
-/* Waits until one of the files is ready, the time (ms; ~0 = for ever) passes or a signal comes.
- * fds is user memory already checked (poll) or a kernel array (select). */
-static i64 poll_wait(struct pollfd_k *fds, u64 nfds, u64 timeout_ms) {
-    u64 deadline = timeout_ms == ~0ULL ? 0 : time_ms() + timeout_ms;
-    for (;;) {
-        u64 gen = vfs_poll_generation();
-        i64 ready = 0;
-        for (u64 i = 0; i < nfds; i++) {
-            fds[i].revents = 0;
-            if (fds[i].fd < 0) continue;
-            struct file *f = get_file((u64)fds[i].fd);
-            u32 ev = f ? file_poll(f) : POLLNVAL;
-            ev &= (u32)(u16)fds[i].events | POLLERR | POLLHUP | POLLNVAL;   /* these three always count */
-            fds[i].revents = (i16)ev;
-            if (ev) ready++;
+/* What the entries say now, in `held` (the files poll started with) or, if it is NULL, in the files
+   the descriptors name now: sets revents and returns how many are not 0. select skips a descriptor
+   closed meanwhile, where poll reports POLLNVAL (as Linux). */
+static i64 poll_scan(struct pollfd_k *fds, u64 nfds, struct file **held, bool select) {
+    i64 ready = 0;
+    for (u64 i = 0; i < nfds; i++) {
+        i32 fd = fds[i].fd;
+        u32 ev = 0;
+        if (held ? held[i] != NULL : fd >= 0) {
+            struct file *f = held ? held[i] : get_file((u64)fd);
+            ev = f ? file_poll(f) : select ? 0 : POLLNVAL;
+            if (!held) file_put(f);
+        } else if (fd >= 0) {
+            ev = POLLNVAL;
         }
-        if (ready || timeout_ms == 0) return ready;
-        u64 now = time_ms();
-        if (deadline && now >= deadline) return 0;
-        u64 fl = irq_save();
-        int r = 0;
-        if (vfs_poll_generation() == gen) r = waitqueue_wait_timeout(vfs_poll_queue(), deadline ? deadline - now : 0);
-        irq_restore(fl);
-        if (r == -EINTR) return -EINTR;
+        ev &= (u32)(u16)fds[i].events | POLLERR | POLLHUP | POLLNVAL;   /* these three always count */
+        fds[i].revents = (i16)ev;
+        if (ev) ready++;
     }
+    return ready;
+}
+
+/* Waits until one of the files is ready, the time (ms; ~0 = for ever) passes or a signal comes.
+ * fds is user memory already checked (poll) or a kernel array (select). As on Linux, the files are
+ * referenced until the wait ends: closing a descriptor in another thread neither ends the wait nor
+ * closes its file meanwhile; what the descriptors name is looked at again only at the end. */
+#define POLL_ON_STACK 16
+
+static i64 poll_wait(struct pollfd_k *fds, u64 nfds, u64 timeout_ms, bool select) {
+    struct file *small[POLL_ON_STACK], **held = small;
+    if (nfds > POLL_ON_STACK && !(held = kmalloc(nfds * sizeof *held))) return -ENOMEM;
+    for (u64 i = 0; i < nfds; i++) held[i] = fds[i].fd < 0 ? NULL : get_file((u64)fds[i].fd);
+    u64 deadline = timeout_ms == ~0ULL ? 0 : time_ms() + timeout_ms;
+    i64 r;
+    for (bool first = true;; first = false) {
+        u64 gen = vfs_poll_generation();
+        r = poll_scan(fds, nfds, held, select);
+        if (r && !first) r = poll_scan(fds, nfds, NULL, select);
+        if (r || timeout_ms == 0) break;
+        u64 now = time_ms();
+        if (deadline && now >= deadline) {
+            r = poll_scan(fds, nfds, NULL, select);
+            break;
+        }
+        u64 fl = irq_save();
+        int e = 0;
+        if (vfs_poll_generation() == gen) e = waitqueue_wait_timeout(vfs_poll_queue(), deadline ? deadline - now : 0);
+        irq_restore(fl);
+        if (e == -EINTR) {
+            r = -EINTR;
+            break;
+        }
+    }
+    for (u64 i = 0; i < nfds; i++) file_put(held[i]);
+    if (held != small) kfree(held);
+    return r;
 }
 
 static i64 do_poll(u64 fds_addr, u64 nfds, u64 timeout_ms) {
     if (nfds > PROCESS_MAX_FDS * 4) return -EINVAL;
     if (nfds && !user_ok(fds_addr, nfds * sizeof(struct pollfd_k), true)) return -EFAULT;
-    return poll_wait((struct pollfd_k *)fds_addr, nfds, timeout_ms);
+    return poll_wait((struct pollfd_k *)fds_addr, nfds, timeout_ms, false);
 }
 
 /* A timespec timeout in ms, rounded up (~0 = none). */
@@ -1334,7 +1433,7 @@ static i64 do_select(u64 nfds, u64 rd, u64 wr, u64 ex, u64 timeout_ms) {
         fds[n].events = (i16)ev;
         fds[n++].revents = 0;
     }
-    i64 r = poll_wait(fds, n, timeout_ms);
+    i64 r = poll_wait(fds, n, timeout_ms, true);
     if (r < 0) return r;
     for (u64 i = 0; i < n; i++)
         if (fds[i].revents & POLLNVAL) return -EBADF;
@@ -1445,6 +1544,8 @@ static i64 run_program(struct interrupt_frame *f, i64 dirfd, u64 path_addr, u64 
         struct file *df = get_file((u64)dirfd);
         if (!df) return -EBADF;
         at.file = df->vn;
+        vnode_ref(at.file);
+        file_put(df);
         /* AT_EXECFN, as Linux: /dev/fd/N */
         static const char prefix[] = "/dev/fd/";
         memcpy(path, prefix, sizeof prefix - 1);
@@ -1458,9 +1559,7 @@ static i64 run_program(struct interrupt_frame *f, i64 dirfd, u64 path_addr, u64 
     } else if (path[0] != '/' && (r = at_dir(dirfd, &at.dir)) < 0) {
         return r;
     }
-    /* referenced until the end: copying the arguments may sleep, and another thread may close dirfd */
-    if (at.file) vnode_ref(at.file);
-    if (at.dir) vnode_ref(at.dir);
+    /* both stay referenced until the end: another thread may close dirfd meanwhile */
     struct str_vec v = {kmalloc(ARGS_BYTES_MAX), 0, kmalloc((ARGV_MAX + 2) * sizeof(char *)), 0};
     i64 result = -ENOMEM;
     const char **argv = NULL, **envp = NULL;
@@ -1473,14 +1572,15 @@ static i64 run_program(struct interrupt_frame *f, i64 dirfd, u64 path_addr, u64 
             int err;
             struct process *child = process_spawn_path(path, argv, self(), (int)envp_addr & SPAWN_FOREGROUND, &err);
             result = child ? (i64)child->pid : err;
+            if (child) process_put(child);
         } else {
             result = process_execve(f, path, &at, argv, envp);
         }
     }
     kfree(v.buf);
     kfree(v.ptrs);
-    if (at.file) vnode_put(at.file);
-    if (at.dir) vnode_put(at.dir);
+    vnode_put(at.file);
+    vnode_put(at.dir);
     return result;
 }
 
@@ -1580,7 +1680,7 @@ static i64 sys_sched_setaffinity(u64 pid, u64 len, u64 mask) {
    NOREUSE 5); ESPIPE on a pipe, as Linux */
 static i64 sys_fadvise64(u64 fd, i64 offset, i64 len, u64 advice) {
     (void)offset;
-    struct file *f = get_file(fd);
+    FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
     if (f->vn->type == VN_PIPE) return -ESPIPE;
     if (len < 0 || advice > 5) return -EINVAL;
@@ -1596,16 +1696,20 @@ static i64 sys_kill(i64 pid, u64 sig) {
     if (pid == -1) return process_signal_all(self(), (int)sig);
     struct process *p = process_by_pid((u64)pid);
     if (!p) return -ESRCH;
-    if (!may_signal(p)) return -EPERM;
-    return sig ? signal_send_process(p, (int)sig) : 0;
+    i64 r = !may_signal(p) ? -EPERM : sig ? signal_send_process(p, (int)sig) : 0;
+    process_put(p);
+    return r;
 }
 
 static i64 sys_tgkill(i64 tgid, i64 tid, u64 sig) {
     if (sig >= NSIG || tid <= 0) return -EINVAL;
+    u64 fl = irq_save();   /* a thread has no references: it must not end meanwhile */
     struct thread *t = thread_by_tid((u64)tid);
-    if (!t || (tgid > 0 && t->process->pid != (u64)tgid)) return -ESRCH;
-    if (!may_signal(t->process)) return -EPERM;
-    return sig ? signal_send_thread(t, (int)sig) : 0;
+    i64 r = !t || (tgid > 0 && t->process->pid != (u64)tgid) ? -ESRCH
+          : !may_signal(t->process) ? -EPERM
+          : sig ? signal_send_thread(t, (int)sig) : 0;
+    irq_restore(fl);
+    return r;
 }
 
 /* reboot(magic1, magic2, cmd): the Linux interface; only root may call it. */
@@ -1620,10 +1724,11 @@ static i64 sys_reboot(u64 magic1, u64 magic2, u64 cmd) {
 /* ---- memory ----------------------------------------------------------------------------- */
 
 static i64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, i64 fd, u64 off) {
+    FILE_REF *f = NULL;   /* until mm_map has its own references */
     struct vnode *file = NULL;
     bool may_write = false;
     if (!(flags & MAP_ANONYMOUS)) {
-        struct file *f = get_file((u64)fd);
+        f = get_file((u64)fd);
         if (!f) return -EBADF;
         if (f->vn->type != VN_FILE) return -ENODEV;
         if ((f->flags & O_ACCMODE) == O_WRONLY) return -EACCES;
@@ -1816,7 +1921,7 @@ static i64 sys_attr(i64 dirfd, u64 path_addr, u64 flags, int op, u64 a, u64 b, u
     struct vnode *v;
     int r;
     if (!path_addr && (flags & AT_EMPTY_PATH)) {
-        struct file *f = get_file((u64)dirfd);
+        FILE_REF *f = get_file((u64)dirfd);
         if (!f) return -EBADF;
         v = f->vn;
         vnode_ref(v);
@@ -1825,12 +1930,12 @@ static i64 sys_attr(i64 dirfd, u64 path_addr, u64 flags, int op, u64 a, u64 b, u
         r = copy_string(path_addr, path, PATH_MAX);
         if (r < 0) return r;
         if (!path[0] && (flags & AT_EMPTY_PATH)) {   /* "" with AT_EMPTY_PATH: dirfd itself */
-            struct file *f = dirfd == AT_FDCWD ? NULL : get_file((u64)dirfd);
+            FILE_REF *f = dirfd == AT_FDCWD ? NULL : get_file((u64)dirfd);
             if (dirfd != AT_FDCWD && !f) return -EBADF;
-            v = f ? f->vn : self()->cwd;
-            vnode_ref(v);
+            v = f ? f->vn : process_cwd(self());
+            if (f) vnode_ref(v);
         } else {
-            struct vnode *dir = NULL;
+            VNODE_REF *dir = NULL;
             if (path[0] != '/' && (r = at_dir(dirfd, &dir)) < 0) return r;
             r = nofollow ? vfs_lookup_nofollow(path, dir, &v) : vfs_lookup(path, dir, &v);
             if (r < 0) return r;
@@ -2045,7 +2150,7 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_dup2:          r = sys_dup3(a, b, 0, true); break;
     case SYS_dup3:          r = sys_dup3(a, b, c, false); break;
     case SYS_fcntl:         r = sys_fcntl(a, b, c); break;
-    case SYS_flock:         r = get_file(a) ? 0 : -EBADF; break;
+    case SYS_flock:         r = sys_flock(a); break;
     case SYS_fsync:
     case SYS_fdatasync:     r = sys_fsync(a); break;
     case SYS_sync:          r = 0; break;
@@ -2107,7 +2212,7 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_waitid:        r = sys_waitid(a, (i64)b, c, d, e); break;
     case SYS_times:         r = sys_times(a); break;
     case SYS_getpid:        r = (i64)p->pid; break;
-    case SYS_getppid:       r = p->parent ? (i64)p->parent->pid : 0; break;
+    case SYS_getppid:       r = process_getppid(); break;
     case SYS_gettid:        r = (i64)t->tid; break;
     case SYS_set_tid_address: t->clear_child_tid = a; r = (i64)t->tid; break;
     case SYS_set_robust_list: r = 0; break;

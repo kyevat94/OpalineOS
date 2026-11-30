@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-30 | E7.8 | System calls hold references to the files, sockets, directories and processes they use: another thread's `close()` could panic the kernel (review M5.1, 3.F15, 5.4, 4.6, M4.2); `poll` and `select` keep their files while they wait, as on Linux; 3.F2 and 5.2 left as an open point; `posixtest` 613 checks; full suite green (20 tests, a single run) | this commit | not yet |
 | 2026-11-30 | E7.7 | `clone(CLONE_CHILD_SETTID)` no longer writes where the program cannot (an unprivileged program could change a file it opened read-only, review 3.F12), and `mm_map` refuses a writable shared mapping without write permission (3.F10); `posixtest` 586 checks; full suite green (20 tests, a single run) | `38b79ec` | 2026-11-30 |
 | 2026-11-30 | Docs | The 16 review bugs that were in no sub-stage put in E7.8 to E7.19 | `46decab` | 2026-11-30 |
 | 2026-11-30 | Docs | `reports/e7-substages.md`: one report of every E7 sub-stage, done and pending; every sub-stage updates it from now on | `94a30da` | 2026-11-30 |
@@ -340,6 +341,26 @@ priorities (3.F12), with 3.F10.
   can reach that check, so the boot self-tests call it.
 - 20 new checks in `posixtest` (586). Negative gates, QEMU and VirtualBox: without the `mm_write` fix 10
   checks fail, among them the file on the disk; without the `mm_map` fix the kernel self-test fails.
+- The full suite passed in a single run, 20 of 20, with no limit changed.
+
+## E7.8 — references to kernel objects — 2026-11-30
+
+Report: [`reports/e7.8-references.md`](reports/e7.8-references.md). The third of the review's verified
+priorities (M5.1, 3.F15, 5.4, 4.6), with M4.2.
+
+- A call that used a descriptor had no reference to the open file: while it slept or was preempted, another
+  thread's `close()` freed the file. Any program could panic the kernel with two threads and a pipe, and
+  `mmap` could map another file. `get_file`, `get_sock`, `at_dir` and the new `process_cwd` give a reference
+  under a per-process lock, which the compiler drops on every way out.
+- `poll` and `select` keep their files while they wait, as Linux does; `readv` and the like use one file for
+  the whole vector; `pipe2` and `socketpair` take both descriptors or none.
+- `process_by_pid` gives a reference, and a process enters the list together with its first thread, so a
+  failed `clone` frees nothing that anybody else holds. The same pattern was found and fixed in `fork` (the
+  child used after it could be gone), `wait4`, `getppid`, `tgkill`, signal sending and `spawn`.
+- 27 new checks in `posixtest` (613) and two kernel self-tests, one of which counts the files, sockets and
+  processes left after `posixtest` (none). Negative gates in QEMU and VirtualBox, with the old code and, in
+  QEMU, with the new code sabotaged in one place at a time.
+- 3.F2 and 5.2 (user memory used after the lock) need a redesign: left as an open point for the owner.
 - The full suite passed in a single run, 20 of 20, with no limit changed.
 
 ## E7 sub-stages report — 2026-11-30

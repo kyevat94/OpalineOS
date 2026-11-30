@@ -145,8 +145,8 @@ static int send(struct process *p, struct thread *to, int sig) {
         for (struct thread *t = p->threads; t && !target; t = t->proc_next)
             if (!(t->sigmask & BIT(sig))) target = t;
     }
+    if (target) thread_interrupt(target);   /* a thread has no references: before it can end */
     irq_restore(f);
-    if (target) thread_interrupt(target);
     return 0;
 }
 

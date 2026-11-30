@@ -9,6 +9,9 @@
  * parent, process_wait for processes the kernel started, or nobody for
  * orphans). When the last thread exits, the process releases its memory and
  * files at once and becomes a zombie; the struct goes with the last reference.
+ * A process enters the list together with its first thread, so nobody can find
+ * one that is still being made, and whoever uses a process outside the list
+ * lock holds a reference too (stage E7.8).
  */
 #include <opaline/arch/cpu.h>
 #include <opaline/arch/idt.h>
@@ -64,27 +67,27 @@ static void set_name(char *dst, u64 size, const char *src) {
 
 /* ---- the process list and references ------------------------------------------------- */
 
-static void list_add(struct process *p) {
-    u64 f = spin_lock(&list_lock);
-    p->all_next = all_processes;
-    all_processes = p;
-    spin_unlock(&list_lock, f);
-}
+void process_ref(struct process *p) { __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); }
 
-static void list_remove(struct process *p) {
+/* The last reference goes under the list lock: nobody finds in the list a process that is going. */
+void process_put(struct process *p) {
     u64 f = spin_lock(&list_lock);
-    for (struct process **q = &all_processes; *q; q = &(*q)->all_next)
+    bool last = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0;
+    for (struct process **q = &all_processes; last && *q; q = &(*q)->all_next)
         if (*q == p) {
             *q = p->all_next;
             break;
         }
     spin_unlock(&list_lock, f);
+    if (last) kfree(p);
 }
 
-static void process_put(struct process *p) {
-    if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) > 0) return;
-    list_remove(p);
-    kfree(p);
+u64 process_count(void) {
+    u64 n = 0;
+    u64 f = spin_lock(&list_lock);
+    for (struct process *p = all_processes; p; p = p->all_next) n++;
+    spin_unlock(&list_lock, f);
+    return n;
 }
 
 struct process *process_by_pid(u64 pid) {
@@ -93,6 +96,7 @@ struct process *process_by_pid(u64 pid) {
     for (struct process *p = all_processes; p; p = p->all_next)
         if (p->pid == pid && p->state == PROCESS_ALIVE) {
             found = p;
+            process_ref(p);   /* it may end, and be collected and freed, once the lock is released */
             break;
         }
     spin_unlock(&list_lock, f);
@@ -115,13 +119,16 @@ struct thread *thread_by_tid(u64 tid) {
 /* ---- files --------------------------------------------------------------------------- */
 
 static void setup_files(struct process *p, struct process *parent) {
-    if (parent) {
+    if (parent) {   /* its other threads may be closing files or changing the directory */
+        u64 f = spin_lock(&parent->files_lock);
         for (int i = 0; i < PROCESS_MAX_FDS; i++)
             if ((p->fds[i] = parent->fds[i])) {
                 file_ref(p->fds[i]);
                 p->fd_flags[i] = parent->fd_flags[i];
             }
         p->cwd = parent->cwd;
+        if (p->cwd) vnode_ref(p->cwd);
+        spin_unlock(&parent->files_lock, f);
     } else {
         struct vnode *tty = tty_vnode();
         for (int i = 0; i < 3; i++) {
@@ -129,8 +136,16 @@ static void setup_files(struct process *p, struct process *parent) {
             p->fds[i] = file_new(tty, O_RDWR);
         }
         p->cwd = vfs_root();
+        if (p->cwd) vnode_ref(p->cwd);
     }
-    if (p->cwd) vnode_ref(p->cwd);
+}
+
+struct vnode *process_cwd(struct process *p) {
+    u64 f = spin_lock(&p->files_lock);
+    struct vnode *v = p->cwd;
+    if (v) vnode_ref(v);
+    spin_unlock(&p->files_lock, f);
+    return v;
 }
 
 static void close_files(struct process *p) {
@@ -183,14 +198,18 @@ static void user_thread_free(struct thread *t) { process_put(t->process); }
 
 struct thread_setup {
     u64 tid, fs_base, sigmask, clear_child_tid;
+    u64 altstack_sp, altstack_size;
+    int altstack_flags;
+    bool first;   /* of a new process, which becomes its main thread and puts it in the process list */
 };
 
 /*
  * Creates a thread of p that starts in user mode with the registers in f: 0, -ENOMEM, or -EAGAIN
  * while p is ending or another thread's execve ends the others (it would not know of this one).
+ * When a process's first thread cannot be made the process was never in the list, so nobody else
+ * has a pointer to it and the caller frees it. After 0 the thread may have ended, and been freed.
  */
-static int new_user_thread(struct process *p, const struct interrupt_frame *f, const struct thread_setup *s,
-                           struct thread **out) {
+static int new_user_thread(struct process *p, const struct interrupt_frame *f, const struct thread_setup *s) {
     struct interrupt_frame *copy = kmalloc(sizeof *copy);
     if (!copy) return -ENOMEM;
     *copy = *f;
@@ -208,14 +227,21 @@ static int new_user_thread(struct process *p, const struct interrupt_frame *f, c
     t->fs_base = s->fs_base;
     t->sigmask = s->sigmask;
     t->clear_child_tid = s->clear_child_tid;
+    t->altstack_sp = s->altstack_sp;
+    t->altstack_size = s->altstack_size;
+    t->altstack_flags = s->altstack_flags;
+    process_ref(p);
     u64 lf = spin_lock(&list_lock);
     t->proc_next = p->threads;
     p->threads = t;
-    spin_unlock(&list_lock, lf);
     p->live_threads++;
-    p->refs++;
+    if (s->first) {
+        p->main_thread = t;
+        p->all_next = all_processes;
+        all_processes = p;
+    }
+    spin_unlock(&list_lock, lf);
     irq_restore(flags);
-    *out = t;
     return 0;
 }
 
@@ -443,7 +469,9 @@ struct process *process_spawn_path(const char *path, const char *const *argv, st
         return NULL;
     }
     u64 entry, sp;
-    *error = exec_image(mm, path, parent ? parent->cwd : NULL, NULL, argv, NULL, &p->cred, &entry, &sp, 0);
+    struct vnode *cwd = parent ? process_cwd(parent) : NULL;
+    *error = exec_image(mm, path, cwd, NULL, argv, NULL, &p->cred, &entry, &sp, 0);
+    vnode_put(cwd);
     if (*error < 0) {
         mm_put(mm);
         close_files(p);
@@ -454,14 +482,13 @@ struct process *process_spawn_path(const char *path, const char *const *argv, st
     p->page_table = mm->page_table;
     struct interrupt_frame f;
     user_frame(&f, entry, sp);
-    list_add(p);
     /* the terminal's foreground: a new session from the kernel, or a shell's job (only now that the
        program exists: a failed start must not take the terminal away from the shell) */
     if (!parent || ((flags & SPAWN_FOREGROUND) && p->ctty && p->sid == tty_session()))
         tty_set_foreground(p->sid, p->pgid);
-    struct thread_setup s = {.tid = p->pid};
-    if (new_user_thread(p, &f, &s, &p->main_thread) < 0) {
-        list_remove(p);
+    struct thread_setup s = {.tid = p->pid, .first = true};
+    if (parent) process_ref(p);   /* the caller's */
+    if (new_user_thread(p, &f, &s) < 0) {
         mm_put(mm);
         close_files(p);
         kfree(p);
@@ -480,7 +507,9 @@ int process_execve(struct interrupt_frame *f, const char *path, const struct exe
     if (!mm) return -ENOMEM;
     u64 entry, sp;
     struct cred cred = p->cred;
-    int err = exec_image(mm, path, at && at->dir ? at->dir : p->cwd, at, argv, envp, &cred, &entry, &sp, 0);
+    struct vnode *cwd = at && at->dir ? NULL : process_cwd(p);   /* another thread may chdir meanwhile */
+    int err = exec_image(mm, path, cwd || !at ? cwd : at->dir, at, argv, envp, &cred, &entry, &sp, 0);
+    vnode_put(cwd);
     if (err < 0) {
         mm_put(mm);
         return err;
@@ -577,8 +606,7 @@ i64 process_clone(struct interrupt_frame *f, u64 flags, u64 stack, u64 parent_ti
         s.tid = new_id();
         if ((flags & CLONE_PARENT_SETTID) && !put_user_u32(parent_tid, (u32)s.tid)) return -EFAULT;
         if ((flags & CLONE_CHILD_SETTID) && !put_user_u32(child_tid, (u32)s.tid)) return -EFAULT;
-        struct thread *nt;
-        int err = new_user_thread(p, &child, &s, &nt);
+        int err = new_user_thread(p, &child, &s);
         return err < 0 ? err : (i64)s.tid;
     }
 
@@ -609,25 +637,24 @@ i64 process_clone(struct interrupt_frame *f, u64 flags, u64 stack, u64 parent_ti
         u32 v = (u32)s.tid;
         mm_write(c->mm, child_tid, &v, 4, false);   /* cannot be written: the child runs without it, as on Linux */
     }
-    list_add(c);
-    if (flags & CLONE_VFORK) c->refs++;   /* kept until the wait below ends */
-    if (new_user_thread(c, &child, &s, &c->main_thread) < 0) {
-        list_remove(c);
+    s.first = true;
+    s.altstack_sp = t->altstack_sp;
+    s.altstack_size = t->altstack_size;
+    s.altstack_flags = t->altstack_flags;
+    process_ref(c);   /* ours: the child may end and be collected before the lines below */
+    if (new_user_thread(c, &child, &s) < 0) {
         mm_put(c->mm);
         close_files(c);
         kfree(c);
         return -ENOMEM;
     }
-    c->main_thread->altstack_sp = t->altstack_sp;
-    c->main_thread->altstack_size = t->altstack_size;
-    c->main_thread->altstack_flags = t->altstack_flags;
     i64 pid = (i64)c->pid;
     if (flags & CLONE_VFORK) {   /* the parent sleeps until the child exec'd or ended */
         u64 fl = irq_save();
         while (!c->vfork_done) waitqueue_wait(&vfork_wq);
         irq_restore(fl);
-        process_put(c);
     }
+    process_put(c);
     return pid;
 }
 
@@ -762,6 +789,7 @@ i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options
     bool keep = options & WAIT_NOWAIT;   /* waitid's WNOWAIT: report, but leave it waitable */
     u64 f = irq_save();
     struct process *found;
+    i64 found_pid = 0;
     int report = 0;
     for (;;) {
         bool any = false;
@@ -791,6 +819,9 @@ i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options
                 break;
             }
         }
+        /* only a child being collected is still ours after the lock: the others may be collected
+           by another thread, and freed */
+        if (found) found_pid = (i64)found->pid;
         spin_unlock(&list_lock, lf);
         if (found) break;
         if (!any) {
@@ -807,8 +838,7 @@ i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options
         }
     }
     irq_restore(f);
-    i64 r = (i64)found->pid;
-    if (report) return r;
+    if (report) return found_pid;
     *status = wait_status(found);
     parent->cutime += found->utime + found->cutime;   /* times(): a collected child's CPU time */
     parent->cstime += found->stime + found->cstime;
@@ -818,16 +848,26 @@ i64 process_wait_child(struct process *parent, i64 pid, int *status, u64 options
                                     found->stime + found->cstime};
     process_put(found);
     sched_free_dead();
-    return r;
+    return found_pid;
 }
 
 void process_notify_parent(struct process *p) {
     u64 lf = spin_lock(&list_lock);
     struct process *parent = p->parent;
     bool quiet = parent && (parent->sigactions[SIGCHLD].flags & 1);   /* SA_NOCLDSTOP */
+    if (parent) process_ref(parent);
     spin_unlock(&list_lock, lf);
     waitqueue_wake_all(&child_exit_wq);
     if (parent && !quiet) signal_send_process(parent, SIGCHLD);
+    if (parent) process_put(parent);
+}
+
+i64 process_getppid(void) {
+    u64 f = spin_lock(&list_lock);   /* the parent may be ending: it leaves p->parent under this lock */
+    struct process *parent = thread_current()->process->parent;
+    i64 pid = parent ? (i64)parent->pid : 0;
+    spin_unlock(&list_lock, f);
+    return pid;
 }
 
 /* ---- process groups and sessions ------------------------------------------------------- */
@@ -841,10 +881,16 @@ bool process_group_exists(u64 pgid, u64 sid) {
     return found;
 }
 
-i64 process_setpgid(u64 pid, u64 pgid) {
+/* The process `pid` (0: the caller), referenced. */
+static struct process *process_or_self(u64 pid) {
     struct process *me = thread_current()->process;
-    struct process *t = pid == 0 || pid == me->pid ? me : process_by_pid(pid);
-    if (!t || (t != me && t->parent != me)) return -ESRCH;
+    if (pid != 0 && pid != me->pid) return process_by_pid(pid);
+    process_ref(me);
+    return me;
+}
+
+static i64 set_group(struct process *me, struct process *t, u64 pgid) {
+    if (t != me && t->parent != me) return -ESRCH;
     if (t->sid != me->sid || t->sid == t->pid) return -EPERM;   /* another session, or a session leader */
     if ((i64)pgid < 0) return -EINVAL;
     if (pgid == 0) pgid = t->pid;
@@ -853,14 +899,28 @@ i64 process_setpgid(u64 pid, u64 pgid) {
     return 0;
 }
 
+i64 process_setpgid(u64 pid, u64 pgid) {
+    struct process *t = process_or_self(pid);
+    if (!t) return -ESRCH;
+    i64 r = set_group(thread_current()->process, t, pgid);
+    process_put(t);
+    return r;
+}
+
 i64 process_getpgid(u64 pid) {
-    struct process *t = pid == 0 ? thread_current()->process : process_by_pid(pid);
-    return t ? (i64)t->pgid : -ESRCH;
+    struct process *t = process_or_self(pid);
+    if (!t) return -ESRCH;
+    i64 r = (i64)t->pgid;
+    process_put(t);
+    return r;
 }
 
 i64 process_getsid(u64 pid) {
-    struct process *t = pid == 0 ? thread_current()->process : process_by_pid(pid);
-    return t ? (i64)t->sid : -ESRCH;
+    struct process *t = process_or_self(pid);
+    if (!t) return -ESRCH;
+    i64 r = (i64)t->sid;
+    process_put(t);
+    return r;
 }
 
 i64 process_setsid(void) {
@@ -899,7 +959,7 @@ static int signal_each(bool (*wanted)(const struct process *p, const void *arg),
             for (; i > 0 && batch[i - 1]->pid > p->pid; i--) batch[i] = batch[i - 1];
             batch[i] = p;
         }
-        for (int i = 0; i < n; i++) batch[i]->refs++;
+        for (int i = 0; i < n; i++) process_ref(batch[i]);
         spin_unlock(&list_lock, f);
         if (n) last = batch[n - 1]->pid;
         for (int i = 0; i < n; i++) {

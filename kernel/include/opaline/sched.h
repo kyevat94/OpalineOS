@@ -14,6 +14,7 @@
 #define OPALINE_SCHED_H
 
 #include <opaline/cred.h>
+#include <opaline/spinlock.h>
 #include <opaline/types.h>
 
 #define TIMER_HZ        1000
@@ -77,7 +78,9 @@ struct process {
     int stop_sig;
     int report;               /* for the parent's wait4: 1 stopped, 2 continued, 0 nothing new */
     struct waitqueue stop_wq;
-    /* files (stage E5) */
+    /* files (stage E5): another thread may change them at any moment, so they are read, referenced
+       and changed under files_lock (stage E7.8) */
+    spinlock_t files_lock;
     struct file *fds[PROCESS_MAX_FDS];
     u8 fd_flags[PROCESS_MAX_FDS];   /* FD_CLOEXEC */
     struct vnode *cwd;

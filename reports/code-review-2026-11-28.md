@@ -93,6 +93,8 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
 3. **Kernel objects used without a reference** (5 Missed 1, 5.4, 3.F15, 4.6). `get_file`,
    `get_sock` and `process_by_pid` return pointers that another thread can free while the call
    sleeps or is preempted. Fix: take a reference in every caller that can sleep.
+   **Fixed in E7.8**, with M4.2 (2026-11-30, [`e7.8-references.md`](e7.8-references.md)). 3.F2 and 5.2,
+   put in the same sub-stage, were not done and are an open point there.
 4. **`ftruncate` beyond EFS3's 4 GiB map limit** (7.1). Any user can trigger an out-of-bounds kernel
    read and thousands of commits under the file-system lock. Fix: return EFBIG.
 5. **Sleeping in a fault while interrupts are off or a spinlock is held** (2.9, 9.2; 5 Missed 3).

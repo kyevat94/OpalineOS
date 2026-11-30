@@ -366,6 +366,10 @@ static int must_be_dir(struct vnode *dir, const char *name, u32 len) {
 
 /* ---- open files ------------------------------------------------------------------ */
 
+static u64 live_files;
+
+u64 file_count(void) { return __atomic_load_n(&live_files, __ATOMIC_ACQUIRE); }
+
 struct file *file_new(struct vnode *v, u32 flags) {
     struct file *f = kcalloc(1, sizeof *f);
     if (!f) {
@@ -375,6 +379,7 @@ struct file *file_new(struct vnode *v, u32 flags) {
     f->vn = v;
     f->flags = flags;
     f->refs = 1;
+    __atomic_add_fetch(&live_files, 1, __ATOMIC_ACQ_REL);
     return f;
 }
 
@@ -385,6 +390,7 @@ void file_put(struct file *f) {
     if (f->vn->ops->close) f->vn->ops->close(f->vn, f->flags);
     vnode_put(f->vn);
     kfree(f);
+    __atomic_sub_fetch(&live_files, 1, __ATOMIC_ACQ_REL);
 }
 
 /* open() with O_CREAT: the existing file, or a new one. As in Linux, a dangling link names the

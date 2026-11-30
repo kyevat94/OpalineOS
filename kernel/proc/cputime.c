@@ -116,6 +116,7 @@ int cputime_clock(i32 clock, u64 *ns, bool res) {
         struct process *p = id == 0 ? me->process : process_by_pid(id);
         if (!p) err = -EINVAL;
         else cycles = sched_process_cycles(p), ut = p->utime, st = p->stime;
+        if (p && id) process_put(p);
     }
     irq_restore(f);
     if (err) return err;

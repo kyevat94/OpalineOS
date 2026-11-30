@@ -94,6 +94,10 @@ static const struct vnode_ops unix_ops;
 
 static u16 family_of(const struct sock_addr *a) { return (u16)(a->data[0] | a->data[1] << 8); }
 
+static u64 live_sockets;
+
+u64 unix_socket_count(void) { return __atomic_load_n(&live_sockets, __ATOMIC_ACQUIRE); }
+
 static struct usock *usock_new(int type) {
     struct usock *s = kcalloc(1, sizeof *s);
     if (!s) return NULL;
@@ -101,6 +105,7 @@ static struct usock *usock_new(int type) {
     s->refs = 1;
     s->sndbuf = s->rcvbuf = UNIX_SNDBUF;
     s->rcvlowat = 1;
+    __atomic_add_fetch(&live_sockets, 1, __ATOMIC_ACQ_REL);
     return s;
 }
 
@@ -162,6 +167,7 @@ static void usock_put(struct usock *s) {
     if (!last) return;
     msg_free(s->q_head);
     kfree(s);
+    __atomic_sub_fetch(&live_sockets, 1, __ATOMIC_ACQ_REL);
 }
 
 static void cred_now(struct sock_cred *c) {
@@ -307,7 +313,9 @@ static int check_addr(const struct sock_addr *a) {
 static int find_other(const struct sock_addr *a, int type, struct usock **out) {
     struct vnode *v = NULL;
     if (a->data[2]) {
-        int err = vfs_lookup((const char *)a->data + 2, thread_current()->process->cwd, &v);
+        struct vnode *cwd = process_cwd(thread_current()->process);
+        int err = vfs_lookup((const char *)a->data + 2, cwd, &v);
+        vnode_put(cwd);
         if (err) return err;
         err = vfs_permission(v, MAY_WRITE);
         if (!err && v->type != VN_SOCKET) err = -ECONNREFUSED;
@@ -821,7 +829,9 @@ int unix_bind(struct file *f, const struct sock_addr *a) {
         const char *path = (const char *)a->data + 2;
         na.len = (u32)(2 + strlen(path) + 1);
         memcpy(na.data, a->data, na.len);
-        err = vfs_mksock(path, thread_current()->process->cwd, 0777, &v);
+        struct vnode *cwd = process_cwd(thread_current()->process);
+        err = vfs_mksock(path, cwd, 0777, &v);
+        vnode_put(cwd);
         fl = irq_save();
     } else {
         fl = irq_save();
@@ -958,7 +968,9 @@ int unix_connect(struct file *f, const struct sock_addr *a) {
     if (err) return err;
     struct vnode *v = NULL;
     if (a->data[2]) {
-        err = vfs_lookup((const char *)a->data + 2, thread_current()->process->cwd, &v);
+        struct vnode *cwd = process_cwd(thread_current()->process);
+        err = vfs_lookup((const char *)a->data + 2, cwd, &v);
+        vnode_put(cwd);
         if (err) return err;
         err = vfs_permission(v, MAY_WRITE);
         if (!err && v->type != VN_SOCKET) err = -ECONNREFUSED;

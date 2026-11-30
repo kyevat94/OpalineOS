@@ -130,4 +130,6 @@ void unix_put_fds(struct file **fds, u32 n);   /* interrupts on */
 int unix_getsockopt(struct file *f, int level, int name, void *val, int *len);
 int unix_setsockopt(struct file *f, int level, int name, const void *val, int len);
 
+u64 unix_socket_count(void);   /* sockets not yet freed (for the self-tests) */
+
 #endif

@@ -172,6 +172,7 @@ int vfs_open(const char *path, struct vnode *cwd, u32 flags, u32 mode, struct fi
 struct file *file_new(struct vnode *v, u32 flags);   /* takes over the reference to v */
 void file_ref(struct file *f);
 void file_put(struct file *f);
+u64 file_count(void);   /* open files not yet freed (for the self-tests) */
 /* poll() support: a counter that every readiness change bumps, and the queue poll() sleeps on. */
 void vfs_poll_notify(void);
 u64 vfs_poll_generation(void);

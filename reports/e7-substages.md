@@ -22,7 +22,7 @@ above.
 | Fast boot | Self-tests only on request | done | 2026-11-29, 2026-11-30 | `3afa0c0`, `8d535f2` | [`e7-fast-boot.md`](e7-fast-boot.md) |
 | E7.6 | Signal return | done | 2026-11-30 | `9f975ba`, `85a8a16` | [`e7.6-sigreturn.md`](e7.6-sigreturn.md) |
 | E7.7 | `mm_write` and page protection | done | 2026-11-30 | `38b79ec` | [`e7.7-mm-write.md`](e7.7-mm-write.md) |
-| E7.8 | References to kernel objects | pending | | | |
+| E7.8 | References to kernel objects | done (3.F2 and 5.2 open) | 2026-11-30 | this commit | [`e7.8-references.md`](e7.8-references.md) |
 | E7.9 | EFS3: size limits | pending | | | |
 | E7.10 | Sleeping with interrupts off | pending | | | |
 | E7.11 | EFS3 journal | pending | | | |
@@ -38,18 +38,18 @@ above.
 ## Progress
 
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
-- Fixing the review (E7.6 to E7.19, plus the fast boot): **3 of 15** done.
+- Fixing the review (E7.6 to E7.19, plus the fast boot): **4 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **4** are fixed (5.8, 5 Missed 2, 3.F12 and 3.F10), **116** are in a pending sub-stage, and
-  none is left out.
+  missed). **9** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6 and M4.2), **109** are in
+  a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 |
-|---|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | **586** |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | **20** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | **20 of 20, single run** |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | **41** |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 |
+|---|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | **613** |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | **20** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | **20 of 20, single run** |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | **41** |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
@@ -152,6 +152,23 @@ conversation, each one chosen by the owner, each fix with a test that fails with
 - **Not proven by a test:** the static `posixtest` without the fix (the kernel stops at the dynamic one).
 - **Full suite:** 20 of 20 in a single run.
 
+### E7.8 — references to kernel objects (2026-11-30)
+
+- **Findings:** M5.1, rated high, 3.F15 and 5.4, medium, 4.6 and M4.2, low.
+- **Problem:** calls used open files, sockets, the current directory and processes without a reference;
+  another thread's `close()` freed them while the call slept or was preempted. Two threads and a pipe
+  panicked the kernel, and `mmap` could map another file.
+- **Fix:** every lookup gives a reference, dropped on every way out; `poll` and `select` keep their files
+  while they wait, as on Linux; a process enters the list together with its first thread. The same pattern
+  was fixed in `fork`, `spawn`, `wait4`, `getppid`, `tgkill` and signal sending.
+- **Negative gates (QEMU and VirtualBox):** the old code panics or fails for every blocking call tested;
+  with yields at the racy points it uses freed files, processes and children. In QEMU, sabotages of the
+  new code are caught by the leak checks. 27 new checks in `posixtest`.
+- **Not proven by a test:** `send`, `tgkill`, `getppid`, `wait4`, `process_notify_parent` and `spawn` (by
+  reading); two of the race windows were not seen failing in VirtualBox.
+- **Not done:** 3.F2 and 5.2 (see "Open points").
+- **Full suite:** 20 of 20 in a single run.
+
 ## Pending sub-stages
 
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
@@ -163,7 +180,6 @@ M7.1 and M9.3.
 
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
-| **E7.8** References to kernel objects | Descriptors, sockets and processes used without a reference while a call sleeps; a failed `clone` frees the process ignoring its references; user memory used after the mm lock is released | M5.1, 5.4, 3.F15, 4.6, M4.2, 3.F2, 5.2 | high |
 | **E7.9** EFS3: size limits | `ftruncate` beyond 4 GiB reads out of bounds in the kernel; `pwrite` returns ENOSPC for EFBIG/EIO; crafted images: `readdir`, super block and journal bounds | 7.1, M7.2, 7.9, 7.12, M7.1 | high |
 | **E7.10** Sleeping with interrupts off | Page fault under a spinlock can hang the machine: TCSETS copy, `kernel_user_fault` with IF=0, `getrandom` | 2.9, 9.2, M5.3 | medium |
 | **E7.11** EFS3 journal | I/O errors ignored in commit and replay; a failed operation still commits; truncate zeroes the block's tail before the commit; blocks freed in a transaction can be reused in it | 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6 | medium |
@@ -178,6 +194,12 @@ M7.1 and M9.3.
 
 ## Open points
 
+- **3.F2 and 5.2** (low): a program that unmaps its own buffer during a call is killed with SIGSEGV, where
+  Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six
+  files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; for the
+  project owner to decide.
+- **`vm.py` and a VirtualBox hiccup**: an empty answer of `list vms` is taken for a missing VM. Noticed in
+  E7.8; for E7.19.
 - **Time limits are tight** on a busy host (exception tests at 120 s, `test_tarfile` in a 2700 s session).
   Opened by E7.6; for E7.19.
 - **Suspicion, not verified:** when `rt_sigreturn` restores `rax = -EINTR`, the kernel may treat it as a

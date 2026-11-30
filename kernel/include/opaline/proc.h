@@ -61,7 +61,8 @@ struct mm;
  * Starts a program file. `argv` and `envp` are NULL-terminated (may be NULL; envp NULL
  * gives the default environment). With a parent, the child inherits its open files and
  * current directory; without one, descriptors 0-2 are the terminal and the directory
- * is "/". NULL on error (`error` says why).
+ * is "/". NULL on error (`error` says why). With a parent the result is referenced (process_put):
+ * the child may end, and another thread collect it, at any moment.
  */
 #define SPAWN_FOREGROUND 1   /* the child gets a process group of its own, in the terminal's foreground */
 struct process *process_spawn_path(const char *path, const char *const *argv, struct process *parent, int flags,
@@ -121,8 +122,16 @@ struct exec_at {
 int process_execve(struct interrupt_frame *f, const char *path, const struct exec_at *at, const char *const *argv,
                    const char *const *envp);
 
-struct process *process_by_pid(u64 pid);       /* NULL if none (or a zombie) */
+/* References: what keeps the struct while a pointer to it is used (the process may end meanwhile). */
+void process_ref(struct process *p);
+void process_put(struct process *p);
+struct process *process_by_pid(u64 pid);       /* referenced; NULL if none (or a zombie) */
+/* A thread has no references: use the result with interrupts off since before the call, or only
+   compare it with NULL. */
 struct thread *thread_by_tid(u64 tid);
+i64 process_getppid(void);
+struct vnode *process_cwd(struct process *p);   /* its current directory, referenced */
+u64 process_count(void);                        /* processes not yet freed (for the self-tests) */
 /* Ends the process because of signal `sig` (every thread leaves at its next return to user mode). */
 void process_kill(struct process *p, int sig);
 

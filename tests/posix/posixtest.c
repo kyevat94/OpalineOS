@@ -25,7 +25,9 @@
  * mapping (whose unsynced changes a new private mapping shows); and, since
  * stage E7.6, rt_sigreturn while another thread changes the signal frame,
  * and addresses that are not canonical in registers the kernel loads; and,
- * since stage E7.7, CLONE_CHILD_SETTID with addresses the program cannot write.
+ * since stage E7.7, CLONE_CHILD_SETTID with addresses the program cannot write;
+ * and, since stage E7.8, calls that block while another thread closes what they
+ * use, and that no call leaves a reference behind.
  * "posixtest rawkeys", "vmin", "flushraw", "sleep" and "env NAME" are used by the shell test.
  * Prints "ok"/"FAIL" per check and ends with exit code 0 only if all passed.
  */
@@ -4390,6 +4392,646 @@ static void test_child_settid(void) {
     unlink(path);
 }
 
+/* ---- references to kernel objects (stage E7.8) ------------------------------------------ */
+
+/* A call that blocks in another thread while this one closes what it uses. As on Linux the call keeps
+   its file: the close neither ends it nor closes the file until it returns. */
+struct rf_call {
+    int kind, fd, timeout;
+    volatile int started, done;
+    long r;
+    int err;
+    char buf[8];
+    short revents;
+    pthread_t t;
+};
+
+enum { RF_READ, RF_READV, RF_WRITE, RF_RECV, RF_RECVMSG, RF_ACCEPT, RF_POLL, RF_POLL_MANY, RF_SELECT };
+
+static long rf_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void rf_sleep(long ms) {
+    struct timespec ts = {ms / 1000, ms % 1000 * 1000000};
+    nanosleep(&ts, NULL);
+}
+
+static void *rf_thread(void *arg) {
+    struct rf_call *c = arg;
+    struct iovec iov[2] = {{c->buf, 1}, {c->buf + 1, 1}};
+    struct msghdr mh = {.msg_iov = iov, .msg_iovlen = 1};
+    struct pollfd p[40];
+    for (int i = 0; i < 40; i++) p[i] = (struct pollfd){i ? -1 : c->fd, POLLIN, 0};
+    struct timeval tv = {c->timeout / 1000, c->timeout % 1000 * 1000};
+    fd_set set;
+    c->started = 1;
+    switch (c->kind) {
+    case RF_READ: c->r = read(c->fd, c->buf, 8); break;
+    case RF_READV: c->r = readv(c->fd, iov, 2); break;
+    case RF_WRITE: c->r = write(c->fd, "wxyz", 4); break;
+    case RF_RECV: c->r = recv(c->fd, c->buf, 8, 0); break;
+    case RF_RECVMSG: c->r = recvmsg(c->fd, &mh, 0); break;
+    case RF_ACCEPT: c->r = accept(c->fd, NULL, NULL); break;
+    case RF_POLL: c->r = poll(p, 1, c->timeout); break;
+    case RF_POLL_MANY: c->r = poll(p, 40, c->timeout); break;   /* more than fit on the kernel's stack */
+    default:
+        FD_ZERO(&set);
+        FD_SET(c->fd, &set);
+        c->r = select(c->fd + 1, &set, NULL, NULL, &tv);
+    }
+    c->err = errno;
+    c->revents = p[0].revents;
+    c->done = 1;
+    return NULL;
+}
+
+/* Starts the call and gives it time to block; false if it did not. */
+static int rf_start(struct rf_call *c, int kind, int fd, int timeout) {
+    memset(c, 0, sizeof *c);
+    c->kind = kind, c->fd = fd, c->timeout = timeout;
+    if (pthread_create(&c->t, NULL, rf_thread, c) != 0) return 0;
+    while (!c->started) rf_sleep(1);
+    rf_sleep(10);
+    return !c->done;
+}
+
+/* Closes the descriptor the call uses, then makes new objects of the same sizes, so that memory freed
+   too early does not keep its contents. True if the call goes on. */
+static int rf_close(struct rf_call *c) {
+    int p[8][2], ok = close(c->fd) == 0;
+    for (int i = 0; i < 8; i++) pipe(p[i]);
+    rf_sleep(10);
+    for (int i = 0; i < 8; i++) close(p[i][0]), close(p[i][1]);
+    return ok && !c->done;
+}
+
+static int rf_addr(struct sockaddr_un *a, const char *name) {   /* an abstract name; its length */
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    strcpy(a->sun_path + 1, name);
+    return (int)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(name));
+}
+
+static void rf_blocked_calls(void) {
+    struct rf_call c;
+    int p[2], q[2], s[2];
+    char b[8];
+    struct sockaddr_un a;
+
+    pipe(p);
+    int ok = rf_start(&c, RF_READ, p[0], 0);
+    CHECK(ok && rf_close(&c), "read: closing the pipe's descriptor in another thread does not end it");
+    CHECK(write(p[1], "x", 1) == 1, "read: its pipe still has a reader");
+    close(p[1]);
+    pthread_join(c.t, NULL);
+    CHECK(c.r == 1 && c.buf[0] == 'x', "read: it gets what is written");
+
+    pipe(p);
+    ok = rf_start(&c, RF_READ, p[0], 0);
+    ok = ok && rf_close(&c);
+    close(p[1]);   /* the last writer */
+    pthread_join(c.t, NULL);
+    CHECK(ok && c.r == 0, "read: end of file once the last writer closes too");
+
+    pipe(p);
+    pipe(q);
+    write(q[1], "ZZ", 2);
+    ok = rf_start(&c, RF_READV, p[0], 0);
+    dup2(q[0], p[0]);   /* the descriptor names another pipe now */
+    rf_sleep(5);
+    long w = write(p[1], "ab", 2);
+    if (w != 2) close(p[1]);   /* no reader: the call would wait for ever */
+    pthread_join(c.t, NULL);
+    CHECK(ok && w == 2 && c.r == 2 && c.buf[0] == 'a' && c.buf[1] == 'b', "readv: the whole vector comes from one file");
+    close(p[0]), close(p[1]), close(q[0]), close(q[1]);
+
+    pipe(p);
+    static char full[65536];
+    fcntl(p[1], F_SETFL, O_NONBLOCK);
+    while (write(p[1], full, 4096) > 0) {}
+    fcntl(p[1], F_SETFL, 0);
+    ok = rf_start(&c, RF_WRITE, p[1], 0);
+    ok = ok && rf_close(&c);
+    while (read(p[0], full, sizeof full) > 0 && full[0] != 'w') {}
+    pthread_join(c.t, NULL);
+    CHECK(ok && c.r == 4 && !memcmp(full, "wxyz", 4), "write: it ends after its descriptor was closed");
+    CHECK(read(p[0], b, 1) == 0, "write: and only then is there no writer");
+    close(p[0]);
+
+    for (int kind = RF_RECV; kind <= RF_RECVMSG; kind++) {
+        socketpair(AF_UNIX, kind == RF_RECV ? SOCK_STREAM : SOCK_DGRAM, 0, s);
+        ok = rf_start(&c, kind, s[0], 0);
+        ok = ok && rf_close(&c);
+        long sent = send(s[1], "m", 1, MSG_NOSIGNAL);
+        if (sent != 1) shutdown(s[1], SHUT_RDWR);
+        close(s[1]);
+        pthread_join(c.t, NULL);
+        CHECK(ok && sent == 1 && c.r == 1 && c.buf[0] == 'm',
+              kind == RF_RECV ? "recv: closing its socket in another thread does not end it"
+                              : "recvmsg: nor this, on a datagram socket");
+    }
+
+    int len = rf_addr(&a, "rf-listener");
+    int l = socket(AF_UNIX, SOCK_STREAM, 0), k = socket(AF_UNIX, SOCK_STREAM, 0);
+    bind(l, (void *)&a, (socklen_t)len);
+    listen(l, 4);
+    ok = rf_start(&c, RF_ACCEPT, l, 0);
+    ok = ok && rf_close(&c);
+    int conn = connect(k, (void *)&a, (socklen_t)len);
+    pthread_join(c.t, NULL);
+    CHECK(ok && conn == 0 && c.r >= 0 && write(k, "c", 1) == 1 && read((int)c.r, b, 1) == 1,
+          "accept: closing the listener in another thread does not end it, and a client still connects");
+    if (c.r >= 0) close((int)c.r);
+    close(k);
+    k = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect(k, (void *)&a, (socklen_t)len) == -1 && errno == ECONNREFUSED,
+          "accept: the listener goes once it returned");
+    close(k);
+
+    for (int kind = RF_POLL; kind <= RF_POLL_MANY; kind++) {
+        pipe(p);
+        ok = rf_start(&c, kind, p[0], 2000);
+        ok = ok && rf_close(&c);
+        long w = write(p[1], "x", 1);
+        pthread_join(c.t, NULL);
+        CHECK(ok && w == 1 && c.r == 1 && c.revents == POLLNVAL,
+              kind == RF_POLL ? "poll: a close in another thread is seen (POLLNVAL) only when the file is ready"
+                              : "poll of 40 entries: the same");
+        close(p[1]);
+    }
+    for (int kind = RF_POLL; kind <= RF_SELECT; kind += RF_SELECT - RF_POLL) {
+        pipe(p);
+        long t = rf_now_ms();
+        ok = rf_start(&c, kind, p[0], 60);
+        close(p[0]);
+        pthread_join(c.t, NULL);
+        t = rf_now_ms() - t;
+        if (kind == RF_POLL) CHECK(ok && t >= 55 && c.r == 1 && c.revents == POLLNVAL, "poll: or when the time passes");
+        else CHECK(ok && t >= 55 && c.r == 0, "select: a descriptor closed meanwhile is never ready");
+        close(p[1]);
+    }
+}
+
+/* Every call that takes a descriptor drops its reference on every way out. Each one runs on a fresh
+   object, then the object's only descriptor is closed and something that happens only when the last
+   reference goes must have happened: a pipe or socket reads end of file, a listener refuses, an
+   unlinked file or directory gives its inode back. */
+static struct iovec rf_iov[2];
+static char rf_buf[512];
+static void *const rf_bad = (void *)0x10;   /* not mapped */
+
+static void rf_op_io(int fd, int n) {
+    struct stat st;
+    struct statfs fs;
+    struct pollfd many[20];
+    struct timeval tv = {0, 0};
+    fd_set set;
+    off_t off = 0;
+    long r = 0;
+    int v = 0;
+    switch (n) {
+    case 0: r = write(fd, "", 0); break;
+    case 1: r = write(fd, rf_bad, 4); break;
+    case 2: r = read(fd, rf_buf, 0); break;
+    case 3: r = read(fd, rf_bad, 4); break;
+    case 4: r = pread(fd, rf_buf, 1, 0); break;
+    case 5: r = pwrite(fd, "", 0, -1); break;
+    case 6: r = readv(fd, rf_bad, 1); break;
+    case 7: r = writev(fd, rf_iov, 2000); break;
+    case 8: r = preadv(fd, rf_iov, 1, 0); break;
+    case 9: r = pwritev(fd, rf_iov, 1, -5); break;
+    case 10: r = syscall(SYS_preadv2, fd, rf_iov, 1, -1L, -1L, 0x4000); break;
+    case 11: r = syscall(SYS_pwritev2, fd, rf_iov, 0, -1L, -1L, 0x2); break;
+    case 12: r = sendfile(fd, fd, NULL, 4); break;
+    case 13: r = sendfile(fd, 999, NULL, 4); break;
+    case 14: r = sendfile(999, fd, NULL, 4); break;
+    case 15: r = copy_file_range(fd, &off, fd, NULL, 4, 0); break;
+    case 16: r = copy_file_range(fd, NULL, 999, NULL, 4, 0); break;
+    case 17: r = fstat(fd, &st); break;
+    case 18: r = syscall(SYS_fstat, fd, rf_bad); break;
+    case 19: r = fstatat(fd, "x", &st, 0); break;
+    case 20: r = fstatat(fd, "", &st, AT_EMPTY_PATH); break;
+    case 21: r = lseek(fd, 0, SEEK_CUR); break;
+    case 22: r = lseek(fd, 0, 77); break;
+    case 23: r = ioctl(fd, FIONBIO, &v); break;
+    case 24: r = ioctl(fd, FIONBIO, rf_bad); break;
+    case 25: r = ioctl(fd, TIOCGWINSZ, rf_buf); break;
+    case 26: r = dup(fd); if (r >= 0) close((int)r); break;
+    case 27: r = fcntl(fd, F_DUPFD, 100000); break;
+    case 28: r = fcntl(fd, F_DUPFD_CLOEXEC, 3); if (r >= 0) close((int)r); break;
+    case 29: r = fcntl(fd, F_GETFL); break;
+    case 30: r = fcntl(fd, F_GETPIPE_SZ); break;
+    case 31: r = fcntl(fd, 12345); break;
+    case 32: r = dup2(fd, fd); break;
+    case 33: r = dup2(fd, 100000); break;
+    case 34: r = dup2(fd, 200); if (r >= 0) close(200); break;
+    case 35: r = dup3(fd, fd, 0); break;
+    case 36: r = dup3(fd, 200, 0x4000); break;
+    case 37: r = ftruncate(fd, 10); break;
+    case 38: r = ftruncate(fd, -1); break;
+    case 39: r = fsync(fd); break;
+    case 40: r = syscall(SYS_flock, fd, 1); break;
+    case 41: r = syscall(SYS_getdents64, fd, rf_buf, sizeof rf_buf); break;
+    case 42: r = syscall(SYS_getdents64, fd, rf_buf, 1); break;
+    case 43: r = fstatfs(fd, &fs); break;
+    case 44: r = syscall(SYS_fstatfs, fd, rf_bad); break;
+    case 45: r = syscall(SYS_fallocate, fd, 0, 0L, 4096L); break;
+    case 46: r = syscall(SYS_fallocate, fd, 77, 0L, 4096L); break;
+    case 47: r = syscall(SYS_fadvise64, fd, 0L, 0L, 0); break;
+    case 48: r = fchmod(fd, 0600); break;
+    case 49: r = fchown(fd, -1, -1); break;
+    case 50: r = futimens(fd, NULL); break;
+    case 51: r = fchdir(fd); if (r == 0) chdir("/"); break;
+    case 52: {
+        void *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m != MAP_FAILED) munmap(m, 4096);
+        break;
+    }
+    case 53: {
+        void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) munmap(m, 4096);
+        break;
+    }
+    case 54: mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 1); break;
+    case 55: for (int i = 0; i < 20; i++) many[i] = (struct pollfd){fd, POLLIN | POLLOUT, 0};
+             r = poll(many, 20, 1); break;
+    case 56: many[0] = (struct pollfd){fd, 0, 0}; r = poll(many, 1, 2); break;
+    case 57: FD_ZERO(&set); FD_SET(fd, &set); r = select(fd + 1, NULL, NULL, &set, &tv); break;
+    case 58: r = openat(fd, "x", O_RDONLY); if (r >= 0) close((int)r); break;
+    case 59: r = openat(fd, "x", O_RDONLY | O_DIRECTORY); if (r >= 0) close((int)r); break;
+    case 60: r = mkdirat(fd, "d", 0700); unlinkat(fd, "d", AT_REMOVEDIR); break;
+    case 61: r = unlinkat(fd, "nothing", 0); break;
+    case 62: r = renameat(fd, "nothing", fd, "y"); break;
+    case 63: r = linkat(fd, "nothing", fd, "y", 0); break;
+    case 64: r = symlinkat("t", fd, "x/y/z"); break;
+    case 65: r = readlinkat(fd, "x", rf_buf, sizeof rf_buf); break;
+    case 66: r = faccessat(fd, "x", R_OK, 0); break;
+    case 67: r = fchmodat(fd, "nothing", 0600, 0); break;
+    case 68: r = mknodat(fd, "nothing/x", S_IFREG | 0600, 0); break;
+    case 69: r = syscall(SYS_execveat, fd, "nothing", NULL, NULL, 0); break;
+    case 70: r = syscall(SYS_execveat, fd, "", NULL, NULL, AT_EMPTY_PATH); break;   /* not executable */
+    case 71: r = syscall(SYS_execveat, fd, "", rf_bad, NULL, AT_EMPTY_PATH); break;
+    case 72: r = syscall(SYS_fchmodat2, fd, "", 0600, AT_EMPTY_PATH); break;
+    case 73: r = renameat(fd, "nothing", 999, "y"); break;
+    case 74: r = listen(fd, 1); break;   /* not a socket */
+    case 75: r = send(fd, "", 0, 0); break;
+    }
+    (void)r;
+}
+#define RF_IO_OPS 76
+
+static void rf_op_sock(int fd, int n) {
+    struct sockaddr_un a = {0};
+    socklen_t len = sizeof a, one = 4;
+    int v = 0;
+    long r = 0;
+    char ctl[CMSG_SPACE(2 * sizeof(int))];
+    struct iovec iov = {rf_buf, 1};
+    struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1}, bad = {.msg_iov = rf_bad, .msg_iovlen = 1};
+    struct mmsghdr mm[2] = {{.msg_hdr = mh}, {.msg_hdr = mh}};
+    switch (n) {
+    case 0: r = recv(fd, rf_buf, 4, MSG_DONTWAIT); break;
+    case 1: r = recv(fd, rf_bad, 4, MSG_DONTWAIT); break;
+    case 2: r = recvfrom(fd, rf_buf, 4, MSG_DONTWAIT, rf_bad, &len); break;
+    case 3: r = send(fd, rf_bad, 4, 0); break;
+    case 4: r = send(fd, "", 1, MSG_OOB); break;
+    case 5: r = sendto(fd, "", 1, 0, (void *)&a, 2); break;
+    case 6: r = recvmsg(fd, &mh, MSG_DONTWAIT); break;
+    case 7: r = recvmsg(fd, &bad, MSG_DONTWAIT); break;
+    case 8: r = sendmsg(fd, &bad, 0); break;
+    case 9: r = syscall(SYS_recvmmsg, fd, mm, 2, MSG_DONTWAIT, NULL); break;
+    case 10: r = syscall(SYS_recvmmsg, fd, rf_bad, 2, MSG_DONTWAIT, NULL); break;
+    case 11: r = syscall(SYS_sendmmsg, fd, rf_bad, 2, 0); break;
+    case 12: r = getsockname(fd, (void *)&a, &len); break;
+    case 13: r = getpeername(fd, rf_bad, &len); break;
+    case 14: r = getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &one); break;
+    case 15: r = getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, rf_bad); break;
+    case 16: r = getsockopt(fd, 77, 1, &v, &one); break;
+    case 17: r = setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &v, 4); break;
+    case 18: r = setsockopt(fd, SOL_SOCKET, SO_PASSCRED, rf_bad, 4); break;
+    case 19: r = listen(fd, 1); break;
+    case 20: r = accept4(fd, NULL, NULL, 77); break;
+    case 21: r = accept(fd, NULL, NULL); break;   /* not listening */
+    case 22: r = accept(fd, rf_bad, rf_bad); break;
+    case 23: r = bind(fd, rf_bad, 10); break;
+    case 24: r = connect(fd, rf_bad, 10); break;
+    case 25: a.sun_family = AF_UNIX; strcpy(a.sun_path, "/tmp/nothing"); r = connect(fd, (void *)&a, sizeof a); break;
+    case 26: r = shutdown(fd, 77); break;
+    case 27: r = getdents(fd, (void *)rf_buf, sizeof rf_buf); break;
+    case 28: case 29: {   /* descriptors passed: one good and one bad; a control message cut short */
+        memset(ctl, 0, sizeof ctl);
+        mh.msg_control = ctl;
+        mh.msg_controllen = sizeof ctl;
+        struct cmsghdr *h = CMSG_FIRSTHDR(&mh);
+        h->cmsg_level = SOL_SOCKET;
+        h->cmsg_type = SCM_RIGHTS;
+        h->cmsg_len = n == 28 ? CMSG_LEN(2 * sizeof(int)) : 4000;
+        int fds[2] = {fd, 999};
+        memcpy(CMSG_DATA(h), fds, sizeof fds);
+        r = sendmsg(fd, &mh, 0);
+        break;
+    }
+    }
+    (void)r;
+}
+#define RF_SOCK_OPS 30
+
+static long rf_free_inodes(void) {
+    struct statfs s;
+    return statfs("/tmp", &s) == 0 ? (long)s.f_ffree : -1;
+}
+
+static void rf_leaks(void) {
+    int p[2], s[2], bad = 0;
+    char b, cwd[256];
+    getcwd(cwd, sizeof cwd);
+    rf_iov[0] = rf_iov[1] = (struct iovec){rf_buf, 0};
+    for (int n = 0; n < RF_IO_OPS; n++) {
+        pipe(p);
+        fcntl(p[0], F_SETFL, O_NONBLOCK);
+        rf_op_io(p[1], n);
+        close(p[1]);
+        while ((errno = 0, read(p[0], &b, 1)) == 1) {}
+        if (errno) bad++, printf("  pipe: a reference is left by call %d\n", n);
+        close(p[0]);
+    }
+    CHECK(!bad, "76 calls on a pipe, each then closed: no reference left");
+
+    bad = 0;
+    for (int n = 0; n < RF_IO_OPS + RF_SOCK_OPS; n++)
+        for (int type = 0; type < 2; type++) {
+            socketpair(AF_UNIX, type ? SOCK_SEQPACKET : SOCK_STREAM, 0, s);
+            if (n < RF_IO_OPS) {
+                fcntl(s[0], F_SETFL, O_NONBLOCK);
+                rf_op_io(s[0], n);
+            } else {
+                rf_op_sock(s[0], n - RF_IO_OPS);
+            }
+            close(s[0]);
+            long r;
+            for (int i = 0; i < 8 && (r = recv(s[1], &b, 1, MSG_DONTWAIT)) > 0; i++) {}
+            if (r < 0 && errno == ECONNRESET) r = recv(s[1], &b, 1, MSG_DONTWAIT);
+            if (r == 0) r = recv(s[1], &b, 1, MSG_DONTWAIT);   /* a message of no bytes is not the end of file */
+            if (r != 0) bad++, printf("  socket: a reference is left by call %d (type %d)\n", n, type);
+            close(s[1]);
+        }
+    CHECK(!bad, "106 calls on a stream and on a seqpacket socket: no reference left");
+
+    struct sockaddr_un a;
+    int len = rf_addr(&a, "rf-leak"), k = socket(AF_UNIX, SOCK_STREAM, 0);
+    int l = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    bind(l, (void *)&a, (socklen_t)len);
+    listen(l, 4);
+    accept(l, NULL, NULL);
+    connect(k, (void *)&a, (socklen_t)len);
+    int taken[256], nt = 0, t;
+    while (nt < 256 && (t = dup(l)) >= 0) taken[nt++] = t;
+    int full = accept(l, NULL, NULL) == -1 && errno == EMFILE && pipe(p) == -1 && errno == EMFILE &&
+               socketpair(AF_UNIX, SOCK_STREAM, 0, s) == -1 && errno == EMFILE && dup(l) == -1 && errno == EMFILE &&
+               open("/dev/null", O_RDONLY) == -1 && errno == EMFILE;
+    /* one free descriptor is not enough for a pair, which must then leave it free */
+    close(taken[--nt]);
+    full = full && pipe(p) == -1 && errno == EMFILE && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == -1 &&
+           errno == EMFILE && (t = dup(l)) == taken[nt];
+    taken[nt++] = t;
+    while (nt) close(taken[--nt]);
+    CHECK(full, "with no descriptor free, accept, pipe, socketpair, dup and open fail with EMFILE");
+    int acc = accept(l, NULL, NULL);
+    CHECK(acc >= 0, "accept failed without taking the connection");
+    close(acc);
+    close(l);
+    close(k);
+    k = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(connect(k, (void *)&a, (socklen_t)len) == -1 && errno == ECONNREFUSED, "and no reference to the listener is left");
+    close(k);
+
+    long before = rf_free_inodes();
+    bad = 0;
+    for (int n = 0; n < RF_IO_OPS; n++) {
+        int fd = open("/tmp/rf.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+        rf_op_io(fd, n);
+        unlink("/tmp/rf.bin");
+        close(fd);
+        if (rf_free_inodes() != before) {
+            bad++, printf("  file: a reference is left by call %d\n", n);
+            before = rf_free_inodes();
+        }
+    }
+    CHECK(!bad, "the same calls on a file: its inode is free again");
+    bad = 0;
+    for (int n = 0; n < RF_IO_OPS; n++) {
+        mkdir("/tmp/rf.dir", 0700);
+        int fd = open("/tmp/rf.dir", O_RDONLY | O_DIRECTORY);
+        rf_op_io(fd, n);
+        unlinkat(fd, "x", 0);
+        rmdir("/tmp/rf.dir");
+        close(fd);
+        if (rf_free_inodes() != before) {
+            bad++, printf("  directory: a reference is left by call %d\n", n);
+            before = rf_free_inodes();
+        }
+    }
+    CHECK(!bad, "and on a directory");
+
+    /* the current directory */
+    struct stat st;
+    struct statfs fs;
+    char *none[] = {"none", NULL};
+    mkdir("/tmp/rf.dir", 0700);
+    chdir("/tmp/rf.dir");
+    int fd = open("f", O_RDWR | O_CREAT, 0600);
+    close(fd);
+    open("nothing", O_RDONLY);
+    stat("f", &st);
+    stat("nothing", &st);
+    statfs("f", &fs);
+    statfs("nothing", &fs);
+    truncate("f", 3);
+    truncate("nothing", 3);
+    chdir("nothing");
+    chdir("f");
+    access("f", R_OK);
+    mkdir("d", 0700);
+    rmdir("d");
+    link("f", "g");
+    rename("g", "h");
+    symlink("f", "s");
+    readlink("s", rf_buf, sizeof rf_buf);
+    chmod("f", 0644);
+    lchown("s", -1, -1);
+    utimensat(AT_FDCWD, "f", NULL, 0);
+    syscall(SYS_fchmodat2, AT_FDCWD, "", 0700, AT_EMPTY_PATH);
+    mkfifo("p", 0600);
+    char got[256];
+    getcwd(got, sizeof got);
+    int named = !strcmp(got, "/tmp/rf.dir");
+    getcwd(got, 2);
+    execv("nothing", none);
+    execv("f", none);
+    struct sockaddr_un la = {.sun_family = AF_UNIX, .sun_path = "sock"};
+    l = socket(AF_UNIX, SOCK_STREAM, 0);
+    k = socket(AF_UNIX, SOCK_STREAM, 0);
+    int dg = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int conn = bind(l, (void *)&la, sizeof la) == 0 && listen(l, 1) == 0 && connect(k, (void *)&la, sizeof la) == 0;
+    sendto(dg, "x", 1, 0, (void *)&la, sizeof la);   /* EPROTOTYPE */
+    bind(dg, (void *)&la, sizeof la);                /* EADDRINUSE */
+    close(l), close(k), close(dg);
+    int status = 0;
+    pid_t c = fork();
+    if (c == 0) _exit(chdir("/") == 0 ? 3 : 4);
+    waitpid(c, &status, 0);
+    chdir(cwd);
+    remove_tree("/tmp/rf.dir");
+    CHECK(named && conn && exited_with(status, 3) && rf_free_inodes() == before,
+          "relative paths, getcwd, exec, sockets and fork: no reference to the current directory left");
+
+    /* programs: execveat of an open file, posix_spawn with a directory; the child takes nothing with it */
+    c = fork();
+    if (c == 0) {
+        char *av[] = {"posixtest", "spawn-child", NULL};
+        int self = open(self_path, O_RDONLY);
+        syscall(SYS_execveat, self, "", av, environ, AT_EMPTY_PATH);
+        _exit(1);
+    }
+    waitpid(c, &status, 0);
+    CHECK(exited_with(status, 9), "execveat of an open file");
+
+    /* processes: the kernel's self-test counts the process structures once this program ended */
+    c = fork();
+    if (c == 0) {
+        pause();
+        _exit(0);
+    }
+    clockid_t ck;
+    struct timespec ts;
+    int ok = kill(c, 0) == 0 && getpgid(c) == getpgrp() && getsid(c) == getsid(0) && setpgid(c, c) == 0 &&
+             getpgid(c) == c && setpgid(c, -1) == -1 && errno == EINVAL && setpgid(1, 1) == -1 && errno == ESRCH &&
+             clock_getcpuclockid(c, &ck) == 0 && clock_gettime(ck, &ts) == 0 && clock_getres(ck, &ts) == 0 &&
+             syscall(SYS_tgkill, c, c, 0) == 0 && syscall(SYS_tkill, c, SIGKILL) == 0 && waitpid(c, &status, 0) == c &&
+             WIFSIGNALED(status) && kill(c, 0) == -1 && errno == ESRCH && getpgid(c) == -1 && errno == ESRCH &&
+             syscall(SYS_tgkill, c, c, 0) == -1 && errno == ESRCH;
+    CHECK(ok, "kill, tkill, getpgid, getsid, setpgid and CPU clocks of a child, before and after it ended");
+}
+
+/* Two threads use the same descriptor, current directory and children as fast as they can. Whether a
+   switch falls inside a call is chance: without the fix this fails for certain only in a kernel made
+   to yield there (reports/e7.8-references.md). */
+static volatile int rf_stop, rf_wrong, rf_x;
+static volatile pid_t rf_child;
+static volatile long rf_turns[2];
+
+static void *rf_use_files(void *arg) {   /* rf_x is rf.x or a pipe, never another file */
+    char b, name[64];
+    struct stat st;
+    (void)arg;
+    while (!rf_stop) {
+        char *m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, rf_x, 0);
+        if (m != MAP_FAILED) {
+            if (m[0] != 'X') rf_wrong |= 1;
+            munmap(m, 4096);
+        } else if (errno != ENODEV) rf_wrong |= 2;
+        if (pread(rf_x, &b, 1, 0) == 1 ? b != 'X' : errno != ESPIPE) rf_wrong |= 4;
+        if (fstat(rf_x, &st) != 0 || !(S_ISFIFO(st.st_mode) || (S_ISREG(st.st_mode) && st.st_size == 1))) rf_wrong |= 8;
+        int d = dup(rf_x);
+        if (d < 0) rf_wrong |= 16;
+        close(d);
+        if (fchdir(rf_x) == 0 || errno != ENOTDIR) rf_wrong |= 32;
+        if (stat("rf.x", &st) != 0 && errno != ENOENT) rf_wrong |= 64;
+        if (!getcwd(name, sizeof name) || (strcmp(name, "/tmp") && strcmp(name, "/tmp/rf.dir"))) rf_wrong |= 128;
+        rf_turns[0]++;
+    }
+    return NULL;
+}
+
+static void *rf_use_processes(void *arg) {
+    clockid_t ck;
+    (void)arg;
+    while (!rf_stop) {
+        pid_t c = rf_child;
+        if (kill(c, 0) != 0 && errno != ESRCH) rf_wrong |= 1;
+        if (getpgid(c) != getpgrp() && errno != ESRCH) rf_wrong |= 2;
+        if (syscall(SYS_tgkill, c, c, 0) != 0 && errno != ESRCH) rf_wrong |= 4;
+        if (kill(-1, 0) != 0 && errno != ESRCH) rf_wrong |= 8;
+        if (kill(0, 0) != 0) rf_wrong |= 16;
+        clock_getcpuclockid(c, &ck);
+        rf_turns[0]++;
+    }
+    return NULL;
+}
+
+static void rf_race(const char *what, void *(*user)(void *), long ms) {
+    char cwd[256];
+    int pz[2], n = 0;
+    pthread_t t;
+    getcwd(cwd, sizeof cwd);
+    chdir("/tmp");
+    mkdir("/tmp/rf.dir", 0700);
+    for (const char *f = "x"; f; f = *f == 'x' ? "y" : NULL) {
+        char name[16];
+        snprintf(name, sizeof name, "/tmp/rf.%s", f);
+        int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        write(fd, *f == 'x' ? "X" : "Y", 1);
+        close(fd);
+    }
+    pipe(pz);
+    rf_stop = rf_wrong = 0;
+    rf_turns[0] = rf_turns[1] = 0;
+    rf_x = open("/tmp/rf.x", O_RDONLY);
+    rf_child = getpid();
+    struct sigaction ign = {.sa_handler = SIG_IGN}, old;
+    if (user == rf_use_processes) sigaction(SIGCHLD, &ign, &old);   /* children are collected as they end */
+    pthread_create(&t, NULL, user, NULL);
+    /* at most 200 children: the kernel does not reuse the addresses of thread stacks, so each thread
+       ever made costs page-table memory, which the kernel's self-test counts */
+    for (long end = rf_now_ms() + ms; n < (user == rf_use_processes ? 200 : 100000); n++) {
+        if (rf_now_ms() >= end && rf_turns[0] >= 3) break;
+        if (n % 16 == 0) sched_yield();   /* all 200 children could fit in one time slice */
+        if (user == rf_use_processes) {
+            pid_t c = fork();
+            if (c == 0) _exit(0);
+            if (c < 0) rf_wrong |= 256;
+            else rf_child = c;
+        } else {
+            dup2(pz[0], rf_x);                        /* closes rf.x, unless a call is using it */
+            int other = open("/tmp/rf.y", O_RDONLY);  /* may take the memory of what was closed */
+            chdir("/tmp/rf.dir");
+            chdir("/tmp");
+            int again = open("/tmp/rf.x", O_RDONLY);
+            dup2(again, rf_x);
+            close(again);
+            close(other);
+        }
+        rf_turns[1]++;
+    }
+    rf_stop = 1;
+    pthread_join(t, NULL);
+    if (user == rf_use_processes) {
+        while (wait(NULL) > 0) {}
+        sigaction(SIGCHLD, &old, NULL);
+    }
+    close(rf_x), close(pz[0]), close(pz[1]);
+    chdir(cwd);
+    rmdir("/tmp/rf.dir");
+    unlink("/tmp/rf.x");
+    unlink("/tmp/rf.y");
+    if (rf_wrong) printf("  wrong results: %#x\n", rf_wrong);
+    CHECK(!rf_wrong && rf_turns[0] > 0 && rf_turns[1] > 0, what);
+}
+
+static void test_references(void) {
+    puts("references to files, sockets, directories and processes:");
+    struct sigaction ign = {.sa_handler = SIG_IGN}, old;
+    sigaction(SIGPIPE, &ign, &old);
+    rf_blocked_calls();
+    rf_leaks();
+    sigaction(SIGPIPE, &old, NULL);
+    rf_race("files and the current directory used by one thread while another changes them", rf_use_files, 80);
+    rf_race("processes signalled by one thread while another makes them and they end", rf_use_processes, 80);
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -4489,6 +5131,7 @@ int main(int argc, char **argv) {
     test_sigreturn_race();
     test_non_canonical();
     test_child_settid();
+    test_references();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

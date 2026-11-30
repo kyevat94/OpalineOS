@@ -8,14 +8,17 @@
  *      kernel memory) are stopped while the kernel keeps running;
  *   4. mm_map refuses a writable shared mapping of a file without write permission (the mmap
  *      system call refuses it first, so no program can reach that check);
- *   5. no memory is lost once every process ended.
+ *   5. process_by_pid gives a reference: the process stays when it is collected meanwhile;
+ *   6. no memory is lost once every process ended.
  * The programs are read from /apps on the root file system.
  */
 #include <opaline/block.h>
 #include <opaline/console.h>
 #include <opaline/errno.h>
 #include <opaline/mm.h>
+#include <opaline/net.h>
 #include <opaline/proc.h>
+#include <opaline/sched.h>
 #include <opaline/uvm.h>
 #include <opaline/vfs.h>
 
@@ -71,6 +74,37 @@ static bool test_map_permission(void) {
     return true;
 }
 
+/* kill() and the like find a process by its id, and it may end and be collected before they use it.
+   The kernel does here what another thread's wait would do, between the lookup and the use. */
+static bool test_process_reference(void) {
+    u64 before = process_count();
+    struct process *p = spawn("hello");
+    if (!p) FAIL("could not start hello");
+    u64 pid = p->pid;
+    struct process *found = process_by_pid(pid);
+    if (found != p) FAIL("process_by_pid(%lu) returned %p instead of %p", pid, found, p);
+    process_wait(p);   /* drops the reference of who waits; its thread's goes when it is freed */
+    for (int i = 0; i < 1000 && process_count() > before + 1; i++) thread_sleep_ms(1);
+    if (process_count() != before + 1)
+        FAIL("a process found by its id is freed when it is collected (%lu processes, expected %lu)", process_count(),
+             before + 1);
+    if (found->pid != pid || found->refs != 1 || signal_send_process(found, SIGTERM) != 0)
+        FAIL("process %lu is not usable after it was collected (refs %d)", found->pid, found->refs);
+    if (process_by_pid(pid)) FAIL("process %lu was found after it ended", pid);
+    process_put(found);
+    if (process_count() != before) FAIL("process %lu was not freed with its last reference", pid);
+    return true;
+}
+
+/* Objects that programs use, counted before and after the POSIX test: none may be left. */
+struct objects {
+    u64 files, sockets, processes;
+};
+
+static struct objects count_objects(void) {
+    return (struct objects){file_count(), unix_socket_count(), process_count()};
+}
+
 bool user_selftest(void) {
     struct pmm_stats before, after;
     pmm_get_stats(&before);
@@ -95,6 +129,7 @@ bool user_selftest(void) {
     }
 
     if (!test_map_permission()) return false;
+    if (!test_process_reference()) return false;
 
     pmm_get_stats(&after);
     struct heap_stats hs;
@@ -120,6 +155,7 @@ bool posix_selftest(void) {
     pmm_get_stats(&before);
     heap_get_stats(&heap_before);
     u64 cache_before = block_cache_pages();
+    struct objects objects_before = count_objects(), left;
     static const char *const programs[] = {"/apps/posixtest", "/apps/posixtest-static"};
     for (unsigned i = 0; i < 2; i++) {
         const char *argv[] = {programs[i], NULL};
@@ -143,6 +179,19 @@ bool posix_selftest(void) {
     if (lost > POSIX_LEAK_SLACK)
         FAIL("pages lost after the POSIX test: %ld (%lu free before, %lu after; %ld block cache, %ld slab, %ld large)",
              lost, before.free_pages, after.free_pages, cached, slab, large);
+    /* orphans of the test end, and dead threads are freed, a little later */
+    for (int i = 0; i < 2000; i++) {
+        left = count_objects();
+        if (left.processes <= objects_before.processes) break;
+        thread_sleep_ms(1);
+        sched_free_dead();
+    }
+    kprintf("POSIX self-test objects: %ld files, %ld sockets, %ld processes left\n",
+            (i64)(left.files - objects_before.files), (i64)(left.sockets - objects_before.sockets),
+            (i64)(left.processes - objects_before.processes));
+    if (left.files != objects_before.files || left.sockets != objects_before.sockets ||
+        left.processes != objects_before.processes)
+        FAIL("the POSIX test left references to kernel objects behind");
     console_set_color(COLOR_TEXT);
     kprintf("POSIX self-test passed: musl programs (dynamic and static), no memory lost\n");
     return true;

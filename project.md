@@ -1156,6 +1156,20 @@ próprio commit.
   antes, o teste disso é um autoteste do kernel (`test_map_permission`). Teste do resto:
   `test_child_settid` do `posixtest`, **586** verificações. Relatório:
   [`reports/e7.7-mm-write.md`](reports/e7.7-mm-write.md).
+- **E7.8 — referências a objetos do kernel**: toda chamada usa arquivos, diretórios e processos com uma
+  referência própria. O `files_lock` do processo protege a tabela de descritores e o diretório atual;
+  `get_file`, `get_sock`, `at_dir` e `process_cwd` procuram e referenciam num passo só, e as variáveis
+  `FILE_REF` e `VNODE_REF` soltam a referência em qualquer saída do bloco. Antes, o `close()` de outra
+  thread liberava o arquivo em uso: com duas threads e um pipe, qualquer programa causava pânico. O
+  `poll` e o `select` seguram os arquivos enquanto esperam, como no Linux (o fechamento em outra thread
+  não encerra a espera). O `process_by_pid` devolve uma referência (`process_put`), e um processo entra
+  na lista junto com a primeira thread (`new_user_thread`), de modo que um `clone` que falha nunca libera
+  algo que outro já achou. Uma thread não tem referências: quem usa `thread_by_tid` mantém as
+  interrupções desligadas. O mesmo padrão foi corrigido em `fork`, `wait4`, `getppid`, `tgkill`, envio de
+  sinais e `spawn`. Testes: `test_references` do `posixtest`, **613** verificações, e dois autotestes do
+  kernel (`test_process_reference` e a contagem exata de arquivos, sockets e processos que sobram). Os
+  achados 3.F2 e 5.2 (memória do usuário usada depois de soltar o lock) pedem um redesenho e ficaram em
+  aberto. Relatório: [`reports/e7.8-references.md`](reports/e7.8-references.md).
 
 ### 10.2 Geral
 
