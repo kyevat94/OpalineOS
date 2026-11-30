@@ -1146,6 +1146,16 @@ próprio commit.
   Linux esse SIGSEGV pode ser tratado; aqui não, como já era com o quadro de sinal que não pode ser
   gravado. O SYSRET não precisa de checagem porque nenhum código do usuário pode ficar nas duas últimas
   páginas (o `mm_map` recusa). Teste: `test_non_canonical` do `posixtest`, **566** verificações.
+- **E7.7 — `mm_write` e proteção de páginas**: o `mm_write` só grava onde o próprio programa poderia
+  gravar, e confere o intervalo inteiro antes do primeiro byte; só o carregador ELF passa `force`,
+  para os segmentos privados que acabou de mapear. Antes, o `clone(CLONE_CHILD_SETTID)` ignorava a
+  proteção: com um `MAP_SHARED` só de leitura de um arquivo aberto com `O_RDONLY`, qualquer programa
+  mudava o cache do arquivo e, na próxima sincronização com escrita, o disco. Se o TID não pode ser
+  gravado, o filho roda sem ele, como no Linux. O próprio `mm_map` recusa (EACCES) um mapeamento
+  compartilhado com `PROT_WRITE` de um arquivo sem permissão de escrita; como a chamada `mmap` recusa
+  antes, o teste disso é um autoteste do kernel (`test_map_permission`). Teste do resto:
+  `test_child_settid` do `posixtest`, **586** verificações. Relatório:
+  [`reports/e7.7-mm-write.md`](reports/e7.7-mm-write.md).
 
 ### 10.2 Geral
 

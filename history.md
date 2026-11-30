@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-30 | E7.7 | `clone(CLONE_CHILD_SETTID)` no longer writes where the program cannot (an unprivileged program could change a file it opened read-only, review 3.F12), and `mm_map` refuses a writable shared mapping without write permission (3.F10); `posixtest` 586 checks; full suite green (20 tests, a single run) | this commit | not yet |
 | 2026-11-30 | Docs | The 16 review bugs that were in no sub-stage put in E7.8 to E7.19 | this commit | not yet |
 | 2026-11-30 | Docs | `reports/e7-substages.md`: one report of every E7 sub-stage, done and pending; every sub-stage updates it from now on | this commit | not yet |
 | 2026-11-30 | E7.6 follow-up | A signal handler outside user space kills the process instead of panicking the kernel; `posixtest` 566 checks; full suite green (20 tests, a single run) | `85a8a16` | 2026-11-30 |
@@ -324,6 +325,21 @@ priorities (5.8 and Part 5 Missed 2).
   the same hazard and is safe, because no code can be mapped in the last pages of user space.
 - 7 new checks in `posixtest` (566). Negative gates: without the fix VirtualBox panics and QEMU fails
   three checks; with `mm_map` loosened QEMU fails the last-pages check.
+- The full suite passed in a single run, 20 of 20, with no limit changed.
+
+## E7.7 — `mm_write` and page protection — 2026-11-30
+
+Report: [`reports/e7.7-mm-write.md`](reports/e7.7-mm-write.md). The second of the review's verified
+priorities (3.F12), with 3.F10.
+
+- `mm_write`, which `clone(CLONE_CHILD_SETTID)` used with an address chosen by the program, ignored the
+  area's protection: with a read-only shared mapping of a file opened `O_RDONLY`, the child's id went into
+  the file's page cache and, with the next writable sync, to the disk. It now writes only where the
+  program could; the ELF loader alone may ignore the protection. The fork still works, as on Linux.
+- `mm_map` itself refuses a writable shared mapping of a file without write permission. Only the kernel
+  can reach that check, so the boot self-tests call it.
+- 20 new checks in `posixtest` (586). Negative gates, QEMU and VirtualBox: without the `mm_write` fix 10
+  checks fail, among them the file on the disk; without the `mm_map` fix the kernel self-test fails.
 - The full suite passed in a single run, 20 of 20, with no limit changed.
 
 ## E7 sub-stages report — 2026-11-30

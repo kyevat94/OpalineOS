@@ -21,7 +21,7 @@ above.
 | E7.5 | CPython's official test suite | done | 2026-11-28 | `35d4061` … `0321131`, closing `c2652f8` | [`e7-cpython.md`](e7-cpython.md) |
 | Fast boot | Self-tests only on request | done | 2026-11-29, 2026-11-30 | `3afa0c0`, `8d535f2` | [`e7-fast-boot.md`](e7-fast-boot.md) |
 | E7.6 | Signal return | done | 2026-11-30 | `9f975ba`, `85a8a16` | [`e7.6-sigreturn.md`](e7.6-sigreturn.md) |
-| E7.7 | `mm_write` and page protection | pending | | | |
+| E7.7 | `mm_write` and page protection | done | 2026-11-30 | this commit | [`e7.7-mm-write.md`](e7.7-mm-write.md) |
 | E7.8 | References to kernel objects | pending | | | |
 | E7.9 | EFS3: size limits | pending | | | |
 | E7.10 | Sleeping with interrupts off | pending | | | |
@@ -38,18 +38,18 @@ above.
 ## Progress
 
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
-- Fixing the review (E7.6 to E7.19, plus the fast boot): **2 of 15** done.
+- Fixing the review (E7.6 to E7.19, plus the fast boot): **3 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **2** are fixed (5.8 and 5 Missed 2), **118** are in a pending sub-stage, and
+  missed). **4** are fixed (5.8, 5 Missed 2, 3.F12 and 3.F10), **116** are in a pending sub-stage, and
   none is left out.
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up |
-|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | **566** |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | **20** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | **20 of 20, single run** |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | **41** |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 |
+|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | **586** |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | **20** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | **20 of 20, single run** |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | **41** |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
@@ -138,6 +138,20 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   space (read in the code).
 - **Full suite:** 20 of 20 in a single run.
 
+### E7.7 — `mm_write` and page protection (2026-11-30)
+
+- **Findings:** 3.F12, rated high, and 3.F10, rated low.
+- **Problem:** `clone(CLONE_CHILD_SETTID)` wrote the child's id without looking at the area's protection:
+  an unprivileged program could change a file it had opened read-only, in the page cache and on the disk.
+  `mm_map` accepted a writable shared mapping of a file without write permission.
+- **Fix:** `mm_write` writes only where the program could, checking the whole range first; the ELF loader
+  alone may ignore the protection. As on Linux, the fork works without the id. `mm_map` returns `EACCES`.
+- **Negative gates (QEMU and VirtualBox):** without the `mm_write` fix 10 checks fail, among them the file
+  on the disk; without the `mm_map` fix the new kernel self-test fails. Three more in QEMU only. 20 new
+  checks in `posixtest`.
+- **Not proven by a test:** the static `posixtest` without the fix (the kernel stops at the dynamic one).
+- **Full suite:** 20 of 20 in a single run.
+
 ## Pending sub-stages
 
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
@@ -149,7 +163,6 @@ M7.1 and M9.3.
 
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
-| **E7.7** `mm_write` and page protection | `CLONE_CHILD_SETTID` writes into a read-only mapping and changes a file opened `O_RDONLY`; `mm_map` accepts a writable shared mapping without write permission | 3.F12, 3.F10 | high |
 | **E7.8** References to kernel objects | Descriptors, sockets and processes used without a reference while a call sleeps; a failed `clone` frees the process ignoring its references; user memory used after the mm lock is released | M5.1, 5.4, 3.F15, 4.6, M4.2, 3.F2, 5.2 | high |
 | **E7.9** EFS3: size limits | `ftruncate` beyond 4 GiB reads out of bounds in the kernel; `pwrite` returns ENOSPC for EFBIG/EIO; crafted images: `readdir`, super block and journal bounds | 7.1, M7.2, 7.9, 7.12, M7.1 | high |
 | **E7.10** Sleeping with interrupts off | Page fault under a spinlock can hang the machine: TCSETS copy, `kernel_user_fault` with IF=0, `getrandom` | 2.9, 9.2, M5.3 | medium |
@@ -169,6 +182,8 @@ M7.1 and M9.3.
   Opened by E7.6; for E7.19.
 - **Suspicion, not verified:** when `rt_sigreturn` restores `rax = -EINTR`, the kernel may treat it as a
   system call to restart. Noticed in the E7.6 follow-up; for E7.15.
+- **`clone` and an id that cannot be written**: the thread form of `CLONE_CHILD_SETTID`, and
+  `CLONE_PARENT_SETTID`, return `EFAULT`; Linux ignores both. Noticed in E7.7; for E7.15.
 - **`libpython3.14.so` differs** between the clean and the incremental build, for a reason not established
   (E7.6). The clean image was tested and passes.
 - **Known since E7.5** and not from the review: see "Recorded for later" in

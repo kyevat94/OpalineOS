@@ -116,9 +116,11 @@ bool mm_fault(struct mm *mm, u64 addr, u32 access);
 /* True if [addr, addr+len) is user memory the process may read (or write); the pages are faulted
    in (and made private for writing), so the kernel can then access them directly. */
 bool mm_user_access(struct mm *mm, u64 addr, u64 len, bool write);
-/* Copies into the address space through the direct map, ignoring protections (program loader,
-   clone's CLONE_CHILD_SETTID). Copy-on-write pages get their own copy first. */
-bool mm_write(struct mm *mm, u64 addr, const void *src, u64 len);
+/* Copies into the address space through the direct map. Copy-on-write pages get their own copy
+   first. False if some of the range is not mapped, or not writable by the program (then nothing is
+   written). `force` ignores the protections: only the program loader may pass it, for the private
+   areas it has just made (a shared one would change the object behind it). */
+bool mm_write(struct mm *mm, u64 addr, const void *src, u64 len, bool force);
 u64 mm_pages(struct mm *mm);                /* resident pages (for tests) */
 
 /* Futex key of a user address: the memory object and offset for shared areas, else (mm, addr). */

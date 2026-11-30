@@ -24,7 +24,8 @@
  * cost of huge untouched reservations and of reading a file that has a shared
  * mapping (whose unsynced changes a new private mapping shows); and, since
  * stage E7.6, rt_sigreturn while another thread changes the signal frame,
- * and addresses that are not canonical in registers the kernel loads.
+ * and addresses that are not canonical in registers the kernel loads; and,
+ * since stage E7.7, CLONE_CHILD_SETTID with addresses the program cannot write.
  * "posixtest rawkeys", "vmin", "flushraw", "sleep" and "env NAME" are used by the shell test.
  * Prints "ok"/"FAIL" per check and ends with exit code 0 only if all passed.
  */
@@ -4190,6 +4191,205 @@ static void test_non_canonical(void) {
     CHECK(!mapped, "the last pages of user space cannot be mapped");
 }
 
+/*
+ * CLONE_CHILD_SETTID (stage E7.7): the kernel writes the new thread's id at an address the caller
+ * chooses, and may only do it where the program itself could write. An address it cannot write does
+ * not make the fork fail (as on Linux). Three forms: a forked process, a process that shares the
+ * caller's memory (vfork) and a thread.
+ */
+enum { ST_FORK, ST_VFORK, ST_THREAD, ST_FORMS };
+
+#define ST_PAGE 4096
+#define ST_AT   100   /* where the word is, inside its page */
+
+static char st_stack[16384] __attribute__((aligned(16)));
+
+static int st_child(void *arg) {
+    (void)arg;
+    return 7;
+}
+
+/* a fork with a given place for the id: 0 in the child, as fork() */
+static pid_t st_fork(void *word) {
+    return (pid_t)syscall(SYS_clone, (long)(CLONE_CHILD_SETTID | SIGCHLD), 0L, 0L, word, 0L);
+}
+
+/* a raw thread that sets *done and ends without touching its stack; its id, or -errno */
+static long st_thread(void *word, volatile int *done) {
+    long r = SYS_clone;
+    register void *r10 __asm__("r10") = word;
+    register long r8 __asm__("r8") = 0;
+    register volatile int *r12 __asm__("r12") = done;
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 1f\n\t"
+                     "movl $1, (%%r12)\n\t"
+                     "mov $60, %%eax\n\t"        /* exit(0) */
+                     "xor %%edi, %%edi\n\t"
+                     "syscall\n"
+                     "1:"
+                     : "+a"(r)
+                     : "D"((long)(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_SETTID)),
+                       "S"(st_stack + sizeof st_stack), "d"(0L), "r"(r10), "r"(r8), "r"(r12)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
+/* Clones with the id going to `word`. The new id if the child ran to its end, -1 if the call
+   failed (the thread form, if the word cannot be written), 0 if the child did not run. */
+static long st_run(int form, void *word) {
+    int status = 0;
+    if (form == ST_THREAD) {
+        static volatile int done;
+        done = 0;
+        long tid = st_thread(word, &done);
+        if (tid <= 0) return -1;
+        for (int i = 0; i < 100000 && !done; i++) sched_yield();
+        return done ? tid : 0;
+    }
+    pid_t pid = form == ST_FORK ? st_fork(word)
+                                : clone(st_child, st_stack + sizeof st_stack,
+                                        CLONE_VM | CLONE_VFORK | CLONE_CHILD_SETTID | SIGCHLD, NULL, NULL, NULL, word);
+    if (pid == 0) _exit(7);
+    if (pid < 0) return -1;
+    return waitpid(pid, &status, 0) == pid && exited_with(status, 7) ? pid : 0;
+}
+
+/* every byte of the page is c */
+static int st_all(const volatile char *page, char c) {
+    for (int i = 0; i < ST_PAGE; i++)
+        if (page[i] != c) return 0;
+    return 1;
+}
+
+/* A fork with the id going into `page`, which must not change: the child makes the page readable
+   and looks at it. 1: the child ran and every byte is still c. */
+static int st_untouched(char *page, char c) {
+    int status = 0;
+    pid_t pid = st_fork(page + ST_AT);
+    if (pid == 0) _exit(mprotect(page, ST_PAGE, PROT_READ) ? 2 : st_all(page, c) ? 7 : 1);
+    return pid > 0 && waitpid(pid, &status, 0) == pid && exited_with(status, 7);
+}
+
+static void test_child_settid(void) {
+    static const char path[] = "/tmp/settid.bin";
+    const long page = ST_PAGE;
+    char text[ST_PAGE], back[ST_PAGE];
+    int status = 0;
+    puts("CLONE_CHILD_SETTID and page protection:");
+
+    remove_tree(path);
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    memset(text, 'r', sizeof text);
+    int made = fd >= 0 && write(fd, text, sizeof text) == (ssize_t)sizeof text && close(fd) == 0;
+    fd = open(path, O_RDONLY);
+    char *other = made ? mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;   /* somebody else's mapping */
+    CHECK(other != MAP_FAILED && st_all(other, 'r'), "a file of root, mapped by root");
+    if (other == MAP_FAILED) return;
+
+    /* an ordinary user, the file open read-only, a shared mapping it can only read */
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(200);
+        if (open(path, O_RDWR) >= 0) _exit(201);
+        int ufd = open(path, O_RDONLY);
+        char *m = mmap(NULL, page, PROT_READ, MAP_SHARED, ufd, 0);
+        if (ufd < 0 || m == MAP_FAILED || !st_all(m, 'r')) _exit(202);
+        int r = 0;
+        for (int form = 0; form < ST_FORMS; form++) {
+            long id = st_run(form, m + ST_AT + form * 64);
+            if (form != ST_THREAD && id <= 0) r |= 8;   /* fork and vfork go ahead without the id */
+            for (int i = 0; i < 4; i++)
+                if (m[ST_AT + form * 64 + i] != 'r') r |= 1 << form;
+        }
+        _exit(r);
+    }
+    waitpid(pid, &status, 0);
+    int bits = WIFEXITED(status) ? WEXITSTATUS(status) : 255;
+    if (bits) printf("  user: status %#x\n", status);
+    CHECK(!(bits & 1), "fork: the id is not written to a read-only shared mapping of a file");
+    CHECK(!(bits & 2), "vfork: nor there");
+    CHECK(!(bits & 4), "a thread: nor there");
+    CHECK(!(bits & 8) && bits < 200, "fork and vfork work although the id cannot be written");
+    CHECK(st_all(other, 'r'), "another process's mapping of the file is unchanged");
+
+    /* a writable mapping syncs every cached page: what was written there would reach the disk */
+    int wfd = open(path, O_RDWR);
+    char *w = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, wfd, 0);
+    int synced = w != MAP_FAILED && msync(w, page, MS_SYNC) == 0 && munmap(w, page) == 0;
+    munmap(other, page);
+    close(wfd);
+    close(fd);
+    fd = open(path, O_RDONLY);
+    CHECK(synced && pread(fd, back, sizeof back, 0) == (ssize_t)sizeof back && !memcmp(back, text, sizeof back),
+          "after a writable sync the file itself is unchanged");
+
+    /* other areas the program cannot write; the file is rewritten first, so each check stands alone */
+    wfd = open(path, O_RDWR);
+    pwrite(wfd, text, sizeof text, 0);
+    char *m = mmap(NULL, page, PROT_READ, MAP_SHARED, wfd, 0);
+    CHECK(m != MAP_FAILED && st_run(ST_FORK, m + ST_AT) > 0 && st_all(m, 'r'),
+          "a read-only shared mapping of a file open for writing is unchanged");
+    munmap(m, page);
+    pwrite(wfd, text, sizeof text, 0);
+    m = mmap(NULL, page, PROT_NONE, MAP_SHARED, wfd, 0);
+    CHECK(m != MAP_FAILED && st_untouched(m, 'r'), "so is a PROT_NONE shared mapping of it");
+    munmap(m, page);
+    pwrite(wfd, text, sizeof text, 0);
+    m = mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(m != MAP_FAILED && st_untouched(m, 'r'), "so is the child's read-only private mapping of a file");
+    munmap(m, page);
+    m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(m, 'p', page);
+    mprotect(m, page, PROT_READ);
+    CHECK(st_untouched(m, 'p') && st_all(m, 'p'), "so is its memory made read-only by mprotect");
+    mprotect(m, page, PROT_NONE);
+    CHECK(st_untouched(m, 'p'), "so is its PROT_NONE memory");
+    munmap(m, page);
+    CHECK(st_run(ST_FORK, m + ST_AT) > 0, "fork works with an unmapped address");
+    CHECK(st_run(ST_FORK, (void *)0xFFFFFFFF80000000UL) > 0 && st_run(ST_FORK, (void *)-2L) > 0 &&
+              st_run(ST_FORK, (void *)0x00007FFFFFFFFFFEUL) > 0,
+          "fork works with addresses outside user space");
+
+    /* a word half in a writable page and half in one that is not: nothing of it is written */
+    m = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(m, 'h', 2 * page);
+    mprotect(m + page, page, PROT_READ);
+    pid = st_fork(m + page - 2);
+    if (pid == 0) _exit(st_all(m, 'h') && st_all(m + page, 'h') ? 7 : 1);
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && exited_with(status, 7),
+          "a word that ends in a read-only page is not written at all");
+
+    /* where the program may write, the id arrives */
+    mprotect(m + page, page, PROT_READ | PROT_WRITE);
+    pid = st_fork(m + page - 2);
+    if (pid == 0) {
+        int id;
+        memcpy(&id, m + page - 2, sizeof id);
+        _exit(id == syscall(SYS_gettid) ? 7 : 1);
+    }
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && exited_with(status, 7) && st_all(m, 'h') && st_all(m + page, 'h'),
+          "fork: the id is in the child's private memory (even across two pages), not in the parent's");
+    long id = st_run(ST_VFORK, m);
+    CHECK(id > 0 && *(volatile int *)m == id, "vfork: the id is in the memory both share");
+    id = st_run(ST_THREAD, m + 8);
+    CHECK(id > 0 && *(volatile int *)(m + 8) == id, "a thread: the id is in the memory both share");
+    munmap(m, 2 * page);
+    m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    id = st_run(ST_FORK, m + ST_AT);
+    CHECK(id > 0 && *(volatile int *)(m + ST_AT) == id, "fork: the id is in writable shared memory");
+    munmap(m, page);
+    m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, wfd, 0);
+    id = m != MAP_FAILED ? st_run(ST_FORK, m + ST_AT) : 0;
+    munmap(m, page);
+    close(wfd);
+    int got = 0;
+    CHECK(id > 0 && pread(fd, &got, sizeof got, ST_AT) == (ssize_t)sizeof got && got == id,
+          "fork: through a writable shared mapping the id reaches the file");
+    close(fd);
+    unlink(path);
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -4288,6 +4488,7 @@ int main(int argc, char **argv) {
     test_path_max();
     test_sigreturn_race();
     test_non_canonical();
+    test_child_settid();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

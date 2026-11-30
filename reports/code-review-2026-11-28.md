@@ -89,6 +89,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
 2. **`mm_write` ignores page protection** (3.F12). `CLONE_CHILD_SETTID` writes into a read-only
    `MAP_SHARED` mapping, so it changes a file opened `O_RDONLY`. Fix: honour the area's protection, or
    use the checked `put_user` path.
+   **Fixed in E7.7**, with 3.F10 (2026-11-30, [`e7.7-mm-write.md`](e7.7-mm-write.md)).
 3. **Kernel objects used without a reference** (5 Missed 1, 5.4, 3.F15, 4.6). `get_file`,
    `get_sock` and `process_by_pid` return pointers that another thread can free while the call
    sleeps or is preempted. Fix: take a reference in every caller that can sleep.

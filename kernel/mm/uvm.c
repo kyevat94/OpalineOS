@@ -433,6 +433,7 @@ i64 mm_map(struct mm *mm, u64 addr, u64 len, u32 prot, u32 flags, struct vnode *
     u32 type = flags & MAP_SHARED_VALIDATE;
     if (type != MAP_SHARED && type != MAP_PRIVATE && type != MAP_SHARED_VALIDATE) return -EINVAL;
     bool shared = type != MAP_PRIVATE;
+    if (shared && file && !may_write && (prot & PROT_WRITE)) return -EACCES;
     len = ALIGN_UP(len, PAGE_SIZE);
     bool fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
     if (fixed && (addr % PAGE_SIZE || addr < USER_LOAD_MIN || addr + len > USER_STACK_TOP || addr + len < addr))
@@ -736,10 +737,17 @@ bool mm_user_access(struct mm *mm, u64 addr, u64 len, bool write) {
     return ok;
 }
 
-bool mm_write(struct mm *mm, u64 addr, const void *src, u64 len) {
+bool mm_write(struct mm *mm, u64 addr, const void *src, u64 len, bool force) {
+    if (addr + len < addr) return false;
     mutex_lock(&mm->lock);
     bool ok = true;
-    while (len) {
+    if (!force)   /* the whole range first: a write that is not allowed changes nothing */
+        for (u64 at = addr; ok && at < addr + len;) {
+            struct vma *v = find_vma(mm, at);
+            ok = v && allowed(v, PROT_WRITE);
+            if (ok) at = v->end;
+        }
+    while (ok && len) {
         struct vma *v = find_vma(mm, addr);
         u64 phys = v ? ensure_page(mm, v, ALIGN_DOWN(addr, PAGE_SIZE), true) : 0;
         if (!phys) {

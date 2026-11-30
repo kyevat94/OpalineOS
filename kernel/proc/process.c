@@ -289,7 +289,7 @@ static int build_stack(struct mm *mm, const char *path, const char *const *argv,
         w[k++] = aux[i][0];
         w[k++] = aux[i][1];
     }
-    bool ok = mm_write(mm, str_base, blob, strings_size) && mm_write(mm, sp, w, nwords * 8);
+    bool ok = mm_write(mm, str_base, blob, strings_size, false) && mm_write(mm, sp, w, nwords * 8, false);
     kfree(blob);
     kfree(w);
     if (!ok) return -ENOMEM;
@@ -607,7 +607,7 @@ i64 process_clone(struct interrupt_frame *f, u64 flags, u64 stack, u64 parent_ti
     }
     if (flags & CLONE_CHILD_SETTID) {
         u32 v = (u32)s.tid;
-        mm_write(c->mm, child_tid, &v, 4);
+        mm_write(c->mm, child_tid, &v, 4, false);   /* cannot be written: the child runs without it, as on Linux */
     }
     list_add(c);
     if (flags & CLONE_VFORK) c->refs++;   /* kept until the wait below ends */

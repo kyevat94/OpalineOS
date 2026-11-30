@@ -6,13 +6,18 @@
  *   2. two "hello" processes run at the same time and are preempted;
  *   3. three programs that crash (NULL access, privileged instruction, reading
  *      kernel memory) are stopped while the kernel keeps running;
- *   4. no memory is lost once every process ended.
+ *   4. mm_map refuses a writable shared mapping of a file without write permission (the mmap
+ *      system call refuses it first, so no program can reach that check);
+ *   5. no memory is lost once every process ended.
  * The programs are read from /apps on the root file system.
  */
 #include <opaline/block.h>
 #include <opaline/console.h>
+#include <opaline/errno.h>
 #include <opaline/mm.h>
 #include <opaline/proc.h>
+#include <opaline/uvm.h>
+#include <opaline/vfs.h>
 
 /* posix_selftest: pages the POSIX test may leave in use beyond the cache and heap growth (measured
    residue: see the "POSIX self-test memory" line at boot) */
@@ -37,6 +42,35 @@ static struct process *spawn(const char *name) {
     return p;
 }
 
+static bool test_map_permission(void) {
+    static const struct {
+        u32 prot, flags;
+        bool may_write, refused;
+    } cases[] = {
+        {PROT_READ | PROT_WRITE, MAP_SHARED, false, true},
+        {PROT_WRITE, MAP_SHARED, false, true},
+        {PROT_READ | PROT_WRITE, MAP_SHARED_VALIDATE, false, true},
+        {PROT_READ, MAP_SHARED, false, false},
+        {PROT_READ | PROT_WRITE, MAP_SHARED, true, false},
+        {PROT_READ | PROT_WRITE, MAP_PRIVATE, false, false},   /* copy-on-write: the file is not touched */
+    };
+    struct vnode *file;
+    int err = vfs_lookup("/apps/usertest", NULL, &file);
+    if (err < 0) FAIL("mm_map: no file to map (error %d)", err);
+    struct mm *mm = mm_create();
+    if (!mm) FAIL("mm_map: no memory for an address space");
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        i64 r = mm_map(mm, 0, PAGE_SIZE, cases[i].prot, cases[i].flags, file, 0, cases[i].may_write);
+        if (cases[i].refused ? r != -EACCES : r < 0) FAIL("mm_map: case %u returned %ld", i, r);
+    }
+    /* shared anonymous memory has no file to protect */
+    i64 r = mm_map(mm, 0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, NULL, 0, false);
+    if (r < 0) FAIL("mm_map: shared anonymous memory returned %ld", r);
+    mm_put(mm);
+    vnode_put(file);
+    return true;
+}
+
 bool user_selftest(void) {
     struct pmm_stats before, after;
     pmm_get_stats(&before);
@@ -59,6 +93,8 @@ bool user_selftest(void) {
         code = process_wait(c);
         if (code != EXIT_SIGSEGV) FAIL("%s ended with code %d, expected %d", crashers[i], code, EXIT_SIGSEGV);
     }
+
+    if (!test_map_permission()) return false;
 
     pmm_get_stats(&after);
     struct heap_stats hs;
