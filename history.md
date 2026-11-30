@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-30 | Docs | `reports/e7-substages.md`: one report of every E7 sub-stage, done and pending; every sub-stage updates it from now on | this commit | not yet |
 | 2026-11-30 | E7.6 follow-up | A signal handler outside user space kills the process instead of panicking the kernel; `posixtest` 566 checks; full suite green (20 tests, a single run) | `85a8a16` | 2026-11-30 |
 | 2026-11-30 | E7.6 | `rt_sigreturn` copies the signal frame once (a kernel panic and a kernel-memory leak from any program, review 5.8); `posixtest` 559 checks; 20 tests pass, but not in a single run (3 failed on an overloaded host and passed when repeated) | `9f975ba` | 2026-11-30 |
 | 2026-11-30 | E7 fast boot | Correction: `fast-boot` tests (QEMU and VirtualBox) for the kernel side, and the report's "fresh build" claim fixed (the build was incremental) | `8d535f2` | 2026-11-30 |
@@ -323,6 +324,14 @@ priorities (5.8 and Part 5 Missed 2).
 - 7 new checks in `posixtest` (566). Negative gates: without the fix VirtualBox panics and QEMU fails
   three checks; with `mm_map` loosened QEMU fails the last-pages check.
 - The full suite passed in a single run, 20 of 20, with no limit changed.
+
+## E7 sub-stages report — 2026-11-30
+
+- [`reports/e7-substages.md`](reports/e7-substages.md), asked for by the project owner: E7.1 to E7.5, the
+  fast boot, E7.6, and the pending E7.7 to E7.19 with the review findings of each. **Every new sub-stage
+  updates it in its own commit.**
+- Writing it showed that the sub-stage list leaves out 16 of the review's 120 real bugs, all rated low.
+  They are listed there, for the project owner to decide. No code changed.
 
 ## Documentation — 2026-11-28
 

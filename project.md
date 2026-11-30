@@ -1130,6 +1130,10 @@ OpalineOS/
 
 ### 10.1.14 Correções da revisão de código (E7.6 em diante)
 
+O andamento de todas as subetapas da E7, feitas e pendentes, fica em
+[`reports/e7-substages.md`](reports/e7-substages.md); **toda subetapa atualiza esse arquivo** no
+próprio commit.
+
 - **E7.6 — retorno de sinal**: o `rt_sigreturn` copia o `ucontext` do usuário **uma vez** e só
   verifica e usa a cópia. Antes, RIP e o ponteiro `fpstate` eram relidos depois da checagem: outra
   thread podia trocá-los no meio (pânico do kernel com RIP não canônico; memória do kernel nos
