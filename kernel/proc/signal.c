@@ -468,8 +468,11 @@ i64 sys_rt_sigreturn(struct interrupt_frame *f) {
         process_kill(t->process, SIGSEGV);
         return 0;
     }
-    const struct rt_sigframe *fr = (const struct rt_sigframe *)addr;
-    const struct sigcontext_k *mc = &fr->uc.mc;
+    /* the frame is read once: another thread can change it at any time (a copy through memcpy, so
+       the compiler cannot go back to the original), and only the copy is checked and used */
+    struct ucontext_k uc;
+    memcpy(&uc, &((const struct rt_sigframe *)addr)->uc, sizeof uc);
+    const struct sigcontext_k *mc = &uc.mc;
     if (mc->rip >= USER_TOP || mc->rsp >= USER_TOP) {
         process_kill(t->process, SIGSEGV);
         return 0;
@@ -493,7 +496,7 @@ i64 sys_rt_sigreturn(struct interrupt_frame *f) {
     f->rflags = (mc->eflags & user_flags) | 0x202;
     f->cs = 0x23;
     f->ss = 0x1B;
-    t->sigmask = fr->uc.uc_sigmask & ~UNBLOCKABLE;
+    t->sigmask = uc.uc_sigmask & ~UNBLOCKABLE;
     if ((t->sigpending | t->process->sigpending) & ~t->sigmask) t->intr = true;
     t->iret_return = true;
     return (i64)f->rax;   /* syscall_dispatch stores the result in rax: keep the restored value */

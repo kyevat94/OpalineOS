@@ -22,7 +22,8 @@
  * remove or rename (as in Linux), brk over an mprotected heap top, interval
  * timers (alarm, setitimer, getitimer), the process count of sysinfo, and the
  * cost of huge untouched reservations and of reading a file that has a shared
- * mapping (whose unsynced changes a new private mapping shows).
+ * mapping (whose unsynced changes a new private mapping shows); and, since
+ * stage E7.6, rt_sigreturn while another thread changes the signal frame.
  * "posixtest rawkeys", "vmin", "flushraw", "sleep" and "env NAME" are used by the shell test.
  * Prints "ok"/"FAIL" per check and ends with exit code 0 only if all passed.
  */
@@ -3976,6 +3977,119 @@ static void test_path_max(void) {
     CHECK(rmdir(path) == 0, "the long path's directories removed with their full paths");
 }
 
+/*
+ * rt_sigreturn must read the signal frame once (stage E7.6). Each child calls it in a loop with a
+ * hand-made frame while a second thread overwrites one field of that frame with a kernel address.
+ * There is one CPU, so that thread only runs when the timer preempts the loop: before the kernel
+ * looks at the frame (the child is killed: fine), or between its check and its use of the field,
+ * which must have no effect. The address is a mapped one (the kernel image), so that a kernel with
+ * the bug shows it here instead of panicking.
+ */
+#define KERNEL_IMAGE 0xFFFFFFFF80000000UL
+#define RACE_SENTINEL 0x5A5A1234ABCD5A5AUL
+#define RACE_BUG 77
+#define RACE_BUDGET 78   /* the child ended by itself: no preemption landed in a bad place */
+enum { UC_RSP = 160 / 8, UC_RIP = 168 / 8, UC_EFLAGS = 176 / 8, UC_FPSTATE = 224 / 8 };
+
+/* what rt_sigreturn reads: the return address (already popped), ucontext, siginfo */
+static struct { unsigned long pretcode, uc[38 + 16]; } race_frame __attribute__((aligned(16)));
+static unsigned char race_fx[512] __attribute__((aligned(64)));
+static volatile int race_armed;
+static int race_field;
+
+static void *race_writer(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (race_armed) ((volatile unsigned long *)race_frame.uc)[race_field] = KERNEL_IMAGE;
+        sched_yield();
+    }
+    return NULL;
+}
+
+/* rt_sigreturn to the instruction after it; returns the XMM0 it loaded. */
+static unsigned long race_sigreturn(void) {
+    unsigned long *uc = race_frame.uc, xmm0;
+    __asm__ volatile(
+        "addq $-128, %%rsp\n\t"            /* past the red zone */
+        "pushq %%rbp\n\tpushq %%rbx\n\t"
+        "movq %%rsp, 160(%%rdi)\n\t"
+        "leaq 1f(%%rip), %%rax\n\tmovq %%rax, 168(%%rdi)\n\t"
+        "movl $1, race_armed(%%rip)\n\t"
+        "movq %%rdi, %%rsp\n\t"
+        "movl $15, %%eax\n\tsyscall\n"
+        "1:\n\t"
+        "movl $0, race_armed(%%rip)\n\t"
+        "popq %%rbx\n\tpopq %%rbp\n\t"
+        "subq $-128, %%rsp\n\t"
+        "movq %%xmm0, %0\n\t"
+        : "=r"(xmm0), "+D"(uc) :
+        : "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+          "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "cc", "memory");
+    return xmm0;
+}
+
+static void on_race_segv(int sig, siginfo_t *info, void *ctx) {
+    (void)sig, (void)info;
+    _exit((unsigned long)((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP] == KERNEL_IMAGE ? RACE_BUG : 79);
+}
+
+static int race_child(int field, long ms) {
+    static char stack[16384];
+    stack_t ss = {.ss_sp = stack, .ss_size = sizeof stack};
+    struct sigaction sa = {.sa_sigaction = on_race_segv, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    sigaltstack(&ss, NULL);
+    sigaction(SIGSEGV, &sa, NULL);   /* reached only if user code faults: rt_sigreturn's own kill is not catchable */
+    race_field = field;
+    __asm__ volatile("fxsave64 %0" : "=m"(race_fx));
+    *(unsigned long *)(race_fx + 160) = RACE_SENTINEL;   /* XMM0 */
+    pthread_t th;
+    if (pthread_create(&th, NULL, race_writer, NULL)) return 80;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+        for (int i = 0; i < 200; i++) {
+            memset(race_frame.uc, 0, sizeof race_frame.uc);
+            race_frame.uc[UC_EFLAGS] = 0x202;
+            race_frame.uc[UC_FPSTATE] = (unsigned long)race_fx;
+            if (race_sigreturn() != RACE_SENTINEL) _exit(RACE_BUG);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t);
+    } while ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 < ms);
+    _exit(RACE_BUDGET);
+}
+
+/* Runs children until one shows the bug, or until enough preemptions hit the call (the kernel killed
+   the child: the writer really ran in the middle of it). */
+static void race_check(int field, const char *what, const char *hit) {
+    int bugs = 0, kills = 0, other = 0;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long ms = 0;
+    while (!bugs && !other && (ms < 2000 || (kills < 10 && ms < 15000))) {
+        int status = 0;
+        pid_t pid = fork();
+        if (pid == 0) _exit(race_child(field, 1000));
+        if (pid < 0) break;
+        waitpid(pid, &status, 0);
+        if (exited_with(status, RACE_BUG)) bugs++;
+        else if (WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV) kills++;
+        else if (!exited_with(status, RACE_BUDGET)) other++;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        ms = (t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000;
+    }
+    printf("  sigreturn race: %d bugs, %d killed, %d other in %ld ms\n", bugs, kills, other, ms);
+    CHECK(!bugs && !other, what);
+    CHECK(kills >= 10 || bugs, hit);
+}
+
+static void test_sigreturn_race(void) {
+    race_check(UC_RIP, "rt_sigreturn reads the frame's RIP once",
+               "the RIP race was exercised (10 writes landed around the call)");
+    race_check(UC_FPSTATE, "rt_sigreturn reads the frame's fpstate pointer once",
+               "the fpstate race was exercised (10 writes landed around the call)");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -4072,6 +4186,7 @@ int main(int argc, char **argv) {
     test_scripts();
     test_cpython_suite();
     test_path_max();
+    test_sigreturn_race();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

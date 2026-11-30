@@ -17,6 +17,8 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-30 | E7.6 | `rt_sigreturn` copies the signal frame once (a kernel panic and a kernel-memory leak from any program, review 5.8); `posixtest` 559 checks; 20 tests pass, but not in a single run (3 failed on an overloaded host and passed when repeated) | — | — |
+| 2026-11-30 | E7 fast boot | Correction: `fast-boot` tests (QEMU and VirtualBox) for the kernel side, and the report's "fresh build" claim fixed (the build was incremental) | `8d535f2` | — |
 | 2026-11-29 | E7 fast boot | A normal boot skips the self-tests and reaches the shell in about 4 s in QEMU (was about 51 s); `selftest` on the command line runs them, and `vm.py` passes it in every test that needs them; full suite green (18 tests) | `3afa0c0` | 2026-11-29 |
 | 2026-11-28 | E7 | The boot ends with "OpalineOS 0.7.0-e7 ready." (from `OPALINE_VERSION`) instead of the fixed "Stage E6 complete." | `ac88cf7` | 2026-11-29 |
 | 2026-11-28 | Review | Opus verification of the full code review: eight Opus 5.5 reviewers re-checked all 134 Haiku findings (75 confirmed, 30 partly, 23 not bugs, 3 fixed since, 3 unverifiable) and found 15 more; verified priorities in `reports/code-review-2026-11-28.md` (no code changed) | `5849c7f` | 2026-11-28 |
@@ -289,6 +291,28 @@ review, chosen by the project owner.
   and gives the VM `opaline.vmdk` back at the end.
 - Negative gate: with the `vm.py` change set aside, the QEMU boot test fails with 30 markers missing.
   Full suite: 18 of 18 `TEST_OK`.
+
+### Correction — 2026-11-30
+
+The fast-boot report said "fresh build", but the build was incremental; no test would have noticed a
+kernel that ran the self-tests on every boot; and the normal boot had not been tried in VirtualBox.
+Now `fast-boot` checks it in both emulators (with `selftest` forced on in `kernel/main.c`,
+`qemu/fast-boot` fails), and a clean build was made and its image tested (see E7.6).
+
+## E7.6 — `rt_sigreturn` double fetch — 2026-11-30
+
+Report: [`reports/e7.6-sigreturn.md`](reports/e7.6-sigreturn.md). The first bug of the review's verified
+priorities (5.8 and Part 5 Missed 2).
+
+- `sys_rt_sigreturn` checked RIP, RSP and `fpstate` in user memory and then read them again, so a
+  second thread could swap them: a kernel panic, or kernel memory in the XMM registers. The frame is
+  now copied once, and only the copy is checked and used.
+- `posixtest` races the call against a writer thread (4 new checks, 559). Negative gate in QEMU: without
+  the fix both races show the bug, in 73 ms and 167 ms.
+- The full suite (20 tests) had 17 passes and 3 failures on a host at 100% CPU: `no-execute`,
+  `double-free` and `cpython` (`test_tarfile`) ran out of time. Repeated with the same limits, all three
+  passed (the first two twice each). The load is the likely cause, not a proven one.
+- Found while testing and not fixed: a signal handler at a non-canonical address panics the kernel.
 
 ## Documentation — 2026-11-28
 

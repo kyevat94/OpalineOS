@@ -1128,6 +1128,15 @@ OpalineOS/
   não pode imprimir nada dos autotestes). O `fast-boot` roda também no VirtualBox; lá o gate
   negativo não foi executado.
 
+### 10.1.14 Correções da revisão de código (E7.6 em diante)
+
+- **E7.6 — retorno de sinal**: o `rt_sigreturn` copia o `ucontext` do usuário **uma vez** e só
+  verifica e usa a cópia. Antes, RIP e o ponteiro `fpstate` eram relidos depois da checagem: outra
+  thread podia trocá-los no meio (pânico do kernel com RIP não canônico; memória do kernel nos
+  registradores XMM). Teste: `test_sigreturn_race` do `posixtest` (uma thread troca o campo
+  enquanto a outra chama `rt_sigreturn` em laço), **559** verificações. Relatório:
+  [`reports/e7.6-sigreturn.md`](reports/e7.6-sigreturn.md).
+
 ### 10.2 Geral
 
 - **Toolchain**: LLVM (clang, ld.lld) para os alvos `x86_64-unknown-uefi` (bootloader) e

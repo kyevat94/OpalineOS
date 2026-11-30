@@ -85,6 +85,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
 
 1. **`rt_sigreturn` double fetch** (5.8; 5 Missed 2). An unprivileged kernel panic, plus a leak of
    kernel memory into XMM registers. Fix: copy the frame once and validate the copy.
+   **Fixed in E7.6** (2026-11-30, [`e7.6-sigreturn.md`](e7.6-sigreturn.md)).
 2. **`mm_write` ignores page protection** (3.F12). `CLONE_CHILD_SETTID` writes into a read-only
    `MAP_SHARED` mapping, so it changes a file opened `O_RDONLY`. Fix: honour the area's protection, or
    use the checked `put_user` path.
