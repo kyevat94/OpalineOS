@@ -23,7 +23,8 @@
  * timers (alarm, setitimer, getitimer), the process count of sysinfo, and the
  * cost of huge untouched reservations and of reading a file that has a shared
  * mapping (whose unsynced changes a new private mapping shows); and, since
- * stage E7.6, rt_sigreturn while another thread changes the signal frame.
+ * stage E7.6, rt_sigreturn while another thread changes the signal frame,
+ * and addresses that are not canonical in registers the kernel loads.
  * "posixtest rawkeys", "vmin", "flushraw", "sleep" and "env NAME" are used by the shell test.
  * Prints "ok"/"FAIL" per check and ends with exit code 0 only if all passed.
  */
@@ -4090,6 +4091,105 @@ static void test_sigreturn_race(void) {
                "the fpstate race was exercised (10 writes landed around the call)");
 }
 
+/*
+ * Addresses that are not canonical (or not user space) must never reach IRETQ or SYSRET as a RIP:
+ * the CPU would fault in the kernel. A handler at such an address ends the process with SIGSEGV
+ * (not catchable here, like a signal frame that cannot be written; the SIGSEGV handler below exits
+ * with 77 if it runs).
+ */
+enum { NC_KILL, NC_TIMER, NC_UD2 };
+
+static void on_nc_segv(int sig) {
+    (void)sig;
+    _exit(77);
+}
+
+static int nc_handler_child(unsigned long handler, int how) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct sigaction sa = {.sa_handler = on_nc_segv};
+        sigaction(SIGSEGV, &sa, NULL);
+        sa.sa_handler = (void (*)(int))handler;
+        int sig = how == NC_KILL ? SIGUSR1 : how == NC_TIMER ? SIGALRM : SIGILL;
+        if (sigaction(sig, &sa, NULL)) _exit(70);
+        if (how == NC_KILL) {                      /* back through SYSCALL's exit */
+            kill(getpid(), sig);
+        } else if (how == NC_TIMER) {              /* back through an interrupt's exit */
+            struct itimerval it = {.it_value = {.tv_usec = 20000}};
+            struct timespec t0, t;
+            setitimer(ITIMER_REAL, &it, NULL);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            do {
+                for (volatile int i = 0; i < 100000; i++) {}
+                clock_gettime(CLOCK_MONOTONIC, &t);
+            } while (t.tv_sec - t0.tv_sec < 5);
+        } else {                                   /* back through a CPU exception's exit */
+            __asm__ volatile("ud2");
+        }
+        _exit(71);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return status;
+}
+
+static int nc_killed(int status) { return WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV; }
+
+static void on_nc_usr1(int sig) { (void)sig; }
+
+static void test_non_canonical(void) {
+    static const unsigned long bad[] = {
+        0x0000800000000000UL, 0x8000000000000000UL, 0xFFFF7FFFFFFFFFFFUL, 0xFFFFFFFF80000000UL,
+    };
+    static const char *const where[] = {"after a system call", "after an interrupt", "after a CPU exception"};
+    puts("non-canonical addresses:");
+    for (int how = NC_KILL; how <= NC_UD2; how++) {
+        int n = 0;
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            int status = nc_handler_child(bad[i], how);
+            if (nc_killed(status)) n++;
+            else printf("  handler %#lx: status %#x\n", bad[i], status);
+        }
+        char what[96];
+        snprintf(what, sizeof what, "a signal handler outside user space ends the process (%s)", where[how]);
+        CHECK(n == sizeof bad / sizeof *bad, what);
+    }
+    CHECK(exited_with(nc_handler_child(0x00007FFFFFFFFFFFUL, NC_KILL), 77),
+          "a handler at the last user address is called: an ordinary SIGSEGV");
+
+    /* a restorer: the handler's own RET faults, in user mode */
+    pid_t pid = fork();
+    if (pid == 0) {
+        struct { void (*handler)(int); unsigned long flags, restorer, mask; } ka =
+            {on_nc_usr1, 0x04000000 /* SA_RESTORER */, 1UL << 63, 0};
+        if (syscall(SYS_rt_sigaction, SIGUSR1, &ka, NULL, 8)) _exit(70);
+        kill(getpid(), SIGUSR1);
+        _exit(71);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    CHECK(nc_killed(status), "a signal restorer at a non-canonical address ends the process");
+
+    /* a new process whose stack pointer is not canonical: IRETQ loads it, the first use faults */
+    pid = fork();
+    if (pid == 0) {
+        long r = syscall(SYS_clone, SIGCHLD, 1UL << 63, NULL, NULL, 0);   /* the child returns on the bad stack */
+        if (r <= 0) _exit(70);
+        waitpid((pid_t)r, &status, 0);
+        _exit(nc_killed(status) ? 0 : 71);
+    }
+    waitpid(pid, &status, 0);
+    CHECK(exited_with(status, 0), "a new process with a non-canonical stack pointer is killed, not the system");
+
+    /* SYSRET needs a canonical RIP: no code can end at the top of user space, where the address after
+       a SYSCALL would not be canonical */
+    int mapped = 0;
+    for (unsigned long a = 0x00007FFFFFFFE000UL; a <= 0x0000800000000000UL; a += 4096)
+        if (mmap((void *)a, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED)
+            mapped++;
+    CHECK(!mapped, "the last pages of user space cannot be mapped");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -4187,6 +4287,7 @@ int main(int argc, char **argv) {
     test_cpython_suite();
     test_path_max();
     test_sigreturn_race();
+    test_non_canonical();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

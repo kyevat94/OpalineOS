@@ -1136,6 +1136,12 @@ OpalineOS/
   registradores XMM). Teste: `test_sigreturn_race` do `posixtest` (uma thread troca o campo
   enquanto a outra chama `rt_sigreturn` em laço), **559** verificações. Relatório:
   [`reports/e7.6-sigreturn.md`](reports/e7.6-sigreturn.md).
+- **E7.6, continuação — tratador fora do espaço do usuário**: o `setup_frame` recusa um tratador em
+  endereço ≥ `USER_TOP` e o processo termina com SIGSEGV. Antes, o endereço ia para o RIP do IRETQ, que,
+  se não canônico, faltava em ring 0 (pânico, visto no VirtualBox; o QEMU não faz essa checagem). No
+  Linux esse SIGSEGV pode ser tratado; aqui não, como já era com o quadro de sinal que não pode ser
+  gravado. O SYSRET não precisa de checagem porque nenhum código do usuário pode ficar nas duas últimas
+  páginas (o `mm_map` recusa). Teste: `test_non_canonical` do `posixtest`, **566** verificações.
 
 ### 10.2 Geral
 

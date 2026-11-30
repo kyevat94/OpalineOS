@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-30 | E7.6 follow-up | A signal handler outside user space kills the process instead of panicking the kernel; `posixtest` 566 checks; full suite green (20 tests, a single run) | this commit | not yet |
 | 2026-11-30 | E7.6 | `rt_sigreturn` copies the signal frame once (a kernel panic and a kernel-memory leak from any program, review 5.8); `posixtest` 559 checks; 20 tests pass, but not in a single run (3 failed on an overloaded host and passed when repeated) | `9f975ba` | 2026-11-30 |
 | 2026-11-30 | E7 fast boot | Correction: `fast-boot` tests (QEMU and VirtualBox) for the kernel side, and the report's "fresh build" claim fixed (the build was incremental) | `8d535f2` | 2026-11-30 |
 | 2026-11-29 | E7 fast boot | A normal boot skips the self-tests and reaches the shell in about 4 s in QEMU (was about 51 s); `selftest` on the command line runs them, and `vm.py` passes it in every test that needs them; full suite green (18 tests) | `3afa0c0` | 2026-11-29 |
@@ -312,7 +313,16 @@ priorities (5.8 and Part 5 Missed 2).
 - The full suite (20 tests) had 17 passes and 3 failures on a host at 100% CPU: `no-execute`,
   `double-free` and `cpython` (`test_tarfile`) ran out of time. Repeated with the same limits, all three
   passed (the first two twice each). The load is the likely cause, not a proven one.
-- Found while testing and not fixed: a signal handler at a non-canonical address panics the kernel.
+- Found while testing: a signal handler at a non-canonical address panics the kernel (fixed below).
+
+### Follow-up — 2026-11-30
+
+- A handler at or above `USER_TOP` is refused when the signal frame is built, and the process ends with
+  SIGSEGV. Before, IRETQ loaded the address and faulted in ring 0: a panic from any program. SYSRET has
+  the same hazard and is safe, because no code can be mapped in the last pages of user space.
+- 7 new checks in `posixtest` (566). Negative gates: without the fix VirtualBox panics and QEMU fails
+  three checks; with `mm_map` loosened QEMU fails the last-pages check.
+- The full suite passed in a single run, 20 of 20, with no limit changed.
 
 ## Documentation — 2026-11-28
 

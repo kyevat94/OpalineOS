@@ -174,8 +174,10 @@ static bool on_altstack(struct thread *t, u64 sp) {
     return t->altstack_size && sp > t->altstack_sp && sp <= t->altstack_sp + t->altstack_size;
 }
 
-/* Builds the signal frame and points the registers at the handler. False if the stack is unusable. */
+/* Builds the signal frame and points the registers at the handler. False if the stack is unusable or
+ * the handler is outside user space (as RIP, a non-canonical address makes IRETQ fault in the kernel). */
 static bool setup_frame(struct interrupt_frame *f, int sig, const struct sigaction_k *act) {
+    if (act->handler >= USER_TOP) return false;
     struct thread *t = self_thread();
     struct mm *mm = t->process->mm;
     u64 sp = f->rsp;
