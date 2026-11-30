@@ -21,7 +21,7 @@ above.
 | E7.5 | CPython's official test suite | done | 2026-11-28 | `35d4061` … `0321131`, closing `c2652f8` | [`e7-cpython.md`](e7-cpython.md) |
 | Fast boot | Self-tests only on request | done | 2026-11-29, 2026-11-30 | `3afa0c0`, `8d535f2` | [`e7-fast-boot.md`](e7-fast-boot.md) |
 | E7.6 | Signal return | done | 2026-11-30 | `9f975ba`, `85a8a16` | [`e7.6-sigreturn.md`](e7.6-sigreturn.md) |
-| E7.7 | `mm_write` and page protection | done | 2026-11-30 | this commit | [`e7.7-mm-write.md`](e7.7-mm-write.md) |
+| E7.7 | `mm_write` and page protection | done | 2026-11-30 | `38b79ec` | [`e7.7-mm-write.md`](e7.7-mm-write.md) |
 | E7.8 | References to kernel objects | pending | | | |
 | E7.9 | EFS3: size limits | pending | | | |
 | E7.10 | Sleeping with interrupts off | pending | | | |

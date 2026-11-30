@@ -17,9 +17,9 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
-| 2026-11-30 | E7.7 | `clone(CLONE_CHILD_SETTID)` no longer writes where the program cannot (an unprivileged program could change a file it opened read-only, review 3.F12), and `mm_map` refuses a writable shared mapping without write permission (3.F10); `posixtest` 586 checks; full suite green (20 tests, a single run) | this commit | not yet |
-| 2026-11-30 | Docs | The 16 review bugs that were in no sub-stage put in E7.8 to E7.19 | this commit | not yet |
-| 2026-11-30 | Docs | `reports/e7-substages.md`: one report of every E7 sub-stage, done and pending; every sub-stage updates it from now on | this commit | not yet |
+| 2026-11-30 | E7.7 | `clone(CLONE_CHILD_SETTID)` no longer writes where the program cannot (an unprivileged program could change a file it opened read-only, review 3.F12), and `mm_map` refuses a writable shared mapping without write permission (3.F10); `posixtest` 586 checks; full suite green (20 tests, a single run) | `38b79ec` | 2026-11-30 |
+| 2026-11-30 | Docs | The 16 review bugs that were in no sub-stage put in E7.8 to E7.19 | `46decab` | 2026-11-30 |
+| 2026-11-30 | Docs | `reports/e7-substages.md`: one report of every E7 sub-stage, done and pending; every sub-stage updates it from now on | `94a30da` | 2026-11-30 |
 | 2026-11-30 | E7.6 follow-up | A signal handler outside user space kills the process instead of panicking the kernel; `posixtest` 566 checks; full suite green (20 tests, a single run) | `85a8a16` | 2026-11-30 |
 | 2026-11-30 | E7.6 | `rt_sigreturn` copies the signal frame once (a kernel panic and a kernel-memory leak from any program, review 5.8); `posixtest` 559 checks; 20 tests pass, but not in a single run (3 failed on an overloaded host and passed when repeated) | `9f975ba` | 2026-11-30 |
 | 2026-11-30 | E7 fast boot | Correction: `fast-boot` tests (QEMU and VirtualBox) for the kernel side, and the report's "fresh build" claim fixed (the build was incremental) | `8d535f2` | 2026-11-30 |
