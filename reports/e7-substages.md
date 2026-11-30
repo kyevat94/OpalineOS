@@ -40,8 +40,8 @@ above.
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
 - Fixing the review (E7.6 to E7.19, plus the fast boot): **2 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **2** are fixed (5.8 and 5 Missed 2), **102** are in a pending sub-stage, and **16** are in
-  none (listed at the end).
+  missed). **2** are fixed (5.8 and 5 Missed 2), **118** are in a pending sub-stage, and
+  none is left out.
 
 | | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up |
 |---|---|---|---|---|---|
@@ -143,21 +143,25 @@ conversation, each one chosen by the owner, each fix with a test that fails with
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
 The severity is the highest Opus gave to the sub-stage's findings.
 
+The list made on 2026-11-28 left out 16 real bugs, all rated low. On 2026-11-30 the project owner had them
+put in the sub-stages below: 1.11, 3.F2, 3.F6, 5.2, 5.6, 6.5, 6.6, 7.4, 7.6, 7.7, 7.8, 7.9, 7.12, 9.11,
+M7.1 and M9.3.
+
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
 | **E7.7** `mm_write` and page protection | `CLONE_CHILD_SETTID` writes into a read-only mapping and changes a file opened `O_RDONLY`; `mm_map` accepts a writable shared mapping without write permission | 3.F12, 3.F10 | high |
-| **E7.8** References to kernel objects | Descriptors, sockets and processes used without a reference while a call sleeps; a failed `clone` frees the process ignoring its references | M5.1, 5.4, 3.F15, 4.6, M4.2 | high |
-| **E7.9** EFS3: size limits | `ftruncate` beyond 4 GiB reads out of bounds in the kernel; `pwrite` returns ENOSPC for EFBIG/EIO | 7.1, M7.2 | high |
+| **E7.8** References to kernel objects | Descriptors, sockets and processes used without a reference while a call sleeps; a failed `clone` frees the process ignoring its references; user memory used after the mm lock is released | M5.1, 5.4, 3.F15, 4.6, M4.2, 3.F2, 5.2 | high |
+| **E7.9** EFS3: size limits | `ftruncate` beyond 4 GiB reads out of bounds in the kernel; `pwrite` returns ENOSPC for EFBIG/EIO; crafted images: `readdir`, super block and journal bounds | 7.1, M7.2, 7.9, 7.12, M7.1 | high |
 | **E7.10** Sleeping with interrupts off | Page fault under a spinlock can hang the machine: TCSETS copy, `kernel_user_fault` with IF=0, `getrandom` | 2.9, 9.2, M5.3 | medium |
-| **E7.11** EFS3 journal | I/O errors ignored in commit and replay; a failed operation still commits; truncate zeroes the block's tail before the commit | 6.1, 7.10, 7.2, 7.3, 7.11, 7.5 | medium |
+| **E7.11** EFS3 journal | I/O errors ignored in commit and replay; a failed operation still commits; truncate zeroes the block's tail before the commit; blocks freed in a transaction can be reused in it | 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6 | medium |
 | **E7.12** Sockets | `get_sockaddr` copies a 64-bit length to a stack buffer (latent overflow); `SCM_RIGHTS` cycles leak; descriptors in flight are not counted | 5.3, 8.1, 8.2 | medium (latent critical) |
-| **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13 | high |
-| **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13 | medium |
-| **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1 | medium |
-| **E7.16** Memory | Bitmap scan from page 0; cache index not limited by the file size; sync does not track dirty pages; stack ranges never reused; heap sum can wrap | 3.F4, 3.F7, 3.F9, 3.F13, 3.F5 | medium |
-| **E7.17** Drivers and hardware | AHCI timeout and error recovery; unbounded keyboard drain; PCI; NMI; CR4 SSE bits; ACPI; APIC; bootloader | 8.3, M8.1, M8.2, 8.6, 8.7, 8.9, 8.10, 2.4, 2.6, 2.10, 2.7, 2.8, 2.12, 1.2, 1.10, M1.1 | medium (real hardware) |
+| **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
+| **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race; name composition handles only a pair of adjacent code points | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13, 6.5 | medium |
+| **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND; `setrlimit` ignored | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1, 5.6 | medium |
+| **E7.16** Memory | Bitmap scan from page 0; cache index not limited by the file size; sync does not track dirty pages; stack ranges never reused; heap sum can wrap; double-free detection is cleared on reuse | 3.F4, 3.F7, 3.F9, 3.F13, 3.F5, 3.F6 | medium |
+| **E7.17** Drivers and hardware | AHCI timeout and error recovery; unbounded keyboard drain; PCI; NMI; CR4 SSE bits; ACPI; APIC; bootloader; the boot page tables have no NX; GPT entry sizes | 8.3, M8.1, M8.2, 8.6, 8.7, 8.9, 8.10, 2.4, 2.6, 2.10, 2.7, 2.8, 2.12, 1.2, 1.10, M1.1, 1.11, 6.6 | medium (real hardware) |
 | **E7.18** Console and terminal | OSC titles; wide characters; overlong UTF-8; `int3` gives SIGSEGV; terminal; RTC; font | 2.1, 2.2, 2.5, 9.8, 9.9, 9.14, 2.3, 2.11, and part 2's note on UTF-8 decoding | low |
-| **E7.19** Build and tests | musl's completion marker and flag tracking; an FPU check that cannot fail; the cpython harness accepts a module that ran no test; harness; `uvm` self-test | 1.1, 1.4, 1.5, 1.6, 1.7, 1.9, 1.12, 10.1, 10.3, 10.4, 10.5, 10.7, 10.8, 10.10, 10.11, 10.12, M10.1, 3.F8 | medium |
+| **E7.19** Build and tests | musl's completion marker and flag tracking; an FPU check that cannot fail; the cpython harness accepts a module that ran no test; harness; `uvm` self-test; `efs3.py` (indirect block rule, sparse files, directory checks); `put_number` of the old libc | 1.1, 1.4, 1.5, 1.6, 1.7, 1.9, 1.12, 10.1, 10.3, 10.4, 10.5, 10.7, 10.8, 10.10, 10.11, 10.12, M10.1, 3.F8, 7.4, 7.7, 7.8, M9.3 | medium |
 
 ## Open points
 
@@ -169,22 +173,3 @@ The severity is the highest Opus gave to the sub-stage's findings.
   (E7.6). The clean image was tested and passes.
 - **Known since E7.5** and not from the review: see "Recorded for later" in
   [`e7-cpython.md`](e7-cpython.md).
-
-### Review bugs in no sub-stage
-
-Found while writing this file (2026-11-30): the list of sub-stages made on 2026-11-28 leaves out 16 real
-bugs, all rated low by Opus. They wait for the project owner's decision.
-
-| Finding | What | Where it would fit |
-|---|---|---|
-| 1.11 | The boot page tables have no NX until `vmm_init` | E7.17 |
-| 3.F2, 5.2 | User memory used after the mm lock is released (ends in SIGSEGV, not in corruption) | E7.8 or E7.15 |
-| 3.F6 | Double-free detection is cleared when the block is reused | E7.16 |
-| 5.6 | `setrlimit` accepted and ignored (already a known bug) | E7.15 |
-| 6.5 | Name composition handles only a pair of adjacent code points | E7.14 |
-| 6.6 | GPT entry sizes that are not a multiple of 128 | E7.17 |
-| 7.4, 7.7, 7.8 | `efs3.py`: fsck rule for the indirect block, sparse files, directory checks | E7.19 or E7.11 |
-| 7.6 | Blocks freed in a transaction can be reused in it (no current operation does) | E7.11 |
-| 7.9, 7.12, M7.1 | EFS3 with a crafted image: `readdir`, super block and journal bounds | E7.9 or E7.11 |
-| 9.11 | `$VAR` is not split into fields in the shell | E7.13 |
-| M9.3 | `put_number` of the old libc: sign after the padding | E7.19 |

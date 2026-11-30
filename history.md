@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-11-30 | Docs | The 16 review bugs that were in no sub-stage put in E7.8 to E7.19 | this commit | not yet |
 | 2026-11-30 | Docs | `reports/e7-substages.md`: one report of every E7 sub-stage, done and pending; every sub-stage updates it from now on | this commit | not yet |
 | 2026-11-30 | E7.6 follow-up | A signal handler outside user space kills the process instead of panicking the kernel; `posixtest` 566 checks; full suite green (20 tests, a single run) | `85a8a16` | 2026-11-30 |
 | 2026-11-30 | E7.6 | `rt_sigreturn` copies the signal frame once (a kernel panic and a kernel-memory leak from any program, review 5.8); `posixtest` 559 checks; 20 tests pass, but not in a single run (3 failed on an overloaded host and passed when repeated) | `9f975ba` | 2026-11-30 |
@@ -331,7 +332,8 @@ priorities (5.8 and Part 5 Missed 2).
   fast boot, E7.6, and the pending E7.7 to E7.19 with the review findings of each. **Every new sub-stage
   updates it in its own commit.**
 - Writing it showed that the sub-stage list leaves out 16 of the review's 120 real bugs, all rated low.
-  They are listed there, for the project owner to decide. No code changed.
+  They were listed there, and the project owner had them put in the suggested sub-stages the same day
+  (E7.8, E7.9, E7.11, E7.13 to E7.17 and E7.19). No code changed.
 
 ## Documentation — 2026-11-28
 
