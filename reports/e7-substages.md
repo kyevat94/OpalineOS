@@ -22,7 +22,7 @@ above.
 | Fast boot | Self-tests only on request | done | 2026-11-29, 2026-11-30 | `3afa0c0`, `8d535f2` | [`e7-fast-boot.md`](e7-fast-boot.md) |
 | E7.6 | Signal return | done | 2026-11-30 | `9f975ba`, `85a8a16` | [`e7.6-sigreturn.md`](e7.6-sigreturn.md) |
 | E7.7 | `mm_write` and page protection | done | 2026-11-30 | `38b79ec` | [`e7.7-mm-write.md`](e7.7-mm-write.md) |
-| E7.8 | References to kernel objects | done (3.F2 and 5.2 open) | 2026-11-30 | this commit | [`e7.8-references.md`](e7.8-references.md) |
+| E7.8 | References to kernel objects | done (3.F2 and 5.2 open) | 2026-11-30 | `0f1bea4` | [`e7.8-references.md`](e7.8-references.md) |
 | E7.9 | EFS3: size limits | pending | | | |
 | E7.10 | Sleeping with interrupts off | pending | | | |
 | E7.11 | EFS3 journal | pending | | | |

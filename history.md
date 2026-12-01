@@ -17,7 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
-| 2026-11-30 | E7.8 | System calls hold references to the files, sockets, directories and processes they use: another thread's `close()` could panic the kernel (review M5.1, 3.F15, 5.4, 4.6, M4.2); `poll` and `select` keep their files while they wait, as on Linux; 3.F2 and 5.2 left as an open point; `posixtest` 613 checks; full suite green (20 tests, a single run) | this commit | not yet |
+| 2026-11-30 | E7.8 | System calls hold references to the files, sockets, directories and processes they use: another thread's `close()` could panic the kernel (review M5.1, 3.F15, 5.4, 4.6, M4.2); `poll` and `select` keep their files while they wait, as on Linux; 3.F2 and 5.2 left as an open point; `posixtest` 613 checks; full suite green (20 tests, a single run) | `0f1bea4` | 2026-11-30 |
 | 2026-11-30 | E7.7 | `clone(CLONE_CHILD_SETTID)` no longer writes where the program cannot (an unprivileged program could change a file it opened read-only, review 3.F12), and `mm_map` refuses a writable shared mapping without write permission (3.F10); `posixtest` 586 checks; full suite green (20 tests, a single run) | `38b79ec` | 2026-11-30 |
 | 2026-11-30 | Docs | The 16 review bugs that were in no sub-stage put in E7.8 to E7.19 | `46decab` | 2026-11-30 |
 | 2026-11-30 | Docs | `reports/e7-substages.md`: one report of every E7 sub-stage, done and pending; every sub-stage updates it from now on | `94a30da` | 2026-11-30 |
