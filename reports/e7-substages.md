@@ -24,7 +24,7 @@ above.
 | E7.7 | `mm_write` and page protection | done | 2026-11-30 | `38b79ec` | [`e7.7-mm-write.md`](e7.7-mm-write.md) |
 | E7.8 | References to kernel objects | done (3.F2 and 5.2 open) | 2026-11-30 | `0f1bea4` | [`e7.8-references.md`](e7.8-references.md) |
 | E7.9 | EFS3: size limits | done | 2026-12-01 | `39194f5` | [`e7.9-efs3-limits.md`](e7.9-efs3-limits.md) |
-| E7.10 | Sleeping with interrupts off | done | 2026-12-02 | this commit | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
+| E7.10 | Sleeping with interrupts off | done | 2026-12-02 | `bad35dd` | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
 | E7.11 | EFS3 journal | pending | | | |
 | E7.12 | Sockets | pending | | | |
 | E7.13 | Shell | pending | | | |
