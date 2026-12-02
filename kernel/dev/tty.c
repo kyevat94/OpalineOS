@@ -594,9 +594,17 @@ static int tty_ioctl(struct vnode *v, u64 request, u64 arg) {
     case 0x5404: { /* TCSETSF: and throw away pending input */
         int bg = background_check(SIGTTOU);
         if (bg < 0) return bg;
+        /* copied before the console lock: with it held (interrupts off) a fault could not be served,
+           and another thread may have unmapped the page since sys_ioctl checked it. Such a fault ends
+           the process (SIGSEGV) and leaves zeros in the copy: an ending process does not change the
+           terminal. */
+        struct ktermios tio;
+        memcpy(&tio, (const void *)arg, sizeof tio);
+        __asm__ volatile("" ::: "memory");   /* the copy, and a fault in it, before the look at exiting */
+        if (p->exiting) return -EFAULT;
         u64 f = console_lock();
         bool was_canonical = tty.tio.lflag & ICANON;
-        memcpy(&tty.tio, (const void *)arg, sizeof tty.tio);
+        tty.tio = tio;
         if (request == 0x5404) {   /* the half-typed line is pending input too: it goes as well */
             tty.ready_len = 0;
             tty.eof_pending = 0;

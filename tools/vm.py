@@ -103,6 +103,11 @@ TESTS = [
     ("divide-error", "qemu", f"{SELFTEST} test=divide",
      ["PANIC: Divide error (#DE)", PANIC_END],
      [BOOT_OK]),
+    # E7.10: a fault on user memory with a spinlock held (interrupts off) is not served: it could sleep
+    ("irq-fault", "qemu", f"{SELFTEST} test=irqfault",
+     ["PANIC: Page fault (#PF)", 'Thread: "irqfault"', "CR2=0x0000000000001000",
+      "Cause: user memory touched with interrupts off", PANIC_END],
+     [BOOT_OK, "this must not happen"]),
     # SE4: one key typed at the start of a long line costs about one write of what it redraws
     ("tty-echo", "qemu", f"{SELFTEST} test=tty",
      ["tty: a key at the start of a 1006-byte line", BOOT_OK],

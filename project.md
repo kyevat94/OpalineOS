@@ -1184,6 +1184,21 @@ próprio commit.
   Testes: `test_size_limits` do `posixtest`, **628** verificações, e o autoteste `efs3_selftest`
   (`kernel/fs/selftest.c`), que monta sistemas pequenos num disco na memória. Relatório:
   [`reports/e7.9-efs3-limits.md`](reports/e7.9-efs3-limits.md).
+- **E7.10 — dormir com interrupções desligadas**: todo spinlock desliga as interrupções, e quem o segura
+  nunca pode dormir. O `TCSETS` copiava os ajustes do terminal do programa **sob a trava do console**, e o
+  `getrandom` escrevia até 32 MiB **sob a trava do gerador**. Se outra thread desmapeasse a página entre a
+  checagem (`user_ok`) e a cópia, a falta acontecia com interrupções desligadas, e o `kernel_user_fault` a
+  atendia pegando o `mm->lock`, um mutex que pode dormir: a máquina inteira podia travar. Antes disso,
+  qualquer programa podia zerar os ajustes do terminal, e um `getrandom` grande parava a máquina (16 s para
+  8 MiB no VirtualBox, cujo RDRAND é lento). Agora o `TCSETS` copia para uma `struct ktermios` na pilha antes
+  da trava e, se a cópia faltou (o processo está terminando, `p->exiting`), não muda o terminal; o
+  `random_bytes` gera 64 bytes por vez sob a trava e copia com ela solta. Uma falta em memória do usuário com
+  interrupções desligadas **não é mais atendida**: o kernel entra em pânico dizendo a causa
+  (`panic_exception_cause`), como o Linux dá um *oops* nesse tipo de bug. O kernel inteiro foi varrido atrás
+  do padrão; só havia esses dois. Testes: `test_irq_sleep` do `posixtest`, **631** verificações, e o novo
+  teste de boot `irq-fault` (`test=irqfault`), que faz uma thread do kernel, dentro de um processo, ler
+  memória não mapeada segurando um spinlock; a suíte tem **21** testes. Relatório:
+  [`reports/e7.10-irq-sleep.md`](reports/e7.10-irq-sleep.md).
 
 ### 10.2 Geral
 

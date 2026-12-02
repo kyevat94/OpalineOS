@@ -12,6 +12,8 @@ NORETURN void panic(const char *fmt, ...) PRINTF(1, 2);
 bool panic_in_progress(void);
 const char *exception_name(u64 vector);
 NORETURN void panic_exception(const struct interrupt_frame *f);
+/* The same, with a line that says why the exception could not be handled. */
+NORETURN void panic_exception_cause(const struct interrupt_frame *f, const char *cause);
 
 #define ASSERT(cond)                                                              \
     do {                                                                          \

@@ -1,6 +1,6 @@
 # OpalineOS — E7 sub-stages
 
-As of 2026-12-01 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
+As of 2026-12-02 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
 
 One page about every sub-stage of E7: what it delivered, how it was verified, and what is left. The
 details are in each sub-stage's own report, and the dates and commits of every change in
@@ -23,8 +23,8 @@ above.
 | E7.6 | Signal return | done | 2026-11-30 | `9f975ba`, `85a8a16` | [`e7.6-sigreturn.md`](e7.6-sigreturn.md) |
 | E7.7 | `mm_write` and page protection | done | 2026-11-30 | `38b79ec` | [`e7.7-mm-write.md`](e7.7-mm-write.md) |
 | E7.8 | References to kernel objects | done (3.F2 and 5.2 open) | 2026-11-30 | `0f1bea4` | [`e7.8-references.md`](e7.8-references.md) |
-| E7.9 | EFS3: size limits | done | 2026-12-01 | this commit | [`e7.9-efs3-limits.md`](e7.9-efs3-limits.md) |
-| E7.10 | Sleeping with interrupts off | pending | | | |
+| E7.9 | EFS3: size limits | done | 2026-12-01 | `39194f5` | [`e7.9-efs3-limits.md`](e7.9-efs3-limits.md) |
+| E7.10 | Sleeping with interrupts off | done | 2026-12-02 | this commit | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
 | E7.11 | EFS3 journal | pending | | | |
 | E7.12 | Sockets | pending | | | |
 | E7.13 | Shell | pending | | | |
@@ -38,18 +38,18 @@ above.
 ## Progress
 
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
-- Fixing the review (E7.6 to E7.19, plus the fast boot): **5 of 15** done.
+- Fixing the review (E7.6 to E7.19, plus the fast boot): **6 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **14** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
-  7.12 and M7.1), **104** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
+  missed). **17** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
+  7.12, M7.1, 2.9, 9.2 and M5.3), **101** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 |
-|---|---|---|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | **628** |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | **20** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | **20 of 20, single run (the second; the first lost `test_tarfile` to its limit)** |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | **41** |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 |
+|---|---|---|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | **631** |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | **21** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | **41** |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
@@ -188,6 +188,24 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   did not end in 2700 s, every other test passed. Alone, back to back on the same host, it took 1980 s on E7.9
   and 2005 s on E7.8; the cause of the first run's miss is not known.
 
+### E7.10 — sleeping with interrupts off (2026-12-02)
+
+- **Findings:** 2.9, 9.2 and M5.3, all rated medium.
+- **Problem:** `TCSETS` copied the program's settings under the console lock and `getrandom` wrote up to
+  32 MiB under its own lock, both with interrupts off. Another thread's `munmap` in between made the copy
+  fault there, and `kernel_user_fault` served it, taking a mutex that can sleep: the machine could hang. Short
+  of that, any program could set the terminal to all zeros, and a big `getrandom` stopped the machine (16 s
+  for 8 MiB in VirtualBox).
+- **Fix:** both copies happen with the lock released; a `TCSETS` whose copy faulted leaves the terminal alone;
+  a fault on user memory with interrupts off is not served but panics, naming the cause (an oops on Linux). The
+  whole kernel was searched for the pattern: these were the only two.
+- **Negative gates (QEMU and VirtualBox):** with yields at the racy points, the old copies end in the new panic,
+  and without the look at `exiting` the terminal is zeroed; without the `getrandom` fix the other thread never
+  runs during the call; without the guard the new `irq-fault` boot test fails. The old kernel fails the new
+  checks without any yield too. 3 new checks in `posixtest` and the `irq-fault` test (21 in the suite).
+- **Not proven by a test:** the hang itself (it needs a third thread at the right moment; read in the code).
+- **Full suite:** 21 of 21 in a single run on the final code (1 h 41 min).
+
 ## Pending sub-stages
 
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
@@ -199,7 +217,6 @@ M7.1 and M9.3.
 
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
-| **E7.10** Sleeping with interrupts off | Page fault under a spinlock can hang the machine: TCSETS copy, `kernel_user_fault` with IF=0, `getrandom` | 2.9, 9.2, M5.3 | medium |
 | **E7.11** EFS3 journal | I/O errors ignored in commit and replay; a failed operation still commits; truncate zeroes the block's tail before the commit; blocks freed in a transaction can be reused in it | 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6 | medium |
 | **E7.12** Sockets | `get_sockaddr` copies a 64-bit length to a stack buffer (latent overflow); `SCM_RIGHTS` cycles leak; descriptors in flight are not counted | 5.3, 8.1, 8.2 | medium (latent critical) |
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
@@ -217,6 +234,11 @@ M7.1 and M9.3.
   review; noticed in E7.9; for the owner to place (E7.11 or E7.19).
 - **Creating a file still answers `ENOSPC` after a read error** (`do_create`, `dir_add`, `do_symlink`).
   Noticed in E7.9; for E7.11.
+
+- **EFS3 touches user memory under its mutex** (`data_read`, `data_write`): a fault there that reads a file of
+  the same file system takes the mutex again and panics, and `mm->lock` is taken after the file system's lock.
+  Not in the review; found in E7.10 by reading only (a mutex, not interrupts off); for the owner to place (with
+  3.F2, or E7.14 or E7.16).
 
 - **3.F2 and 5.2** (low): a program that unmaps its own buffer during a call is killed with SIGSEGV, where
   Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six

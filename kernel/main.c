@@ -19,6 +19,8 @@
  *   test=threadfault  NULL access inside a thread (the panic names the thread)
  *   test=ud          execute an invalid instruction
  *   test=divide      divide by zero
+ *   test=irqfault    touch user memory that is not there with a spinlock held (the fault
+ *                    must not be served: it could sleep with interrupts off)
  * Each one must end in a panic screen.
  */
 #include <boot/bootinfo.h>
@@ -121,6 +123,17 @@ static void faulty_thread(void *arg) {
     __asm__ volatile("mov (%0), %%rax" : : "r"(0ULL) : "rax", "memory");
 }
 
+/* Runs inside a user process (its address space): with a spinlock held, reads an address the
+   program never mapped, as a system call that touched user memory under a lock would. */
+static void irq_fault_thread(void *arg) {
+    (void)arg;
+    static spinlock_t lock = SPINLOCK_INIT;
+    u64 f = spin_lock(&lock);
+    (void)*(volatile u8 *)0x1000;
+    spin_unlock(&lock, f);
+    kprintf("Self-test: the fault was served with interrupts off; this must not happen\n");
+}
+
 /* The number after "test=powercut:" in the command line, or -1. */
 static i64 powercut_arg(const char *cmdline) {
     static const char key[] = "test=powercut:";
@@ -165,6 +178,14 @@ static void run_self_test(const char *cmdline) {
     } else if (has_word(cmdline, "test=ud")) {
         kprintf("Self-test: executing an invalid instruction...\n");
         __asm__ volatile("ud2");
+    } else if (has_word(cmdline, "test=irqfault")) {
+        kprintf("Self-test: touching missing user memory with a spinlock held...\n");
+        const char *argv[] = {"posixtest", "sleep", NULL};
+        int err = 0;
+        struct process *p = process_spawn_path("/apps/posixtest-static", argv, NULL, 0, &err);
+        struct thread *t = p ? thread_create_in(p, "irqfault", irq_fault_thread, NULL) : NULL;
+        if (!t) panic("test=irqfault: cannot start the program or the thread (error %d)", err);
+        thread_join(t);
     } else if (has_word(cmdline, "test=divide")) {
         kprintf("Self-test: dividing by zero...\n");
         /* in assembly: the compiler is allowed to remove a C division by zero */

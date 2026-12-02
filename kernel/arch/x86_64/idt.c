@@ -64,12 +64,20 @@ static u32 fault_access(u64 error) { return error & 2 ? PROT_WRITE : error & 0x1
  * before using them, so this only happens when another thread of the process unmapped
  * the memory meanwhile: put a kernel-only zero page there so the access completes, and
  * end the process (SIGSEGV). A kernel bug still panics.
+ *
+ * Serving the fault takes mm->lock and may read a file: it can sleep. With interrupts off
+ * (a spinlock held, or a wait being set up) the kernel must not sleep, and must not touch
+ * user memory either: such a fault is not served, and the kernel panics, saying why, instead
+ * of sleeping with interrupts off and hanging the machine (a kernel bug, as on Linux).
  */
 static bool kernel_user_fault(struct interrupt_frame *f) {
     u64 addr = read_cr2();
     struct process *p = thread_current() ? thread_current()->process : NULL;
     if (addr >= USER_TOP || !p || !p->user || !p->mm || p->mm->lock.owner == thread_current()) return false;
-    if (f->rflags & 0x200) __asm__ volatile("sti");
+    if (!(f->rflags & 0x200))
+        panic_exception_cause(f, "user memory touched with interrupts off (a spinlock held?); "
+                                 "serving the fault could sleep");
+    __asm__ volatile("sti");
     bool ok = mm_fault(p->mm, addr, fault_access(f->error));
     u64 page = ok ? 0 : pmm_alloc_page();
     if (page) {

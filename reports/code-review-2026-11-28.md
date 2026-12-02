@@ -102,6 +102,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
    The TCSETS copy under the console lock can hang the whole machine if a sibling thread unmaps the
    page, and `getrandom` writes user memory under a spinlock. Fix: copy into kernel buffers before
    taking the lock, and never sleep in `kernel_user_fault` when IF was clear.
+   **Fixed in E7.10** (2026-12-02, [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md)).
 6. **`get_sockaddr` copies an untruncated 64-bit length into a stack buffer** (5.3). A latent kernel
    stack overflow, unreachable today only because pre-faulting 4 GiB runs out of memory first. Fix:
    use the 32-bit length.

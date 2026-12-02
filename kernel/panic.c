@@ -106,7 +106,9 @@ static void describe_page_fault(u64 error) {
             error & 32 ? ", protection key" : "");
 }
 
-void panic_exception(const struct interrupt_frame *f) {
+void panic_exception(const struct interrupt_frame *f) { panic_exception_cause(f, NULL); }
+
+void panic_exception_cause(const struct interrupt_frame *f, const char *cause) {
     if (!panic_begin()) cpu_halt_forever();
     const char *name = f->vector < 32 ? exception_names[f->vector] : "Unexpected interrupt";
     kprintf("PANIC: %s at RIP=%p\n", name, (void *)f->rip);
@@ -117,6 +119,7 @@ void panic_exception(const struct interrupt_frame *f) {
         kprintf("  CR2=%p (the address that was accessed)\n", (void *)read_cr2());
         describe_page_fault(f->error);
     }
+    if (cause) kprintf("  Cause: %s\n", cause);
     /* a thread stack that ran into its guard page: the stack pointer sits just above an unmapped page */
     bool in_stack_region = f->rsp >= 0xFFFFB00000000000ULL && f->rsp < 0xFFFFB10000000000ULL;
     if ((f->vector == 8 || f->vector == 14) && in_stack_region && vmm_translate(f->rsp - 8) == VMM_NOT_MAPPED)

@@ -28,7 +28,9 @@
  * since stage E7.7, CLONE_CHILD_SETTID with addresses the program cannot write;
  * and, since stage E7.8, calls that block while another thread closes what they
  * use, and that no call leaves a reference behind; and, since stage E7.9, the
- * biggest file size and every call that could go past it.
+ * biggest file size and every call that could go past it; and, since stage E7.10,
+ * kernel copies of user memory that another thread unmaps, and a big getrandom
+ * that keeps interrupts on.
  * "posixtest rawkeys", "vmin", "flushraw", "sleep" and "env NAME" are used by the shell test.
  * Prints "ok"/"FAIL" per check and ends with exit code 0 only if all passed.
  */
@@ -5136,6 +5138,136 @@ static void test_size_limits(void) {
     shm_unlink("/sz");
 }
 
+/* ---- user memory and interrupts (stage E7.10) -------------------------------------------------- */
+
+static volatile int ir_stop;
+static volatile long ir_spins;
+static char *ir_page;
+static int ir_file = -1;
+
+static unsigned ir_next(unsigned *s) { return (*s = *s * 1103515245u + 12345u) >> 16; }
+
+/* Unmaps ir_page and maps it again (ir_file, or zeros), with a varied number of yields in between:
+   fixed counts can fall into step with the other thread and never hit the window. */
+static void *ir_unmapper(void *arg) {
+    unsigned seed = (unsigned)(uintptr_t)arg;
+    while (!ir_stop) {
+        munmap(ir_page, 4096);
+        for (unsigned k = ir_next(&seed) % 4; k; k--) sched_yield();
+        if (ir_file >= 0) mmap(ir_page, 4096, PROT_READ, MAP_PRIVATE | MAP_FIXED, ir_file, 0);
+        else mmap(ir_page, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        for (unsigned k = ir_next(&seed) % 3; k; k--) sched_yield();
+    }
+    return NULL;
+}
+
+/* A child calls TCSETS (or getrandom) on ir_page for `ms` while its other thread unmaps the page.
+   How it ended: 0 (exit 0), SIGSEGV (a kernel copy found the page gone), or -1 (anything else). */
+static int ir_child(int tcsets, long ms, unsigned seed) {
+    pid_t c = fork();
+    if (c == 0) {
+        pthread_t t;
+        ir_stop = 0;
+        pthread_create(&t, NULL, ir_unmapper, (void *)(uintptr_t)seed);
+        for (long end = rf_now_ms() + ms; rf_now_ms() < end;) {
+            if (tcsets) ioctl(0, TCSETS, ir_page);
+            else syscall(SYS_getrandom, ir_page, 4096, 0);
+        }
+        ir_stop = 1;
+        pthread_join(t, NULL);
+        _exit(0);
+    }
+    int st;
+    if (c < 0 || waitpid(c, &st, 0) != c) return -1;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : WIFSIGNALED(st) && WTERMSIG(st) == SIGSEGV ? SIGSEGV : -1;
+}
+
+static void *ir_spinner(void *arg) {
+    (void)arg;
+    while (!ir_stop) ir_spins++;
+    return NULL;
+}
+
+static void test_irq_sleep(void) {
+    puts("user memory and interrupts:");
+    /* The kernel copies the terminal settings and writes random bytes with a lock held (interrupts
+       off). User memory is copied outside it: a page another thread unmapped meanwhile can then end
+       the process with SIGSEGV, never stop or hang the kernel, and an ending process leaves the
+       terminal as it was (the copy it made of an unmapped page is zeros). */
+    struct termios orig, now;
+    memset(&orig, 0, sizeof orig);
+    memset(&now, 0, sizeof now);
+    int tty = tcgetattr(0, &orig) == 0;
+    ir_page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unlink("/tmp/ir.tio");
+    ir_file = open("/tmp/ir.tio", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int ready = ir_page != MAP_FAILED && ir_file >= 0 && write(ir_file, &orig, sizeof orig) == (ssize_t)sizeof orig &&
+                mmap(ir_page, 4096, PROT_READ, MAP_PRIVATE | MAP_FIXED, ir_file, 0) == ir_page;
+    int segv = 0, bad = 0;
+    for (int i = 0; ready && i < 4; i++) {
+        int r = ir_child(1, 60, 7 + i * 13);
+        segv += r == SIGSEGV;
+        bad += r < 0;
+    }
+    int same = tty && tcgetattr(0, &now) == 0 && !memcmp(&now, &orig, sizeof now);
+    if (tty) tcsetattr(0, TCSANOW, &orig);
+    printf("  (TCSETS: %d of 4 children ended by SIGSEGV)\n", segv);
+    CHECK(tty && ready && !bad && same,
+          "TCSETS while another thread unmaps the settings: SIGSEGV at most, the terminal keeps its settings");
+    close(ir_file);
+    ir_file = -1;
+    unlink("/tmp/ir.tio");
+
+    ready = mmap(ir_page, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == ir_page;
+    segv = bad = 0;
+    for (int i = 0; ready && i < 4; i++) {
+        int r = ir_child(0, 60, 11 + i * 17);
+        segv += r == SIGSEGV;
+        bad += r < 0;
+    }
+    printf("  (getrandom: %d of 4 children ended by SIGSEGV)\n", segv);
+    CHECK(ready && !bad, "getrandom while another thread unmaps the buffer: SIGSEGV at most");
+    munmap(ir_page, 4096);
+
+    /* A big getrandom keeps interrupts on: this thread is preempted during the call, so the other
+       one runs. The call must last several time slices (10 ms) of this thread's CPU time: the size grows
+       until it does (RDRAND makes it about 2 s per MiB in VirtualBox; QEMU has none, 6 ms per MiB). */
+    size_t sizes[] = {64 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, (32 << 20) - 1};
+    size_t size = 0;
+    char *buf = mmap(NULL, 32 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pthread_t sp;
+    ir_stop = 0;
+    ir_spins = 0;
+    int decided = 0, ran = 0;
+    long cpu_ms = 0;
+    /* the pages are made first: bringing them in (in the call's check of the buffer, with interrupts
+       on) takes long enough for the other thread to run, whatever the copy does */
+    if (buf != MAP_FAILED) memset(buf, 1, 32 << 20);
+    if (buf != MAP_FAILED && pthread_create(&sp, NULL, ir_spinner, NULL) == 0) {
+        for (unsigned i = 0; i < sizeof sizes / sizeof *sizes && !decided; i++) {
+            struct timespec c0, c1;
+            sched_yield();   /* the call starts with a fresh time slice */
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+            long before = ir_spins;
+            long r = syscall(SYS_getrandom, buf, sizes[i], 0);
+            long after = ir_spins;
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+            cpu_ms = (c1.tv_sec - c0.tv_sec) * 1000 + (c1.tv_nsec - c0.tv_nsec) / 1000000;
+            size = sizes[i];
+            if (r != (long)sizes[i]) break;
+            if (cpu_ms >= 40) {
+                decided = 1;
+                ran = after != before;
+            }
+        }
+        ir_stop = 1;
+        pthread_join(sp, NULL);
+    }
+    if (buf != MAP_FAILED) munmap(buf, 32 << 20);
+    printf("  (the last getrandom, of %zu KiB, took %ld ms of CPU time)\n", size >> 10, cpu_ms);
+    CHECK(decided && ran, "another thread runs during a long getrandom: interrupts stay on");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -5237,6 +5369,7 @@ int main(int argc, char **argv) {
     test_child_settid();
     test_references();
     test_size_limits();
+    test_irq_sleep();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

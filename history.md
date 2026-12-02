@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-02 | E7.10 | Sleeping with interrupts off: `TCSETS` and `getrandom` copied user memory under a spinlock, so another thread's `munmap` could make the kernel serve a fault with interrupts off and hang the machine, set the terminal to zeros, or stop it for seconds (review 2.9, 9.2, M5.3); both copy outside the lock, and a fault on user memory with interrupts off now panics with its cause (an oops on Linux); `posixtest` 631 checks and a new `irq-fault` boot test; full suite 21 of 21 in a single run | this commit | not yet |
 | 2026-12-01 | E7.9 | EFS3 size limits: `ftruncate` past the biggest file (about 4 GiB) let any program make the kernel read out of bounds, up to a panic (review 7.1); every size now stops there with `EFBIG`, as on Linux, and bigger files left on a disk are cut to it; crafted images: `readdir` records, the superblock's areas and journal transactions are checked (7.9, 7.12, M7.1); `EIO` instead of `ENOSPC` (M7.2); `posixtest` 628 checks and an EFS3 kernel self-test; full suite 20 of 20 on its second run (the first lost `test_tarfile` to its time limit; alone, it is no slower than on E7.8) | this commit | not yet |
 | 2026-11-30 | E7.8 | System calls hold references to the files, sockets, directories and processes they use: another thread's `close()` could panic the kernel (review M5.1, 3.F15, 5.4, 4.6, M4.2); `poll` and `select` keep their files while they wait, as on Linux; 3.F2 and 5.2 left as an open point; `posixtest` 613 checks; full suite green (20 tests, a single run) | `0f1bea4` | 2026-11-30 |
 | 2026-11-30 | E7.7 | `clone(CLONE_CHILD_SETTID)` no longer writes where the program cannot (an unprivileged program could change a file it opened read-only, review 3.F12), and `mm_map` refuses a writable shared mapping without write permission (3.F10); `posixtest` 586 checks; full suite green (20 tests, a single run) | `38b79ec` | 2026-11-30 |
@@ -384,6 +385,26 @@ priorities (7.1), with M7.2, 7.9, 7.12 and M7.1.
   not done in 2700 s with every other test passing. Run alone and back to back on the same host, `test_tarfile`
   took 1980 s on E7.9 and 2005 s on E7.8: the change does not slow it; why the first run passed the limit is
   not known.
+
+## E7.10 — sleeping with interrupts off — 2026-12-02
+
+Report: [`reports/e7.10-irq-sleep.md`](reports/e7.10-irq-sleep.md). The fifth of the review's verified
+priorities: 2.9, 9.2 and M5.3.
+
+- `TCSETS` copied the program's terminal settings under the console lock, and `getrandom` wrote up to 32 MiB
+  under the generator's lock, both with interrupts off. Another thread that unmapped the page in between made
+  the copy fault there, and `kernel_user_fault` served the fault, taking `mm->lock`, a mutex that can sleep:
+  a hang of the whole machine was possible. Seen in the gates: the terminal set to all zeros by any program,
+  and `getrandom` keeping interrupts off for its whole length (16 s for 8 MiB in VirtualBox).
+- Both copies now happen with the lock released (`getrandom` 64 bytes at a time); a `TCSETS` whose copy
+  faulted (the process is ending) leaves the terminal alone. A fault on user memory taken with interrupts off
+  is no longer served: the kernel panics, naming the cause, as Linux oopses on such a bug. The whole kernel was
+  searched for the pattern; these were the only two.
+- 3 new checks in `posixtest` (631) and a new boot test, `irq-fault` (`test=irqfault`): the suite has 21
+  tests. Negative gates in QEMU and VirtualBox, with varied yields at the racy points and without them.
+- Found by reading, not in the review: EFS3 copies user memory under its file-system mutex; a fault there that
+  reads a file of the same file system would take the mutex again. An open point for the owner.
+- Full suite: 21 of 21 in a single run on the final code (1 h 41 min; `test_tarfile` 2148 s).
 
 ## E7 sub-stages report — 2026-11-30
 
