@@ -653,7 +653,7 @@ OpalineOS/
   `build.py` monta `build/root/` com `rootfs/` (arquivos fixos do sistema) + os programas (`/apps/<nome>`,
   o shell em `/system/bin/sh`) e o `mkimage.py` grava a partição e a relê para conferir.
 - **EFS3** (`kernel/fs/efs3.c`, formato documentado em `tools/efs3.py`): blocos de 4 KiB, inodes de
-  128 bytes com 12 ponteiros diretos + indireto + duplamente indireto (até ~4 GiB por arquivo),
+  128 bytes com 12 ponteiros diretos + indireto + duplamente indireto (até ~4 GiB por arquivo; desde a E7.9, `EFBIG` além disso),
   bitmaps de blocos e inodes, diretórios com registros de tamanho variável. Criar, ler, gravar,
   truncar, renomear (substituindo arquivos), apagar, `mkdir`/`rmdir`. Um arquivo apagado enquanto
   aberto só some quando é fechado. Um *mutex* por sistema de arquivos. (Na E5 não havia journal; a
@@ -1170,6 +1170,20 @@ próprio commit.
   kernel (`test_process_reference` e a contagem exata de arquivos, sockets e processos que sobram). Os
   achados 3.F2 e 5.2 (memória do usuário usada depois de soltar o lock) pedem um redesenho e ficaram em
   aberto. Relatório: [`reports/e7.8-references.md`](reports/e7.8-references.md).
+- **E7.9 — limites de tamanho do EFS3**: o maior arquivo do EFS3 é o que o `bmap` mapeia,
+  (12 + 1024 + 1024²) × 4096 = 4.299.210.752 bytes (`MAX_SIZE`). Antes só o `fallocate` sabia disso: um
+  `ftruncate` além dele e depois um corte ou `unlink` fazia o `step_start` ler fora do bloco (pânico com
+  `1 << 62`). Agora `truncate`, `ftruncate` e toda escrita param ali com `EFBIG`, como no Linux; uma
+  escrita que atravessa o limite é cortada nele. Um arquivo maior deixado no disco por um kernel antigo
+  aparece com o tamanho do limite (o `inode_get` corta) e pode ser cortado e apagado. Imagens adulteradas:
+  `readdir` confere que o nome cabe no registro (`record_ok`); `super_ok` confere que superbloco, bitmaps,
+  tabela de inodes e journal cabem no disco, terminam antes dos dados e não se sobrepõem; uma transação do
+  journal lista no máximo 1020 blocos e só grava dentro do sistema de arquivos e fora do journal; o
+  superbloco que vem do journal é conferido de novo. O `tools/efs3.py` segue as mesmas regras. `pwrite` e
+  `fallocate` respondem `EIO` depois de um erro do disco (`read_failed`) e `ENOSPC` só com o disco cheio.
+  Testes: `test_size_limits` do `posixtest`, **628** verificações, e o autoteste `efs3_selftest`
+  (`kernel/fs/selftest.c`), que monta sistemas pequenos num disco na memória. Relatório:
+  [`reports/e7.9-efs3-limits.md`](reports/e7.9-efs3-limits.md).
 
 ### 10.2 Geral
 

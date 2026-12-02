@@ -59,6 +59,8 @@ S_IFLNK = 0xA000
 FT_FIFO, FT_SOCK = 5, 6            # named pipes and socket names: inodes without data (mknod, bind)
 S_IFIFO, S_IFSOCK = 0x1000, 0xC000
 JOURNAL_BLOCKS = 256
+JOURNAL_MIN = 8
+JDESC_MAX = (BLOCK - 16) // 4        # block numbers that fit a journal descriptor
 
 SUPER_FMT = "<4s14I32s16sII"
 INODE_FMT = "<HHIQQQ12IIIIIQ24s"
@@ -276,7 +278,26 @@ class Efs3:
          self.free_blocks, self.free_inodes, _, label, _, self.jstart, self.jblocks) = f
         if self.version < 2:
             self.jstart = self.jblocks = 0
+        if not self.super_ok(f):
+            raise ValueError("the EFS3 superblock is corrupt")
         self.label = label.rstrip(b"\0").decode("utf-8")
+
+    def super_ok(self, f):
+        """The kernel's rule (super_ok in kernel/fs/efs3.c): the file system fits its partition; the superblock, the
+        bitmaps, the inode table and the journal are big enough, end before the data and do not overlap."""
+        _, version, bs, blocks, inodes, ibitmap, bbitmap, bbitmap_blocks, itable, itable_blocks, first_data, root = f[:12]
+        if version not in (1, 2) or bs != BLOCK or blocks * BLOCK > len(self.data) or first_data >= blocks:
+            return False
+        if not 0 < root < inodes:
+            return False
+        up = lambda n, unit: (n + unit - 1) // unit
+        ibitmap_blocks = up(inodes, BLOCK * 8)
+        areas = [(0, 1, 1), (ibitmap, ibitmap_blocks, ibitmap_blocks), (bbitmap, bbitmap_blocks, up(blocks, BLOCK * 8)),
+                 (itable, itable_blocks, up(inodes * INODE_SIZE, BLOCK))]
+        if version == 2:
+            areas.append((self.jstart, self.jblocks, JOURNAL_MIN))
+        return all(n >= needed and start + n <= first_data for start, n, needed in areas) and not any(
+            a[0] < b[0] + b[1] and b[0] < a[0] + a[1] for i, a in enumerate(areas) for b in areas[:i])
 
     def pending_transaction(self):
         """A committed journal transaction not yet marked done: (seq, blocks, copies) or None."""
@@ -287,7 +308,7 @@ class Efs3:
         if magic != b"EFJH":
             next_seq = 1
         magic, count, seq = struct.unpack_from("<4sIQ", blk(1))
-        if magic != b"EFJD" or not 0 < count <= self.jblocks - 3 or seq < next_seq:
+        if magic != b"EFJD" or not 0 < count <= min(self.jblocks - 3, JDESC_MAX) or seq < next_seq:
             return None
         blocks = list(struct.unpack_from(f"<{count}I", blk(1), 16))
         cmagic, ccount, cseq, csum = struct.unpack_from("<4sIQI", blk(2 + count))
@@ -298,6 +319,8 @@ class Efs3:
             h = fnv1a(h, c)
         if cmagic != b"EFJC" or ccount != count or cseq != seq or csum != h:
             return None
+        if any(b >= self.block_count or self.jstart <= b < self.jstart + self.jblocks for b in blocks):
+            raise ValueError("the EFS3 journal holds a transaction that writes outside the file system or over the journal")
         return seq, blocks, copies
 
     @classmethod

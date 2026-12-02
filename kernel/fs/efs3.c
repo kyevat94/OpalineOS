@@ -37,6 +37,7 @@
 
 #define INODE_SIZE 128
 #define PTRS (BLOCK_SIZE / 4)
+#define MAX_SIZE ((12 + PTRS + (u64)PTRS * PTRS) * BLOCK_SIZE)   /* the biggest file: what bmap maps */
 #define FT_FILE 1
 #define FT_DIR  2
 #define FT_SYMLINK 3
@@ -70,6 +71,9 @@ struct jcommit {
     u64 seq;
     u32 checksum;                /* FNV-1a of the descriptor's seq, count and block list, then of every copy */
 } PACKED;
+
+#define JOURNAL_MIN 8            /* blocks of the smallest journal */
+#define JDESC_MAX ((BLOCK_SIZE - sizeof(struct jdesc)) / 4)   /* block numbers that fit the descriptor */
 
 #define TX_MAX 200               /* metadata blocks one transaction may stage */
 
@@ -110,6 +114,7 @@ struct efs3 {
     u32 tx_free_count, tx_free_cap;
     int tx_error;                 /* the transaction could not be staged whole: it is dropped, not committed */
     struct efs3_super sb_done;    /* the superblock as the last commit left it */
+    bool read_failed;             /* a bread() failed since this was last cleared */
     u32 doomed;                   /* an inode left without links, too big to free in the same transaction */
 };
 
@@ -123,7 +128,9 @@ static u32 tx_capacity(struct efs3 *fs) { return fs->jblocks ? MIN((u32)TX_MAX, 
 static u8 *bread(struct efs3 *fs, u64 b) {
     for (u32 i = 0; i < fs->tx_count; i++)
         if (fs->tx_block[i] == b) return phys_to_virt(fs->tx_phys[i]);
-    return block_read(fs->dev, b);
+    u8 *data = block_read(fs->dev, b);
+    if (!data) fs->read_failed = true;
+    return data;
 }
 
 /* Stages a metadata block (written at commit). */
@@ -251,8 +258,46 @@ static int tx_end(struct efs3 *fs) {
     return e;
 }
 
-/* Writes a committed transaction found in the journal again (at mount). Returns its number, or 0. */
-static u64 journal_replay(struct block_device *dev, u32 jstart, u32 jblocks, u64 *next_seq) {
+/* True if the superblock describes a file system that fits its device and whose areas (the superblock,
+   the bitmaps, the inode table and the journal) are big enough, end before the data and do not overlap. */
+static bool super_ok(const struct efs3_super *sb, const struct block_device *dev) {
+    if (memcmp(sb->magic, "EFS3", 4) || (sb->version != 1 && sb->version != 2) || sb->block_size != BLOCK_SIZE)
+        return false;
+    if ((u64)sb->block_count * SECTORS_PER_BLOCK > dev->sector_count || sb->first_data >= sb->block_count) return false;
+    if (!sb->root_inode || sb->root_inode >= sb->inode_count) return false;
+    const u64 bits = BLOCK_SIZE * 8;
+    const u64 ibitmap = ALIGN_UP((u64)sb->inode_count, bits) / bits;   /* the superblock does not give its length */
+    const struct {
+        u64 start, blocks, needed;
+    } areas[] = {
+        {0, 1, 1},
+        {sb->inode_bitmap, ibitmap, ibitmap},
+        {sb->block_bitmap, sb->block_bitmap_blocks, ALIGN_UP((u64)sb->block_count, bits) / bits},
+        {sb->inode_table, sb->inode_table_blocks, ALIGN_UP((u64)sb->inode_count * INODE_SIZE, BLOCK_SIZE) / BLOCK_SIZE},
+        {sb->journal_start, sb->journal_blocks, JOURNAL_MIN},
+    };
+    const u32 count = sb->version == 2 ? 5 : 4;   /* version 1 has no journal */
+    for (u32 i = 0; i < count; i++) {
+        if (areas[i].blocks < areas[i].needed || areas[i].start + areas[i].blocks > sb->first_data) return false;
+        for (u32 j = 0; j < i; j++)
+            if (areas[i].start < areas[j].start + areas[j].blocks && areas[j].start < areas[i].start + areas[i].blocks)
+                return false;
+    }
+    return true;
+}
+
+/* True if a transaction found in the journal writes only inside the file system and not over the journal. */
+static bool targets_ok(const struct jdesc *d, const struct efs3_super *sb) {
+    for (u32 i = 0; i < d->count; i++)
+        if (d->blocks[i] >= sb->block_count || d->blocks[i] - sb->journal_start < sb->journal_blocks) return false;
+    return true;
+}
+
+/* Writes a committed transaction found in the journal again (at mount): its number goes to *replayed, or 0.
+   -EINVAL, with nothing written, if it would write where no transaction of this driver writes. */
+static int journal_replay(struct block_device *dev, const struct efs3_super *sb, u64 *next_seq, u64 *replayed) {
+    const u32 jstart = sb->journal_start, jblocks = sb->journal_blocks;
+    *replayed = 0;
     struct jheader h;
     u8 *b = block_read(dev, jstart);
     if (!b) return 0;
@@ -264,19 +309,22 @@ static u64 journal_replay(struct block_device *dev, u32 jstart, u32 jblocks, u64
         return 0;
     }
     memcpy(d, b, BLOCK_SIZE);
-    u64 replayed = 0;
-    if (!memcmp(d->magic, "EFJD", 4) && d->count && d->count <= jblocks - 3 && d->seq >= *next_seq &&
+    if (!memcmp(d->magic, "EFJD", 4) && d->count && d->count <= MIN(jblocks - 3, JDESC_MAX) && d->seq >= *next_seq &&
         (b = block_read(dev, jstart + 2 + d->count))) {
         struct jcommit c;
         memcpy(&c, b, sizeof c);
         if (!memcmp(c.magic, "EFJC", 4) && c.seq == d->seq && c.count == d->count &&
             c.checksum == journal_checksum(d, NULL, dev, jstart)) {
+            if (!targets_ok(d, sb)) {
+                kfree(d);
+                return -EINVAL;
+            }
             for (u32 i = 0; i < d->count; i++) {
                 u8 *copy = block_read(dev, jstart + 2 + i);
                 if (copy) block_write(dev, d->blocks[i], copy);
             }
             block_flush(dev);
-            replayed = d->seq;
+            *replayed = d->seq;
             *next_seq = d->seq + 1;
             b = block_read(dev, jstart);
             if (b) {
@@ -290,7 +338,7 @@ static u64 journal_replay(struct block_device *dev, u32 jstart, u32 jblocks, u64
         }
     }
     kfree(d);
-    return replayed;
+    return 0;
 }
 
 /* ---- superblock, inodes, bitmaps ------------------------------------------ */
@@ -308,6 +356,9 @@ static bool inode_get(struct efs3 *fs, u32 ino, struct efs3_inode *out) {
     u8 *b = bread(fs, fs->sb.inode_table + pos / BLOCK_SIZE);
     if (!b) return false;
     memcpy(out, b + pos % BLOCK_SIZE, INODE_SIZE);
+    /* Kernels before E7.9 let a size grow past what bmap maps, and a disk may have such a file: the rest of
+       it is a hole that nothing can fill, so here the file ends where the map does. */
+    out->size = MIN(out->size, MAX_SIZE);
     return true;
 }
 
@@ -568,14 +619,22 @@ static i64 data_read(struct efs3 *fs, const struct efs3_inode *in, u64 off, u8 *
     return (i64)len;
 }
 
+/* Why bmap(..., true) gave no block (read_failed was cleared before it): a read failed, or the disk is full. */
+static int no_block(const struct efs3 *fs) { return fs->read_failed ? -EIO : -ENOSPC; }
+
 /* Writes and updates in->size; the caller saves the inode. */
 static i64 data_write(struct efs3 *fs, struct efs3_inode *in, u64 off, const u8 *buf, u64 len) {
     u64 done = 0;
+    int err = -EIO;   /* the result if nothing is written */
+    fs->read_failed = false;
     while (done < len) {
         u64 fb = (off + done) / BLOCK_SIZE, within = (off + done) % BLOCK_SIZE;
         u64 n = MIN(len - done, BLOCK_SIZE - within);
         u32 b = bmap(fs, in, fb, true);
-        if (!b) break;   /* disk full */
+        if (!b) {
+            err = no_block(fs);
+            break;
+        }
         if (n == BLOCK_SIZE) {
             if (!block_write(fs->dev, b, buf + done)) break;
         } else {
@@ -587,7 +646,7 @@ static i64 data_write(struct efs3 *fs, struct efs3_inode *in, u64 off, const u8 
         done += n;
         if (off + done > in->size) in->size = off + done;
     }
-    if (done == 0 && len) return -ENOSPC;
+    if (done == 0 && len) return err;
     return (i64)done;
 }
 
@@ -608,6 +667,11 @@ static void set_size(struct efs3 *fs, struct efs3_inode *in, u64 size) {
 
 /* ---- directories -------------------------------------------------------------- */
 
+/* True if the record at `off` lies inside its block, and its name inside the record. */
+static bool record_ok(const struct dirent_raw *r, u32 off) {
+    return r->rec_len >= 8 && r->rec_len % 4 == 0 && off + r->rec_len <= BLOCK_SIZE && 8u + r->name_len <= r->rec_len;
+}
+
 /* Calls `fn` for each record; stops when it returns true. Returns false on a corrupt directory. */
 typedef bool (*record_fn)(struct dirent_raw *r, u32 block, u32 offset, void *ctx);
 
@@ -619,8 +683,7 @@ static bool dir_iterate(struct efs3 *fs, struct efs3_inode *dir, record_fn fn, v
         if (!data) return false;
         for (u32 off = 0; off < BLOCK_SIZE;) {
             struct dirent_raw *r = (struct dirent_raw *)(data + off);
-            if (r->rec_len < 8 || r->rec_len % 4 || off + r->rec_len > BLOCK_SIZE || 8u + r->name_len > r->rec_len)
-                return false;
+            if (!record_ok(r, off)) return false;
             if (fn(r, b, off, ctx)) {
                 *stopped = true;
                 return true;
@@ -936,6 +999,7 @@ static i64 do_write(struct efs3 *fs, struct vnode *v, u64 off, const void *buf, 
 static i64 efs3_write(struct vnode *v, u64 off, const void *buf, u64 len) {
     struct efs3 *fs = v->fs;
     if (v->type == VN_DIR) return -EISDIR;
+    if (len && off >= MAX_SIZE) return -EFBIG;   /* a write that crosses it ends there (bmap), as on Linux */
     /* big writes in pieces of 256 KiB, one transaction each, so the metadata of one fits the journal */
     u64 done = 0;
     while (done < len) {
@@ -959,6 +1023,7 @@ static int do_truncate(struct efs3 *fs, struct vnode *v, u64 size) {
 static int efs3_truncate(struct vnode *v, u64 size) {
     struct efs3 *fs = v->fs;
     if (v->type == VN_DIR) return -EISDIR;
+    if (size > MAX_SIZE) return -EFBIG;
     mutex_lock(&fs->lock);
     int r = shrink(fs, (u32)v->ino, size);   /* a big cut: every step but the last */
     if (r == 0) r = do_truncate(fs, v, size);
@@ -976,6 +1041,7 @@ static int do_fallocate(struct efs3 *fs, struct vnode *v, u64 off, u64 len, bool
     struct efs3_inode in;
     if (!inode_get(fs, (u32)v->ino, &in)) return -EIO;
     u64 first = off / BLOCK_SIZE, end = ALIGN_UP(off + len, BLOCK_SIZE) / BLOCK_SIZE, fb = first;
+    fs->read_failed = false;
     while (fb < end && bmap(fs, &in, fb, true)) fb++;
     u64 covered = fb == end ? off + len : fb > first ? fb * BLOCK_SIZE : 0;
     if (grow && covered > in.size) {
@@ -983,7 +1049,7 @@ static int do_fallocate(struct efs3 *fs, struct vnode *v, u64 off, u64 len, bool
         stamp(&in, true);
     }
     if (!inode_put(fs, (u32)v->ino, &in)) return -EIO;
-    return fb == end ? 0 : -ENOSPC;
+    return fb == end ? 0 : no_block(fs);
 }
 
 /* FALLOC_FL_KEEP_SIZE only inside the file: blocks past its end would be outside what truncation and
@@ -991,7 +1057,7 @@ static int do_fallocate(struct efs3 *fs, struct vnode *v, u64 off, u64 len, bool
 static int efs3_fallocate(struct vnode *v, int mode, u64 off, u64 len) {
     struct efs3 *fs = v->fs;
     if (v->type != VN_FILE) return -ENODEV;
-    if (off + len > ((u64)12 + PTRS + (u64)PTRS * PTRS) * BLOCK_SIZE) return -EFBIG;   /* what bmap maps */
+    if (off + len > MAX_SIZE) return -EFBIG;
     bool keep = mode & FALLOC_FL_KEEP_SIZE;
     if (keep) {
         struct efs3_inode in;
@@ -1239,7 +1305,7 @@ static int do_readdir(struct efs3 *fs, struct vnode *dir, u64 *cookie, struct di
             off = at;
         }
         struct dirent_raw *r = (struct dirent_raw *)(data + off);
-        if (r->rec_len < 8 || r->rec_len % 4 || off + r->rec_len > BLOCK_SIZE) return -EIO;
+        if (!record_ok(r, off)) return -EIO;
         pos += r->rec_len;
         if (!r->ino) continue;
         out->ino = r->ino;
@@ -1430,31 +1496,44 @@ static const struct vnode_ops efs3_ops = {
     .put = efs3_put,
 };
 
+/* Frees a file system that has no vnode left. */
+static void efs3_free(struct efs3 *fs) {
+    if (fs->jpage) pmm_free_page(fs->jpage);
+    kfree(fs->tx_free);
+    kfree(fs);
+}
+
 int efs3_mount(struct block_device *dev, struct vnode **root) {
     u8 *b = block_read(dev, 0);
     if (!b) return -EIO;
     struct efs3 *fs = kcalloc(1, sizeof *fs);
     if (!fs) return -ENOMEM;
     memcpy(&fs->sb, b, sizeof fs->sb);
-    if (memcmp(fs->sb.magic, "EFS3", 4) || (fs->sb.version != 1 && fs->sb.version != 2) ||
-        fs->sb.block_size != BLOCK_SIZE || (u64)fs->sb.block_count * SECTORS_PER_BLOCK > dev->sector_count) {
-        kfree(fs);
+    if (!super_ok(&fs->sb, dev)) {
+        efs3_free(fs);
         return -EINVAL;
     }
     fs->dev = dev;
     if (fs->sb.version == 2) {
-        if (fs->sb.journal_blocks < 8 || fs->sb.journal_start + fs->sb.journal_blocks > fs->sb.first_data ||
-            !(fs->jpage = pmm_alloc_page())) {
-            kfree(fs);
-            return -EINVAL;
+        if (!(fs->jpage = pmm_alloc_page())) {
+            efs3_free(fs);
+            return -ENOMEM;
         }
         fs->jstart = fs->sb.journal_start;
         fs->jblocks = fs->sb.journal_blocks;
-        u64 replayed = journal_replay(dev, fs->jstart, fs->jblocks, &fs->jseq);
+        u64 replayed;
+        int r = journal_replay(dev, &fs->sb, &fs->jseq, &replayed);
         if (replayed) {
             kprintf("EFS3: journal replayed (transaction %lu): the file system was not unmounted cleanly\n", replayed);
-            b = block_read(dev, 0);   /* the superblock may have changed */
+            b = block_read(dev, 0);   /* the superblock may have changed, but not where the journal is */
             if (b) memcpy(&fs->sb, b, sizeof fs->sb);
+            if (!super_ok(&fs->sb, dev) || fs->sb.version != 2 || fs->sb.journal_start != fs->jstart ||
+                fs->sb.journal_blocks != fs->jblocks)
+                r = -EINVAL;
+        }
+        if (r < 0) {
+            efs3_free(fs);
+            return r;
         }
     } else {
         kprintf("EFS3: version 1 file system: no journal\n");
@@ -1476,10 +1555,16 @@ int efs3_mount(struct block_device *dev, struct vnode **root) {
     *root = get_vnode(fs, fs->sb.root_inode);
     mutex_unlock(&fs->lock);
     if (!*root) {
-        kfree(fs);
+        efs3_free(fs);
         return -EIO;
     }
     return 0;
+}
+
+void efs3_unmount(struct vnode *root) {
+    struct efs3 *fs = root->fs;
+    vnode_put(root);
+    efs3_free(fs);
 }
 
 void efs3_info(struct vnode *root, u64 *total, u64 *free_blocks, char *label, u32 label_size) {

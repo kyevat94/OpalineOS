@@ -27,7 +27,8 @@
  * and addresses that are not canonical in registers the kernel loads; and,
  * since stage E7.7, CLONE_CHILD_SETTID with addresses the program cannot write;
  * and, since stage E7.8, calls that block while another thread closes what they
- * use, and that no call leaves a reference behind.
+ * use, and that no call leaves a reference behind; and, since stage E7.9, the
+ * biggest file size and every call that could go past it.
  * "posixtest rawkeys", "vmin", "flushraw", "sleep" and "env NAME" are used by the shell test.
  * Prints "ok"/"FAIL" per check and ends with exit code 0 only if all passed.
  */
@@ -5032,6 +5033,109 @@ static void test_references(void) {
     rf_race("processes signalled by one thread while another makes them and they end", rf_use_processes, 80);
 }
 
+/* ---- the biggest file size (stage E7.9) ------------------------------------------------------- */
+
+#define SZ_MAX ((12 + 1024 + 1024 * 1024LL) * 4096)   /* EFS3: 12 direct blocks, one indirect, one double indirect */
+
+/* Every size in `sizes` is refused with EFBIG by ftruncate (and truncate, with a path) and leaves the file as it is. */
+static int sz_refused(int fd, const char *path, off_t size) {
+    const off_t sizes[] = {SZ_MAX + 1, SZ_MAX + 4096, 1LL << 40, 1LL << 62, 0x7FFFFFFFFFFFFFFF};
+    struct stat st;
+    int ok = 1;
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        errno = 0;
+        ok &= ftruncate(fd, sizes[i]) == -1 && errno == EFBIG;
+        errno = 0;
+        ok &= !path || (truncate(path, sizes[i]) == -1 && errno == EFBIG);
+        ok &= fstat(fd, &st) == 0 && st.st_size == size;
+    }
+    return ok;
+}
+
+static int sz_efbig(ssize_t r) {
+    int ok = r == -1 && errno == EFBIG;
+    errno = 0;
+    return ok;
+}
+
+static void test_size_limits(void) {
+    puts("the biggest file size:");
+    const char *path = "/tmp/sz.big";
+    unlink(path), unlink("/tmp/sz.in");
+    struct statfs before, after;
+    struct stat st;
+    static char buf[8192];
+    statfs("/tmp", &before);
+
+    /* a file with double indirect blocks: no bigger size sticks, and it is cut and deleted as any other */
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int ok = fd >= 0 && write_mib(fd, 5);
+    CHECK(ok && sz_refused(fd, path, 5 << 20), "ftruncate and truncate past the biggest size: EFBIG, the size stays");
+    char c[2] = {0};
+    CHECK(pread(fd, c, 1, (5 << 20) - 1) == 1 && c[0] != 0 && ftruncate(fd, 0) == 0 && fstat(fd, &st) == 0 && st.st_size == 0,
+          "the file keeps its data, and is cut to nothing");
+    CHECK(ftruncate(fd, SZ_MAX) == 0 && fstat(fd, &st) == 0 && st.st_size == SZ_MAX && sz_refused(fd, path, SZ_MAX),
+          "ftruncate to exactly the biggest size works, and one byte more does not");
+
+    /* writes up to it, across it and from it on */
+    CHECK(pwrite(fd, "x", 1, SZ_MAX - 1) == 1 && pread(fd, c, 2, SZ_MAX - 1) == 1 && c[0] == 'x', "pwrite of the last byte");
+    CHECK(pwrite(fd, "0123456789abcdef", 16, SZ_MAX - 10) == 10 && pread(fd, buf, 16, SZ_MAX - 10) == 10 &&
+              !memcmp(buf, "0123456789", 10) && pwrite(fd, buf, 8192, SZ_MAX - 4096) == 4096,
+          "a write that crosses the biggest size is cut there");
+    const off_t at[] = {SZ_MAX, SZ_MAX + 1, 1LL << 40, 1LL << 62, 0x7FFFFFFFFFFFE000};
+    errno = 0;
+    ok = 1;
+    for (unsigned i = 0; i < sizeof at / sizeof *at; i++) ok &= sz_efbig(pwrite(fd, buf, 4096, at[i])) && sz_efbig(pwrite(fd, "x", 1, at[i]));
+    CHECK(ok, "pwrite from the biggest size on: EFBIG");
+    CHECK(pwrite(fd, "x", 0, SZ_MAX) == 0, "pwrite of nothing there: 0");
+    struct iovec iov[2] = {{"x", 1}, {"y", 1}};
+    ok = lseek(fd, SZ_MAX, SEEK_SET) == SZ_MAX && sz_efbig(write(fd, "x", 1)) && sz_efbig(writev(fd, iov, 2)) &&
+         lseek(fd, 0, SEEK_CUR) == SZ_MAX && sz_efbig(pwritev(fd, iov, 2, SZ_MAX)) &&
+         sz_efbig(pwritev2(fd, iov, 2, SZ_MAX, 0)) && sz_efbig(pwritev2(fd, iov, 2, 0, 0x10 /* RWF_APPEND */));
+    CHECK(ok && lseek(fd, SZ_MAX - 1, SEEK_SET) == SZ_MAX - 1 && writev(fd, iov, 2) == 1 && lseek(fd, 0, SEEK_CUR) == SZ_MAX,
+          "write, writev, pwritev and pwritev2 too; a vector is cut at the biggest size");
+    int app = open(path, O_WRONLY | O_APPEND);
+    CHECK(app >= 0 && sz_efbig(write(app, "x", 1)), "a write with O_APPEND to the biggest file: EFBIG");
+    close(app);
+    int in = fill_file("/tmp/sz.in", 100);
+    off_t in_at = 0, out_at = SZ_MAX;
+    lseek(fd, SZ_MAX, SEEK_SET);
+    ok = sz_efbig(sendfile(fd, in, &in_at, 100)) && sz_efbig(copy_file_range(in, &in_at, fd, &out_at, 100, 0));
+    in_at = 0, out_at = SZ_MAX - 7;
+    ok = ok && copy_file_range(in, &in_at, fd, &out_at, 100, 0) == 7 && in_at == 7 && out_at == SZ_MAX;
+    CHECK(ok, "sendfile and copy_file_range: EFBIG from the biggest size on, cut across it");
+    close(in);
+    ok = sz_efbig(fallocate(fd, 0, SZ_MAX, 1)) && sz_efbig(fallocate(fd, 0, SZ_MAX - 1, 2)) &&
+         sz_efbig(fallocate(fd, 0, 1LL << 40, 1)) && sz_efbig(fallocate(fd, FALLOC_FL_KEEP_SIZE, SZ_MAX, 1));
+    CHECK(ok && fallocate(fd, 0, SZ_MAX - 1, 1) == 0 && fstat(fd, &st) == 0 && st.st_size == SZ_MAX,
+          "fallocate: EFBIG past the biggest size, and up to it");
+
+    /* the same with the file mapped: the calls go through its page cache */
+    char *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    ok = m != MAP_FAILED;
+    if (ok) strcpy(m, "mapped");
+    ok = ok && sz_refused(fd, path, SZ_MAX) && sz_efbig(pwrite(fd, "x", 1, SZ_MAX)) && pwrite(fd, buf, 8192, SZ_MAX - 4096) == 4096;
+    CHECK(ok && !strcmp(m, "mapped") && pread(fd, buf, 7, 0) == 7 && !strcmp(buf, "mapped"),
+          "with a shared mapping: the same, and the mapping keeps its data");
+    if (m != MAP_FAILED) munmap(m, 4096);
+
+    /* the biggest file goes as any other: O_TRUNC, unlink */
+    int t = open(path, O_RDWR | O_TRUNC);
+    CHECK(t >= 0 && fstat(t, &st) == 0 && st.st_size == 0 && ftruncate(t, SZ_MAX) == 0 && pwrite(t, "x", 1, SZ_MAX - 1) == 1,
+          "O_TRUNC cuts the biggest file, which can grow again");
+    close(t), close(fd);
+    unlink(path), unlink("/tmp/sz.in");
+    sync();
+    statfs("/tmp", &after);
+    CHECK(after.f_bfree == before.f_bfree && after.f_ffree == before.f_ffree, "no block or inode is lost by any of it");
+
+    /* /dev/shm files are ordinary files */
+    fd = shm_open("/sz", O_CREAT | O_RDWR, 0600);
+    CHECK(fd >= 0 && sz_refused(fd, NULL, 0) && sz_efbig(pwrite(fd, "x", 1, SZ_MAX)), "shared memory files: EFBIG too");
+    close(fd);
+    shm_unlink("/sz");
+}
+
 int main(int argc, char **argv) {
     self_path = argv[0];
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -5132,6 +5236,7 @@ int main(int argc, char **argv) {
     test_non_canonical();
     test_child_settid();
     test_references();
+    test_size_limits();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

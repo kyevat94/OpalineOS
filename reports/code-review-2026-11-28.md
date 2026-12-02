@@ -97,6 +97,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
    put in the same sub-stage, were not done and are an open point there.
 4. **`ftruncate` beyond EFS3's 4 GiB map limit** (7.1). Any user can trigger an out-of-bounds kernel
    read and thousands of commits under the file-system lock. Fix: return EFBIG.
+   **Fixed in E7.9**, with M7.2, 7.9, 7.12 and M7.1 (2026-12-01, [`e7.9-efs3-limits.md`](e7.9-efs3-limits.md)).
 5. **Sleeping in a fault while interrupts are off or a spinlock is held** (2.9, 9.2; 5 Missed 3).
    The TCSETS copy under the console lock can hang the whole machine if a sibling thread unmaps the
    page, and `getrandom` writes user memory under a spinlock. Fix: copy into kernel buffers before

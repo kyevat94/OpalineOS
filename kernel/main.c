@@ -263,6 +263,7 @@ void kmain(struct boot_info *bi) {
         static const char user_marker[] = "TEST_OK E4 userspace\n";
         serial_write(user_marker, sizeof user_marker - 1);
 
+        if (!efs3_selftest()) panic("EFS3 self-test failed");
         int fs_result = run_program("/apps/fstest");
         if (fs_result != 0) panic("file system self-test (/apps/fstest) failed (result %d)", fs_result);
         static const char fs_marker[] = "TEST_OK E5 files\n";

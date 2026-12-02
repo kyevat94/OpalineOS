@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-01 | E7.9 | EFS3 size limits: `ftruncate` past the biggest file (about 4 GiB) let any program make the kernel read out of bounds, up to a panic (review 7.1); every size now stops there with `EFBIG`, as on Linux, and bigger files left on a disk are cut to it; crafted images: `readdir` records, the superblock's areas and journal transactions are checked (7.9, 7.12, M7.1); `EIO` instead of `ENOSPC` (M7.2); `posixtest` 628 checks and an EFS3 kernel self-test; full suite 20 of 20 on its second run (the first lost `test_tarfile` to its time limit; alone, it is no slower than on E7.8) | this commit | not yet |
 | 2026-11-30 | E7.8 | System calls hold references to the files, sockets, directories and processes they use: another thread's `close()` could panic the kernel (review M5.1, 3.F15, 5.4, 4.6, M4.2); `poll` and `select` keep their files while they wait, as on Linux; 3.F2 and 5.2 left as an open point; `posixtest` 613 checks; full suite green (20 tests, a single run) | `0f1bea4` | 2026-11-30 |
 | 2026-11-30 | E7.7 | `clone(CLONE_CHILD_SETTID)` no longer writes where the program cannot (an unprivileged program could change a file it opened read-only, review 3.F12), and `mm_map` refuses a writable shared mapping without write permission (3.F10); `posixtest` 586 checks; full suite green (20 tests, a single run) | `38b79ec` | 2026-11-30 |
 | 2026-11-30 | Docs | The 16 review bugs that were in no sub-stage put in E7.8 to E7.19 | `46decab` | 2026-11-30 |
@@ -362,6 +363,27 @@ priorities (M5.1, 3.F15, 5.4, 4.6), with M4.2.
   QEMU, with the new code sabotaged in one place at a time.
 - 3.F2 and 5.2 (user memory used after the lock) need a redesign: left as an open point for the owner.
 - The full suite passed in a single run, 20 of 20, with no limit changed.
+
+## E7.9 — EFS3 size limits — 2026-12-01
+
+Report: [`reports/e7.9-efs3-limits.md`](reports/e7.9-efs3-limits.md). The fourth of the review's verified
+priorities (7.1), with M7.2, 7.9, 7.12 and M7.1.
+
+- An EFS3 file maps at most 4,299,210,752 bytes, but only `fallocate` knew it: any program could `ftruncate`
+  a file past it, and cutting or deleting the file then read past a block in the kernel (a panic with
+  `1 << 62`). `truncate`, `ftruncate` and every write now stop there with `EFBIG`, as on Linux; a write across
+  it is cut. A file a kernel before E7.9 left bigger on a disk is seen as ending at the limit, and can be cut
+  and deleted.
+- Crafted images: `readdir` checks that a name fits its record; the superblock's areas must fit the disk and
+  each other; a journal transaction may list at most 1020 blocks and write only inside the file system,
+  outside the journal; a superblock from the journal is checked again. `tools/efs3.py` applies the same rules.
+- `pwrite` and `fallocate` answer `EIO` after a disk error and keep `ENOSPC` for a full disk.
+- 15 new checks in `posixtest` (628) and an EFS3 kernel self-test on a disk in memory. 35 negative gates, each
+  failing in QEMU and in VirtualBox; on a real disk image the old kernel panics at `rm` of such a file.
+- Full suite: 20 of 20 in a single run on the final code, the second; the first was 19 of 20, `test_tarfile`
+  not done in 2700 s with every other test passing. Run alone and back to back on the same host, `test_tarfile`
+  took 1980 s on E7.9 and 2005 s on E7.8: the change does not slow it; why the first run passed the limit is
+  not known.
 
 ## E7 sub-stages report — 2026-11-30
 
