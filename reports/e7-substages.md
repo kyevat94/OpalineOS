@@ -215,12 +215,16 @@ The list made on 2026-11-28 left out 16 real bugs, all rated low. On 2026-11-30 
 put in the sub-stages below: 1.11, 3.F2, 3.F6, 5.2, 5.6, 6.5, 6.6, 7.4, 7.6, 7.7, 7.8, 7.9, 7.12, 9.11,
 M7.1 and M9.3.
 
+On 2026-12-03 the project owner placed three open points found in E7.9 and E7.10 (none in the review):
+the unchecked block numbers and `ENOSPC` after a read error in E7.11, and EFS3's user copies under its mutex
+in E7.14; 3.F2 and 5.2 stay open until the end of E7.
+
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
-| **E7.11** EFS3 journal | I/O errors ignored in commit and replay; a failed operation still commits; truncate zeroes the block's tail before the commit; blocks freed in a transaction can be reused in it | 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6 | medium |
+| **E7.11** EFS3 journal | I/O errors ignored in commit and replay; a failed operation still commits; truncate zeroes the block's tail before the commit; blocks freed in a transaction can be reused in it; block numbers in inodes and indirect blocks not checked against the data area; creating a file answers `ENOSPC` after a read error | 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, and two open points of E7.9 | medium |
 | **E7.12** Sockets | `get_sockaddr` copies a 64-bit length to a stack buffer (latent overflow); `SCM_RIGHTS` cycles leak; descriptors in flight are not counted | 5.3, 8.1, 8.2 | medium (latent critical) |
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
-| **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race; name composition handles only a pair of adjacent code points | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13, 6.5 | medium |
+| **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race; name composition handles only a pair of adjacent code points; EFS3 copies user memory under its mutex (a fault there can panic) | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13, 6.5, and an open point of E7.10 | medium |
 | **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND; `setrlimit` ignored | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1, 5.6 | medium |
 | **E7.16** Memory | Bitmap scan from page 0; cache index not limited by the file size; sync does not track dirty pages; stack ranges never reused; heap sum can wrap; double-free detection is cleared on reuse | 3.F4, 3.F7, 3.F9, 3.F13, 3.F5, 3.F6 | medium |
 | **E7.17** Drivers and hardware | AHCI timeout and error recovery; unbounded keyboard drain; PCI; NMI; CR4 SSE bits; ACPI; APIC; bootloader; the boot page tables have no NX; GPT entry sizes | 8.3, M8.1, M8.2, 8.6, 8.7, 8.9, 8.10, 2.4, 2.6, 2.10, 2.7, 2.8, 2.12, 1.2, 1.10, M1.1, 1.11, 6.6 | medium (real hardware) |
@@ -231,19 +235,17 @@ M7.1 and M9.3.
 
 - **Block numbers inside inodes and indirect blocks are not checked** against the data area, so a crafted
   image can make a free touch any bitmap block, and a crafted bitmap can panic `alloc_block`. Not in the
-  review; noticed in E7.9; for the owner to place (E7.11 or E7.19).
+  review; noticed in E7.9; **placed in E7.11** (2026-12-03).
 - **Creating a file still answers `ENOSPC` after a read error** (`do_create`, `dir_add`, `do_symlink`).
-  Noticed in E7.9; for E7.11.
-
+  Noticed in E7.9; **in E7.11**.
 - **EFS3 touches user memory under its mutex** (`data_read`, `data_write`): a fault there that reads a file of
   the same file system takes the mutex again and panics, and `mm->lock` is taken after the file system's lock.
-  Not in the review; found in E7.10 by reading only (a mutex, not interrupts off); for the owner to place (with
-  3.F2, or E7.14 or E7.16).
-
+  Not in the review; found in E7.10 by reading only (a mutex, not interrupts off); **placed in E7.14**
+  (2026-12-03).
 - **3.F2 and 5.2** (low): a program that unmaps its own buffer during a call is killed with SIGSEGV, where
   Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six
-  files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; for the
-  project owner to decide.
+  files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; the project
+  owner keeps it open **until the end of E7** (2026-12-03).
 - **`vm.py` and a VirtualBox hiccup**: an empty answer of `list vms` is taken for a missing VM. Noticed in
   E7.8; for E7.19.
 - **Time limits are tight** on a busy host (exception tests at 120 s, `test_tarfile` in a 2700 s session).

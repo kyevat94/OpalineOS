@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-03 | Docs | Three open points of E7.9 and E7.10 placed: two in E7.11, one in E7.14; 3.F2 and 5.2 stay open until the end of E7 | this commit | not yet |
 | 2026-12-02 | E7.10 | Sleeping with interrupts off: `TCSETS` and `getrandom` copied user memory under a spinlock, so another thread's `munmap` could make the kernel serve a fault with interrupts off and hang the machine, set the terminal to zeros, or stop it for seconds (review 2.9, 9.2, M5.3); both copy outside the lock, and a fault on user memory with interrupts off now panics with its cause (an oops on Linux); `posixtest` 631 checks and a new `irq-fault` boot test; full suite 21 of 21 in a single run | `bad35dd` | 2026-12-02 |
 | 2026-12-01 | E7.9 | EFS3 size limits: `ftruncate` past the biggest file (about 4 GiB) let any program make the kernel read out of bounds, up to a panic (review 7.1); every size now stops there with `EFBIG`, as on Linux, and bigger files left on a disk are cut to it; crafted images: `readdir` records, the superblock's areas and journal transactions are checked (7.9, 7.12, M7.1); `EIO` instead of `ENOSPC` (M7.2); `posixtest` 628 checks and an EFS3 kernel self-test; full suite 20 of 20 on its second run (the first lost `test_tarfile` to its time limit; alone, it is no slower than on E7.8) | `39194f5` | 2026-12-02 |
 | 2026-11-30 | E7.8 | System calls hold references to the files, sockets, directories and processes they use: another thread's `close()` could panic the kernel (review M5.1, 3.F15, 5.4, 4.6, M4.2); `poll` and `select` keep their files while they wait, as on Linux; 3.F2 and 5.2 left as an open point; `posixtest` 613 checks; full suite green (20 tests, a single run) | `0f1bea4` | 2026-11-30 |
@@ -405,6 +406,14 @@ priorities: 2.9, 9.2 and M5.3.
 - Found by reading, not in the review: EFS3 copies user memory under its file-system mutex; a fault there that
   reads a file of the same file system would take the mutex again. An open point for the owner.
 - Full suite: 21 of 21 in a single run on the final code (1 h 41 min; `test_tarfile` 2148 s).
+
+## Open points placed — 2026-12-03
+
+- The project owner placed three open points that E7.9 and E7.10 found outside the review: block numbers in
+  inodes and indirect blocks not checked against the data area, and `ENOSPC` after a read error when a file is
+  created, in E7.11 (the EFS3 journal, same code); EFS3's copies of user memory under its mutex, which a fault
+  can turn into a panic, in E7.14 (VFS). 3.F2 and 5.2 stay open until the end of E7. Recorded in
+  [`reports/e7-substages.md`](reports/e7-substages.md). No code changed.
 
 ## E7 sub-stages report — 2026-11-30
 
