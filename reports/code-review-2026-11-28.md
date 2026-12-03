@@ -109,6 +109,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
 7. **The EFS3 journal ignores I/O errors** (6.1, 7.10), **and a failed operation still commits**
    (7.2, 7.3, 7.11). Fix: check every write and flush result, and set `tx_error` on every error
    returned after staging.
+   **Fixed in E7.11**, with 7.5 and 7.6 (2026-12-03, [`e7.11-journal.md`](e7.11-journal.md)).
 8. **A failed `exec` in the shell powers the machine off** (9.1).
 9. **`O_APPEND` and file offsets are not atomic** (6.4), including two *separate* opens of the same
    file.

@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-03 | E7.11 | The EFS3 journal and errors: a commit or a replay that met a disk error still marked its transaction done (review 6.1, 7.10), a failed operation still committed what it had staged (7.2, 7.3, 7.11), a cut zeroed its last block on the disk before its transaction (7.5), and a block freed in a transaction could be freed at once when memory ran short (7.6); block numbers from the disk were used unchecked (a crafted image could overwrite the inode bitmap or panic the kernel), and creating a file answered `ENOSPC` after a read error; now a failed operation changes nothing, a commit error keeps the transaction for the next mount and makes the file system refuse changes until then, a replay error fails the mount, and bad block numbers give `EIO`; `posixtest` 631 (unchanged), new EFS3 self-tests; full suite 21 of 21 in a single run | this commit | not yet |
 | 2026-12-03 | Docs | Three open points of E7.9 and E7.10 placed: two in E7.11, one in E7.14; 3.F2 and 5.2 stay open until the end of E7 | this commit | not yet |
 | 2026-12-02 | E7.10 | Sleeping with interrupts off: `TCSETS` and `getrandom` copied user memory under a spinlock, so another thread's `munmap` could make the kernel serve a fault with interrupts off and hang the machine, set the terminal to zeros, or stop it for seconds (review 2.9, 9.2, M5.3); both copy outside the lock, and a fault on user memory with interrupts off now panics with its cause (an oops on Linux); `posixtest` 631 checks and a new `irq-fault` boot test; full suite 21 of 21 in a single run | `bad35dd` | 2026-12-02 |
 | 2026-12-01 | E7.9 | EFS3 size limits: `ftruncate` past the biggest file (about 4 GiB) let any program make the kernel read out of bounds, up to a panic (review 7.1); every size now stops there with `EFBIG`, as on Linux, and bigger files left on a disk are cut to it; crafted images: `readdir` records, the superblock's areas and journal transactions are checked (7.9, 7.12, M7.1); `EIO` instead of `ENOSPC` (M7.2); `posixtest` 628 checks and an EFS3 kernel self-test; full suite 20 of 20 on its second run (the first lost `test_tarfile` to its time limit; alone, it is no slower than on E7.8) | `39194f5` | 2026-12-02 |
@@ -406,6 +407,35 @@ priorities: 2.9, 9.2 and M5.3.
 - Found by reading, not in the review: EFS3 copies user memory under its file-system mutex; a fault there that
   reads a file of the same file system would take the mutex again. An open point for the owner.
 - Full suite: 21 of 21 in a single run on the final code (1 h 41 min; `test_tarfile` 2148 s).
+
+## E7.11 — the EFS3 journal and errors — 2026-12-03
+
+Report: [`reports/e7.11-journal.md`](reports/e7.11-journal.md). The seventh of the review's verified
+priorities: 6.1, 7.10, 7.2, 7.3, 7.11, 7.5 and 7.6, and the two open points of E7.9 placed here.
+
+- A commit and the replay at mount ignored what the disk answered: a failed write or flush still marked the
+  transaction done, so it was never repaired, and the call returned 0; a journal that could not be read was
+  taken for an empty one. Now every result is checked. A failure before the commit block drops the
+  transaction; one at or after it keeps the transaction for the next mount, never marked done. Either way the
+  call returns `EIO` and the file system refuses every change until it is mounted again (as ext4 does with
+  `errors=remount-ro`). A replay that cannot finish fails the mount.
+- An operation that fails, or during which a metadata read fails, drops its whole transaction; a read error
+  wins as `EIO` (creating a file answered `ENOSPC`). Seen in the gates: a name added to a full directory left
+  an indirect block allocated for nothing, and a directory move whose `..` record was corrupt committed. The
+  hand-written clean-ups in `do_create` and `do_symlink` are gone, and `symlink` no longer allocates after
+  staging.
+- A cut stages the tail of its last block with the transaction (it zeroed it on the disk first). A deletion
+  whose list of freed blocks cannot grow fails with `ENOMEM` (it freed at once).
+- Block numbers from inodes and indirect blocks outside the data area are never read, written or freed: `EIO`,
+  and the file can still be deleted. Seen in the gates: a write overwrote the inode bitmap, a deletion cleared
+  metadata bits, and a crafted bitmap panicked `alloc_block`.
+- Found here: a new block whose zeroing write failed was used with its old content (a write reached the root
+  directory), and an unreadable indirect block read as a hole.
+- `posixtest` unchanged (631): none of this can be caused from a program. Seven new parts in the EFS3 kernel
+  self-test, whose disk in memory now also fails flushes and a read after N good ones. Negative gates in QEMU
+  and VirtualBox. `tools/efs3.py` judged and left unchanged (a `struct.error` on a pointer past the image, for
+  E7.19).
+- Full suite: 21 of 21 in a single run on the final code (about 1 h 45 min, nothing else running; 41 CPython modules pass, `test_tarfile` 2164 s; `powercut` 1719 s).
 
 ## Open points placed — 2026-12-03
 

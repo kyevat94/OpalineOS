@@ -1,6 +1,6 @@
 # OpalineOS — E7 sub-stages
 
-As of 2026-12-02 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
+As of 2026-12-03 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
 
 One page about every sub-stage of E7: what it delivered, how it was verified, and what is left. The
 details are in each sub-stage's own report, and the dates and commits of every change in
@@ -25,7 +25,7 @@ above.
 | E7.8 | References to kernel objects | done (3.F2 and 5.2 open) | 2026-11-30 | `0f1bea4` | [`e7.8-references.md`](e7.8-references.md) |
 | E7.9 | EFS3: size limits | done | 2026-12-01 | `39194f5` | [`e7.9-efs3-limits.md`](e7.9-efs3-limits.md) |
 | E7.10 | Sleeping with interrupts off | done | 2026-12-02 | `bad35dd` | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
-| E7.11 | EFS3 journal | pending | | | |
+| E7.11 | EFS3 journal and errors | done | 2026-12-03 | this commit | [`e7.11-journal.md`](e7.11-journal.md) |
 | E7.12 | Sockets | pending | | | |
 | E7.13 | Shell | pending | | | |
 | E7.14 | VFS | pending | | | |
@@ -38,18 +38,18 @@ above.
 ## Progress
 
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
-- Fixing the review (E7.6 to E7.19, plus the fast boot): **6 of 15** done.
+- Fixing the review (E7.6 to E7.19, plus the fast boot): **7 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **17** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
-  7.12, M7.1, 2.9, 9.2 and M5.3), **101** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
+  missed). **24** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
+  7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5 and 7.6), **94** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 |
-|---|---|---|---|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | **631** |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | **21** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | **41** |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | **631** |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | **21** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | **21 of 21, single run** |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | **41** |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
@@ -206,6 +206,32 @@ conversation, each one chosen by the owner, each fix with a test that fails with
 - **Not proven by a test:** the hang itself (it needs a third thread at the right moment; read in the code).
 - **Full suite:** 21 of 21 in a single run on the final code (1 h 41 min).
 
+### E7.11 — the EFS3 journal and errors (2026-12-03)
+
+- **Findings:** 6.1, rated medium, 7.10, 7.2, 7.3, 7.11, 7.5 and 7.6, low; and two open points of E7.9.
+- **Problem:** a commit and the replay at mount never looked at what the disk answered: a failed write or flush
+  still marked the transaction done (so it was never repaired) and the call returned 0; a journal that could not
+  be read was taken for an empty one. An operation that failed after staging changes committed them (a full
+  directory kept an indirect block allocated for nothing; a rename could move half). A cut zeroed the tail of its
+  last block on the disk before its transaction. Block numbers read from the disk were used as they were: a
+  crafted image made a write overwrite the inode bitmap, a deletion free the journal's blocks, and `alloc_block`
+  panic. Creating a file answered `ENOSPC` after a read error.
+- **Fix:** an operation that fails, or meets a failed read, drops its whole transaction, and a read error wins
+  as `EIO`. A disk error at a commit drops the transaction (before its commit block) or keeps it for the next
+  mount, never marked done; the file system then refuses changes until mounted again, like `errors=remount-ro`.
+  A replay that cannot finish fails the mount. The cut's tail goes through the journal. Freed blocks are never
+  freed at once: no memory for the list is `ENOMEM`. Block numbers outside the data area are never read,
+  written or freed (`EIO`); a bitmap handing out metadata gives `EIO`. Found here too: a new block whose zeroing
+  failed was used with its old content (a write reached the root directory), and an unreadable indirect block
+  read as a hole.
+- **Negative gates (QEMU and VirtualBox):** 20, each failing as it should, with the same message in both: the old `efs3.c` reports
+  a commit error as success; each check set aside alone lets its case through (a block lost, the inode bitmap
+  overwritten, metadata freed, a panic, a cut seen on the disk before its commit). No new `posixtest` check.
+- **Not proven by a test:** the disk errors are simulated in memory (no real AHCI failure); 7.6's reuse was
+  unreachable and is pinned only as a rule; the `ENOMEM` of the replay, and version 1 images, by reading.
+  `posixtest` is unchanged (631): none of this can be caused from a program.
+- **Full suite:** 21 of 21 in a single run on the final code (about 1 h 45 min, nothing else running; 41 CPython modules pass, `test_tarfile` 2164 s; `powercut` 1719 s).
+
 ## Pending sub-stages
 
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
@@ -221,7 +247,6 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
 
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
-| **E7.11** EFS3 journal | I/O errors ignored in commit and replay; a failed operation still commits; truncate zeroes the block's tail before the commit; blocks freed in a transaction can be reused in it; block numbers in inodes and indirect blocks not checked against the data area; creating a file answers `ENOSPC` after a read error | 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, and two open points of E7.9 | medium |
 | **E7.12** Sockets | `get_sockaddr` copies a 64-bit length to a stack buffer (latent overflow); `SCM_RIGHTS` cycles leak; descriptors in flight are not counted | 5.3, 8.1, 8.2 | medium (latent critical) |
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
 | **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race; name composition handles only a pair of adjacent code points; EFS3 copies user memory under its mutex (a fault there can panic) | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13, 6.5, and an open point of E7.10 | medium |
@@ -233,11 +258,6 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
 
 ## Open points
 
-- **Block numbers inside inodes and indirect blocks are not checked** against the data area, so a crafted
-  image can make a free touch any bitmap block, and a crafted bitmap can panic `alloc_block`. Not in the
-  review; noticed in E7.9; **placed in E7.11** (2026-12-03).
-- **Creating a file still answers `ENOSPC` after a read error** (`do_create`, `dir_add`, `do_symlink`).
-  Noticed in E7.9; **in E7.11**.
 - **EFS3 touches user memory under its mutex** (`data_read`, `data_write`): a fault there that reads a file of
   the same file system takes the mutex again and panics, and `mm->lock` is taken after the file system's lock.
   Not in the review; found in E7.10 by reading only (a mutex, not interrupts off); **placed in E7.14**
@@ -246,6 +266,10 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
   Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six
   files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; the project
   owner keeps it open **until the end of E7** (2026-12-03).
+- **EFS3 after E7.11** (for E7.19, with `efs3.py`'s findings): `efs3.py` stops with a Python `struct.error` on
+  an indirect block number past the image (read, not run); 7.4 is only partly gone (a write that fills the disk
+  part-way still commits an indirect block for the block that failed); a corrupt bitmap that hands out a metadata
+  block makes every later allocation fail with `EIO`, and there is no repair tool. Found in E7.11.
 - **`vm.py` and a VirtualBox hiccup**: an empty answer of `list vms` is taken for a missing VM. Noticed in
   E7.8; for E7.19.
 - **Time limits are tight** on a busy host (exception tests at 120 s, `test_tarfile` in a 2700 s session).

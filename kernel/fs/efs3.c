@@ -21,6 +21,14 @@
  * reuse them while committed metadata may still point to them. Version 1 images
  * (no journal) still mount, without that protection.
  *
+ * Errors (E7.11): an operation that fails changes nothing. Its transaction is
+ * dropped if the operation returns an error, if a metadata block could not be read,
+ * or if it could not be staged whole. A disk error while committing leaves the
+ * transaction either dropped (before its commit block) or in the journal, never
+ * marked done, so the next mount writes it again; either way the file system then
+ * takes no more changes until it is mounted again (ext4's errors=remount-ro). Block
+ * numbers read from the disk are used only inside the data area.
+ *
  * A file that is deleted while open keeps its data until the last reference
  * to it is dropped (as in POSIX).
  */
@@ -114,9 +122,13 @@ struct efs3 {
     u32 tx_free_count, tx_free_cap;
     int tx_error;                 /* the transaction could not be staged whole: it is dropped, not committed */
     struct efs3_super sb_done;    /* the superblock as the last commit left it */
-    bool read_failed;             /* a bread() failed since this was last cleared */
+    bool read_failed;             /* a bread() failed in this transaction (or since the lock was taken) */
     u32 doomed;                   /* an inode left without links, too big to free in the same transaction */
+    int failed;                   /* -EIO after a disk error in a commit: no more changes until the next mount */
+    bool told_bad;                /* a block number outside the data area was reported */
 };
+
+u32 efs3_free_list_max = ~0u;     /* test hook: growing the deferred-free list past this fails as if out of memory */
 
 static const struct vnode_ops efs3_ops;
 
@@ -142,7 +154,10 @@ static bool bwrite(struct efs3 *fs, u64 b, const void *data) {
         }
     u64 phys = fs->tx_count < tx_capacity(fs) ? pmm_alloc_page() : 0;
     if (!phys) {   /* the operation fails; `data` may be the cache's copy, changed: drop it */
-        if (!fs->tx_error) fs->tx_error = fs->tx_count < tx_capacity(fs) ? -ENOMEM : -ENOSPC;
+        if (!fs->tx_error) {
+            fs->tx_error = fs->tx_count < tx_capacity(fs) ? -ENOMEM : -ENOSPC;
+            kprintf("EFS3: an operation needed more than one transaction can hold (error %d): it failed\n", fs->tx_error);
+        }
         block_forget(fs->dev, b);
         return false;
     }
@@ -152,16 +167,41 @@ static bool bwrite(struct efs3 *fs, u64 b, const void *data) {
     return true;
 }
 
+/* The running transaction cannot be committed whole: tx_end drops it and returns `err`. Returns `err`. */
+static int tx_fail(struct efs3 *fs, int err) {
+    if (!fs->tx_error) fs->tx_error = err;
+    return err;
+}
+
 static u8 zero_block[BLOCK_SIZE] ALIGNED(16);
 
 /* A block just allocated: zero on the disk (it was free, so nothing committed points to it). */
-static void zero_new_block(struct efs3 *fs, u32 b) {
+static bool zero_new_block(struct efs3 *fs, u32 b) {
     for (u32 i = 0; i < fs->tx_count; i++)
         if (fs->tx_block[i] == b) {
             memset(phys_to_virt(fs->tx_phys[i]), 0, BLOCK_SIZE);
-            return;
+            return true;
         }
-    block_write(fs->dev, b, zero_block);
+    if (block_write(fs->dev, b, zero_block)) return true;
+    tx_fail(fs, -EIO);   /* it keeps what it held: nothing may point to it */
+    return false;
+}
+
+/* True if block `b` lies in the data area, where every block an inode or an indirect block points to must be. */
+static bool block_ok(const struct efs3 *fs, u32 b) { return b >= fs->sb.first_data && b < fs->sb.block_count; }
+
+static void tell_bad(struct efs3 *fs, u32 b) {
+    if (!fs->told_bad) kprintf("EFS3: block number %u lies outside the data area: the disk is corrupt\n", b);
+    fs->told_bad = true;
+}
+
+/* A block number read from the disk, to be read or written: one outside the data area (a corrupt or crafted
+   disk) is never used, and counts as a block that cannot be read (EIO). 0 stays 0 (a hole). */
+static u32 checked(struct efs3 *fs, u32 b) {
+    if (!b || block_ok(fs, b)) return b;
+    tell_bad(fs, b);
+    fs->read_failed = true;
+    return 0;
 }
 
 static u32 fnv1a(u32 h, const void *data, u64 len) {
@@ -170,64 +210,26 @@ static u32 fnv1a(u32 h, const void *data, u64 len) {
     return h;
 }
 
-static u32 journal_checksum(const struct jdesc *d, const u64 *phys, struct block_device *dev, u32 jstart) {
+/* The checksum of a transaction, its copies in memory (`phys`) or in the journal: false if one cannot be read. */
+static bool journal_checksum(const struct jdesc *d, const u64 *phys, struct block_device *dev, u32 jstart, u32 *sum) {
     u32 h = fnv1a(2166136261u, &d->count, 4);
     h = fnv1a(h, &d->seq, 8);
     h = fnv1a(h, d->blocks, d->count * 4);
     for (u32 i = 0; i < d->count; i++) {
         const u8 *data = phys ? phys_to_virt(phys[i]) : block_read(dev, jstart + 2 + i);
-        if (!data) return 0;
+        if (!data) return false;
         h = fnv1a(h, data, BLOCK_SIZE);
     }
-    return h;
+    *sum = h;
+    return true;
 }
 
 static void bitmap_clear(struct efs3 *fs, u32 first_block, u32 bit);
 static bool write_super(struct efs3 *fs);
 
-/* Writes the staged transaction: journal, commit, write in place, mark done. */
-static void tx_commit(struct efs3 *fs) {
-    fs->sb_done = fs->sb;
-    if (!fs->tx_count) return;
-    if (fs->jblocks) {
-        struct jdesc *d = phys_to_virt(fs->jpage);
-        memset(d, 0, BLOCK_SIZE);
-        memcpy(d->magic, "EFJD", 4);
-        d->count = fs->tx_count;
-        d->seq = fs->jseq;
-        memcpy(d->blocks, fs->tx_block, fs->tx_count * 4);
-        u32 sum = journal_checksum(d, fs->tx_phys, fs->dev, fs->jstart);
-        for (u32 i = 0; i < fs->tx_count; i++) block_write_phys(fs->dev, fs->jstart + 2 + i, fs->tx_phys[i]);
-        block_write_phys(fs->dev, fs->jstart + 1, fs->jpage);
-        block_flush(fs->dev);
-        struct jcommit *c = phys_to_virt(fs->jpage);
-        memset(c, 0, BLOCK_SIZE);
-        memcpy(c->magic, "EFJC", 4);
-        c->count = fs->tx_count;
-        c->seq = fs->jseq;
-        c->checksum = sum;
-        block_write_phys(fs->dev, fs->jstart + 2 + fs->tx_count, fs->jpage);
-        block_flush(fs->dev);   /* committed: from here on a power cut is repaired at the next mount */
-    }
-    for (u32 i = 0; i < fs->tx_count; i++) block_write(fs->dev, fs->tx_block[i], phys_to_virt(fs->tx_phys[i]));
-    if (fs->jblocks) {
-        block_flush(fs->dev);
-        struct jheader *h = phys_to_virt(fs->jpage);
-        memset(h, 0, BLOCK_SIZE);
-        memcpy(h->magic, "EFJH", 4);
-        h->version = 1;
-        h->seq = ++fs->jseq;   /* done */
-        block_write_phys(fs->dev, fs->jstart, fs->jpage);
-        block_flush(fs->dev);
-    }
-    for (u32 i = 0; i < fs->tx_count; i++) pmm_free_page(fs->tx_phys[i]);
-    fs->tx_count = 0;
-}
-
-/* Drops a transaction that could not be staged whole: nothing of it reaches the disk, and the
+/* Drops a transaction that could not be staged whole, or that failed: nothing of it reaches the disk, and the
    cached copies its changes went through are dropped. */
 static void tx_abort(struct efs3 *fs) {
-    kprintf("EFS3: an operation needed more than one transaction can hold (error %d): it failed\n", fs->tx_error);
     for (u32 i = 0; i < fs->tx_count; i++) {
         block_forget(fs->dev, fs->tx_block[i]);
         pmm_free_page(fs->tx_phys[i]);
@@ -239,13 +241,86 @@ static void tx_abort(struct efs3 *fs) {
     fs->doomed = 0;
 }
 
-/* Ends the transaction: commits it, or drops it if it could not be staged whole (returns the error). */
+/* A disk error while committing (6.1): the file system takes no more changes until it is mounted again. `kept`:
+   the commit block may be on the disk, so the next mount may write the transaction again; its staged blocks stay
+   what this mount reads (bread finds them first), and it is never marked done. Otherwise it is dropped. */
+static int tx_io_error(struct efs3 *fs, bool kept) {
+    kprintf("EFS3: a disk error while committing a transaction: no more changes until the file system is mounted again\n");
+    fs->failed = -EIO;
+    if (kept) {   /* the cache may hold its changes, which the disk may never get: the staged copies serve reads */
+        for (u32 i = 0; i < fs->tx_count; i++) block_forget(fs->dev, fs->tx_block[i]);
+        fs->sb_done = fs->sb;
+        fs->tx_error = 0;
+        fs->doomed = 0;
+    } else {
+        tx_abort(fs);
+    }
+    return -EIO;
+}
+
+/* Writes the staged transaction: journal, commit, write in place, mark done. Every write and flush is checked. */
+static int tx_commit(struct efs3 *fs) {
+    if (!fs->tx_count) {
+        fs->sb_done = fs->sb;
+        return 0;
+    }
+    bool ok = true;
+    if (fs->jblocks) {
+        struct jdesc *d = phys_to_virt(fs->jpage);
+        memset(d, 0, BLOCK_SIZE);
+        memcpy(d->magic, "EFJD", 4);
+        d->count = fs->tx_count;
+        d->seq = fs->jseq;
+        memcpy(d->blocks, fs->tx_block, fs->tx_count * 4);
+        u32 sum;
+        journal_checksum(d, fs->tx_phys, fs->dev, fs->jstart, &sum);   /* from memory: it cannot fail */
+        for (u32 i = 0; ok && i < fs->tx_count; i++) ok = block_write_phys(fs->dev, fs->jstart + 2 + i, fs->tx_phys[i]);
+        ok = ok && block_write_phys(fs->dev, fs->jstart + 1, fs->jpage) && block_flush(fs->dev);
+        if (!ok) return tx_io_error(fs, false);   /* no commit block: it never happened */
+        struct jcommit *c = phys_to_virt(fs->jpage);
+        memset(c, 0, BLOCK_SIZE);
+        memcpy(c->magic, "EFJC", 4);
+        c->count = fs->tx_count;
+        c->seq = fs->jseq;
+        c->checksum = sum;
+        if (!block_write_phys(fs->dev, fs->jstart + 2 + fs->tx_count, fs->jpage) || !block_flush(fs->dev))
+            return tx_io_error(fs, true);   /* perhaps committed: not written in place, which only a commit allows */
+        /* committed: from here on a power cut is repaired at the next mount */
+    }
+    for (u32 i = 0; ok && i < fs->tx_count; i++) ok = block_write(fs->dev, fs->tx_block[i], phys_to_virt(fs->tx_phys[i]));
+    if (fs->jblocks) ok = ok && block_flush(fs->dev);
+    if (!ok) return tx_io_error(fs, true);   /* not marked done: the next mount writes it again */
+    if (fs->jblocks) {
+        struct jheader *h = phys_to_virt(fs->jpage);
+        memset(h, 0, BLOCK_SIZE);
+        memcpy(h->magic, "EFJH", 4);
+        h->version = 1;
+        h->seq = fs->jseq + 1;   /* done */
+        if (!block_write_phys(fs->dev, fs->jstart, fs->jpage) || !block_flush(fs->dev)) return tx_io_error(fs, true);
+        fs->jseq++;
+    }
+    fs->sb_done = fs->sb;
+    for (u32 i = 0; i < fs->tx_count; i++) pmm_free_page(fs->tx_phys[i]);
+    fs->tx_count = 0;
+    return 0;
+}
+
+/* Ends the transaction: commits it, or drops it if it failed or could not be staged whole (returns the error).
+   A metadata read that failed fails it with EIO, whatever the operation made of it (an ENOSPC from an unreadable
+   bitmap, say): what it staged may rest on what it could not see. */
 static int tx_end(struct efs3 *fs) {
+    if (fs->failed) {   /* nothing was staged: every change is refused before it starts */
+        fs->tx_error = 0;
+        fs->read_failed = false;
+        return fs->failed;
+    }
+    if (fs->read_failed) fs->tx_error = -EIO;
     for (u32 i = 0; i < fs->tx_free_count && !fs->tx_error; i++) {   /* the deferred frees */
         bitmap_clear(fs, fs->sb.block_bitmap, fs->tx_free[i]);
         fs->sb.free_blocks++;
     }
     if (fs->tx_free_count) write_super(fs);
+    if (fs->read_failed) fs->tx_error = -EIO;
     fs->tx_free_count = 0;
     if (fs->tx_free_cap > 256) {   /* grown by a big deletion: give its pages back instead of keeping them */
         kfree(fs->tx_free);
@@ -254,7 +329,8 @@ static int tx_end(struct efs3 *fs) {
     }
     int e = fs->tx_error;
     if (e) tx_abort(fs);
-    else tx_commit(fs);
+    else e = tx_commit(fs);
+    fs->read_failed = false;
     return e;
 }
 
@@ -294,51 +370,56 @@ static bool targets_ok(const struct jdesc *d, const struct efs3_super *sb) {
 }
 
 /* Writes a committed transaction found in the journal again (at mount): its number goes to *replayed, or 0.
-   -EINVAL, with nothing written, if it would write where no transaction of this driver writes. */
+   -EINVAL, with nothing written, if it would write where no transaction of this driver writes; -EIO if a block of
+   the journal cannot be read, or a write or flush fails (7.10): then it is not marked done, and the mount fails
+   rather than let a new transaction overwrite it. */
 static int journal_replay(struct block_device *dev, const struct efs3_super *sb, u64 *next_seq, u64 *replayed) {
     const u32 jstart = sb->journal_start, jblocks = sb->journal_blocks;
     *replayed = 0;
     struct jheader h;
     u8 *b = block_read(dev, jstart);
-    if (!b) return 0;
+    if (!b) return -EIO;
     memcpy(&h, b, sizeof h);
     *next_seq = memcmp(h.magic, "EFJH", 4) ? 1 : h.seq;
     struct jdesc *d = kmalloc(BLOCK_SIZE);
-    if (!d || !(b = block_read(dev, jstart + 1))) {
-        kfree(d);
-        return 0;
-    }
-    memcpy(d, b, BLOCK_SIZE);
-    if (!memcmp(d->magic, "EFJD", 4) && d->count && d->count <= MIN(jblocks - 3, JDESC_MAX) && d->seq >= *next_seq &&
-        (b = block_read(dev, jstart + 2 + d->count))) {
+    if (!d) return -ENOMEM;
+    int r = 0;
+    if (!(b = block_read(dev, jstart + 1))) r = -EIO;
+    else memcpy(d, b, BLOCK_SIZE);
+    if (r == 0 && !memcmp(d->magic, "EFJD", 4) && d->count && d->count <= MIN(jblocks - 3, JDESC_MAX) &&
+        d->seq >= *next_seq) {
         struct jcommit c;
-        memcpy(&c, b, sizeof c);
-        if (!memcmp(c.magic, "EFJC", 4) && c.seq == d->seq && c.count == d->count &&
-            c.checksum == journal_checksum(d, NULL, dev, jstart)) {
-            if (!targets_ok(d, sb)) {
-                kfree(d);
-                return -EINVAL;
-            }
-            for (u32 i = 0; i < d->count; i++) {
-                u8 *copy = block_read(dev, jstart + 2 + i);
-                if (copy) block_write(dev, d->blocks[i], copy);
-            }
-            block_flush(dev);
-            *replayed = d->seq;
-            *next_seq = d->seq + 1;
-            b = block_read(dev, jstart);
-            if (b) {
-                memcpy(h.magic, "EFJH", 4);
-                h.version = 1;
-                h.seq = *next_seq;
-                memcpy(b, &h, sizeof h);
-                block_write(dev, jstart, b);
-                block_flush(dev);
+        u32 sum;
+        if (!(b = block_read(dev, jstart + 2 + d->count))) r = -EIO;
+        else memcpy(&c, b, sizeof c);
+        if (r == 0 && !memcmp(c.magic, "EFJC", 4) && c.seq == d->seq && c.count == d->count) {
+            if (!journal_checksum(d, NULL, dev, jstart, &sum)) r = -EIO;
+            else if (c.checksum == sum && !targets_ok(d, sb)) r = -EINVAL;
+            else if (c.checksum == sum) {
+                for (u32 i = 0; r == 0 && i < d->count; i++) {
+                    u8 *copy = block_read(dev, jstart + 2 + i);
+                    if (!copy || !block_write(dev, d->blocks[i], copy)) r = -EIO;
+                }
+                if (r == 0 && !block_flush(dev)) r = -EIO;
+                const u64 seq = d->seq;
+                if (r == 0) {   /* done: a new header */
+                    memset(d, 0, BLOCK_SIZE);
+                    memcpy(h.magic, "EFJH", 4);
+                    h.version = 1;
+                    h.seq = seq + 1;
+                    memcpy(d, &h, sizeof h);
+                    if (!block_write(dev, jstart, d) || !block_flush(dev)) r = -EIO;
+                }
+                if (r == 0) {
+                    *replayed = seq;
+                    *next_seq = seq + 1;
+                }
             }
         }
     }
+    if (r == -EIO) kprintf("EFS3: a disk error while reading or replaying the journal\n");
     kfree(d);
-    return 0;
+    return r;
 }
 
 /* ---- superblock, inodes, bitmaps ------------------------------------------ */
@@ -403,22 +484,23 @@ static u32 alloc_block(struct efs3 *fs) {
     if (!fs->sb.free_blocks) return 0;
     u32 b = bitmap_alloc(fs, fs->sb.block_bitmap, fs->sb.block_count, &fs->block_hint);
     if (!b) return 0;
-    if (b < fs->sb.first_data) panic("efs3: block bitmap hands out metadata block %u", b);
+    if (!block_ok(fs, b)) return checked(fs, b);   /* a corrupt bitmap hands out metadata: EIO, the change is dropped */
     fs->sb.free_blocks--;
     write_super(fs);
-    zero_new_block(fs, b);
-    return b;
+    return zero_new_block(fs, b) ? b : 0;
 }
 
 static void free_block(struct efs3 *fs, u32 b) {
     if (!b) return;
+    if (!block_ok(fs, b)) {   /* a corrupt pointer: not a block of this file, so its bit is left alone */
+        tell_bad(fs, b);
+        return;
+    }
     if (fs->tx_free_count == fs->tx_free_cap) {   /* freed in the bitmap when the transaction commits */
         u32 cap = fs->tx_free_cap ? fs->tx_free_cap * 2 : 256;
-        u32 *n = krealloc(fs->tx_free, cap * sizeof *n);
-        if (!n) {   /* no memory: free it now (it cannot be reused before the commit anyway: rare) */
-            bitmap_clear(fs, fs->sb.block_bitmap, b);
-            fs->sb.free_blocks++;
-            write_super(fs);
+        u32 *n = cap <= efs3_free_list_max ? krealloc(fs->tx_free, cap * sizeof *n) : NULL;
+        if (!n) {   /* no memory: the operation fails, as freeing it now would let this transaction reuse it (7.6) */
+            tx_fail(fs, -ENOMEM);
             return;
         }
         fs->tx_free = n;
@@ -449,7 +531,7 @@ static u32 indirect_entry(struct efs3 *fs, u32 table, u32 i, bool alloc) {
     u8 *b = bread(fs, table);
     if (!b) return 0;
     u32 v = ((u32 *)b)[i];
-    if (v || !alloc) return v;
+    if (v || !alloc) return checked(fs, v);
     v = alloc_block(fs);   /* invalidates b */
     if (!v) return 0;
     b = bread(fs, table);
@@ -459,25 +541,29 @@ static u32 indirect_entry(struct efs3 *fs, u32 table, u32 i, bool alloc) {
     return v;
 }
 
-/* Disk block of file block `fb` (0 = hole). With `alloc`, fills holes; the caller saves the inode. */
+/* Disk block of file block `fb` (0 = hole, or a block that cannot be read: then read_failed is set). With `alloc`,
+   fills holes; the caller saves the inode. */
 static u32 bmap(struct efs3 *fs, struct efs3_inode *in, u64 fb, bool alloc) {
     if (fb < 12) {
         if (!in->direct[fb] && alloc) in->direct[fb] = alloc_block(fs);
-        return in->direct[fb];
+        return checked(fs, in->direct[fb]);
     }
     fb -= 12;
     if (fb < PTRS) {
         if (!in->indirect && (!alloc || !(in->indirect = alloc_block(fs)))) return 0;
+        if (!checked(fs, in->indirect)) return 0;
         return indirect_entry(fs, in->indirect, (u32)fb, alloc);
     }
     fb -= PTRS;
     if (fb >= (u64)PTRS * PTRS) return 0;
     if (!in->dindirect && (!alloc || !(in->dindirect = alloc_block(fs)))) return 0;
+    if (!checked(fs, in->dindirect)) return 0;
     u32 inner = indirect_entry(fs, in->dindirect, (u32)(fb / PTRS), alloc);
     return inner ? indirect_entry(fs, inner, (u32)(fb % PTRS), alloc) : 0;
 }
 
-/* Frees every data block from file block `first` on (and indirect blocks that become unused). */
+/* Frees every data block from file block `first` on (and indirect blocks that become unused). An indirect block
+   outside the data area is not read (corrupt: its pointer is dropped); a read that fails fails the transaction. */
 static void free_from(struct efs3 *fs, struct efs3_inode *in, u64 first) {
     for (u64 fb = first; fb < 12; fb++) {
         free_block(fs, in->direct[fb]);
@@ -485,9 +571,10 @@ static void free_from(struct efs3 *fs, struct efs3_inode *in, u64 first) {
     }
     if (in->indirect) {
         u64 start = first > 12 ? first - 12 : 0;
-        for (u64 i = start; i < PTRS; i++) {
+        for (u64 i = start; i < PTRS && block_ok(fs, in->indirect); i++) {
             u8 *b = bread(fs, in->indirect);
-            u32 v = b ? ((u32 *)b)[i] : 0;
+            if (!b) return;
+            u32 v = ((u32 *)b)[i];
             if (!v) continue;
             if (start) {   /* the table stays: clear the entry */
                 ((u32 *)b)[i] = 0;
@@ -502,14 +589,16 @@ static void free_from(struct efs3 *fs, struct efs3_inode *in, u64 first) {
     }
     if (in->dindirect) {
         u64 start = first > 12 + PTRS ? first - 12 - PTRS : 0;
-        for (u64 j = start / PTRS; j < PTRS; j++) {
+        for (u64 j = start / PTRS; j < PTRS && block_ok(fs, in->dindirect); j++) {
             u8 *outer = bread(fs, in->dindirect);
-            u32 inner = outer ? ((u32 *)outer)[j] : 0;
+            if (!outer) return;
+            u32 inner = ((u32 *)outer)[j];
             if (!inner) continue;
             u64 from = j == start / PTRS ? start % PTRS : 0;
-            for (u64 i = from; i < PTRS; i++) {
+            for (u64 i = from; i < PTRS && block_ok(fs, inner); i++) {
                 u8 *b = bread(fs, inner);
-                u32 v = b ? ((u32 *)b)[i] : 0;
+                if (!b) return;
+                u32 v = ((u32 *)b)[i];
                 if (!v) continue;
                 if (from) {
                     ((u32 *)b)[i] = 0;
@@ -574,11 +663,11 @@ static u64 step_start(struct efs3 *fs, const struct efs3_inode *in, u64 first, u
         if (!step_add(&s, in->dindirect)) return fb;
         while (fb > MAX(first, d0)) {
             u64 j = (fb - 1 - d0) / PTRS, base = d0 + j * PTRS, lo = MAX(first, base);
-            u8 *outer = bread(fs, in->dindirect);
+            u8 *outer = block_ok(fs, in->dindirect) ? bread(fs, in->dindirect) : NULL;   /* free_from reads no other */
             u32 inner = outer ? ((u32 *)outer)[j] : 0;
             if (inner) {
                 if (!step_add(&s, inner)) return fb;
-                u32 *t = (u32 *)bread(fs, inner);
+                u32 *t = block_ok(fs, inner) ? (u32 *)bread(fs, inner) : NULL;
                 for (; t && fb > lo; fb--)
                     if (!step_add(&s, t[fb - 1 - base])) return fb;
             }
@@ -588,7 +677,7 @@ static u64 step_start(struct efs3 *fs, const struct efs3_inode *in, u64 first, u
     fb = MIN(fb, MAX(first, d0));
     if (fb > MAX(first, 12) && in->indirect) {
         if (!step_add(&s, in->indirect)) return fb;
-        u32 *t = (u32 *)bread(fs, in->indirect);
+        u32 *t = block_ok(fs, in->indirect) ? (u32 *)bread(fs, in->indirect) : NULL;
         for (; t && fb > MAX(first, 12); fb--)
             if (!step_add(&s, t[fb - 1 - 12])) return fb;
     }
@@ -607,6 +696,7 @@ static i64 data_read(struct efs3 *fs, const struct efs3_inode *in, u64 off, u8 *
         u64 fb = (off + done) / BLOCK_SIZE, within = (off + done) % BLOCK_SIZE;
         u64 n = MIN(len - done, BLOCK_SIZE - within);
         u32 b = bmap(fs, &copy, fb, false);
+        if (!b && fs->read_failed) return done ? (i64)done : -EIO;   /* an unreadable or corrupt table: no hole */
         if (!b) {
             memset(buf + done, 0, n);
         } else {
@@ -619,14 +709,14 @@ static i64 data_read(struct efs3 *fs, const struct efs3_inode *in, u64 off, u8 *
     return (i64)len;
 }
 
-/* Why bmap(..., true) gave no block (read_failed was cleared before it): a read failed, or the disk is full. */
+/* Why bmap(..., true) gave no block (read_failed is cleared when a transaction starts): a read failed, or a block
+   number is corrupt, or the disk is full. */
 static int no_block(const struct efs3 *fs) { return fs->read_failed ? -EIO : -ENOSPC; }
 
 /* Writes and updates in->size; the caller saves the inode. */
 static i64 data_write(struct efs3 *fs, struct efs3_inode *in, u64 off, const u8 *buf, u64 len) {
     u64 done = 0;
     int err = -EIO;   /* the result if nothing is written */
-    fs->read_failed = false;
     while (done < len) {
         u64 fb = (off + done) / BLOCK_SIZE, within = (off + done) % BLOCK_SIZE;
         u64 n = MIN(len - done, BLOCK_SIZE - within);
@@ -653,12 +743,12 @@ static i64 data_write(struct efs3 *fs, struct efs3_inode *in, u64 off, const u8 
 static void set_size(struct efs3 *fs, struct efs3_inode *in, u64 size) {
     if (size < in->size) {
         free_from(fs, in, ALIGN_UP(size, BLOCK_SIZE) / BLOCK_SIZE);
-        if (size % BLOCK_SIZE) {   /* zero the rest of the last block, so growing later shows zeros */
-            u32 b = bmap(fs, in, size / BLOCK_SIZE, false);
-            u8 *data = b ? bread(fs, b) : NULL;
+        if (size % BLOCK_SIZE) {   /* zero the rest of the last block, so growing later shows zeros: staged with */
+            u32 b = bmap(fs, in, size / BLOCK_SIZE, false);   /* the new size, so a cut before the commit keeps the */
+            u8 *data = b ? bread(fs, b) : NULL;                  /* old size with its bytes (7.5) */
             if (data) {
                 memset(data + size % BLOCK_SIZE, 0, BLOCK_SIZE - size % BLOCK_SIZE);
-                block_write(fs->dev, b, data);
+                bwrite(fs, b, data);
             }
         }
     }
@@ -860,6 +950,14 @@ static void destroy_inode(struct efs3 *fs, u32 ino, struct efs3_inode *in) {
 
 static int destroy_committed(struct efs3 *fs, u32 ino);
 
+/* Takes the file system's lock; a transaction starts with no failed read. For a change, returns the error that
+   refuses it: after a disk error in a commit nothing changes until the next mount. */
+static int fs_lock(struct efs3 *fs, bool change) {
+    mutex_lock(&fs->lock);
+    fs->read_failed = false;
+    return change ? fs->failed : 0;
+}
+
 /*
  * Drops a reference. The drop to zero happens only under fs->lock, in the same critical section
  * that takes the vnode out of the cache: get_vnode (also under the lock) therefore never finds a
@@ -871,7 +969,7 @@ static void efs3_put(struct vnode *v) {
     int n = __atomic_load_n(&v->refs, __ATOMIC_ACQUIRE);
     while (n > 1)
         if (__atomic_compare_exchange_n(&v->refs, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
-    mutex_lock(&fs->lock);
+    fs_lock(fs, false);
     if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) > 0) {   /* referenced again meanwhile */
         mutex_unlock(&fs->lock);
         return;
@@ -933,10 +1031,13 @@ static bool fits_one_step(struct efs3 *fs, const struct efs3_inode *in) {
    need: meanwhile it is an orphan (no links, still allocated), which the next mount frees if the
    power goes off. Called with the lock held, outside a transaction. */
 static int destroy_committed(struct efs3 *fs, u32 ino) {
+    if (fs->failed) return fs->failed;   /* it stays an orphan, which the next mount frees */
+    fs->read_failed = false;             /* a new transaction */
     int r = shrink(fs, ino, 0);
     struct efs3_inode in;
     if (r == 0 && !inode_get(fs, ino, &in)) r = -EIO;
     if (r == 0) destroy_inode(fs, ino, &in);
+    if (r < 0) tx_fail(fs, r);
     int e = tx_end(fs);
     return r < 0 ? r : e;
 }
@@ -944,6 +1045,7 @@ static int destroy_committed(struct efs3 *fs, u32 ino) {
 /* Ends the transaction of an unlink or rename, then frees the inode it left without links if that
    was too big to free inside it. */
 static int end_and_reap(struct efs3 *fs, int r) {
+    if (r < 0) tx_fail(fs, r);   /* a failed operation changes nothing (7.2) */
     int e = tx_end(fs);
     u32 doomed = fs->doomed;
     fs->doomed = 0;
@@ -953,21 +1055,24 @@ static int end_and_reap(struct efs3 *fs, int r) {
 
 #define LOCKED(fs, expr)              \
     ({                                \
-        mutex_lock(&(fs)->lock);      \
+        fs_lock(fs, false);           \
         __typeof__(expr) _r = (expr); \
         mutex_unlock(&(fs)->lock);    \
         _r;                           \
     })
 
-/* An operation that changes the file system: one transaction. */
-#define TX(fs, expr)                  \
-    ({                                \
-        mutex_lock(&(fs)->lock);      \
-        __typeof__(expr) _r = (expr); \
-        int _e = tx_end(fs);          \
-        if (_e < 0) _r = _e;          \
-        mutex_unlock(&(fs)->lock);    \
-        _r;                           \
+/* An operation that changes the file system: one transaction. One that fails changes nothing (7.2, 7.3). */
+#define TX(fs, expr)                            \
+    ({                                          \
+        int _f = fs_lock(fs, true);             \
+        __typeof__(expr) _r = _f ? _f : (expr); \
+        if (!_f) {                              \
+            if (_r < 0) tx_fail(fs, (int)_r);   \
+            int _e = tx_end(fs);                \
+            if (_e < 0) _r = _e;                \
+        }                                       \
+        mutex_unlock(&(fs)->lock);              \
+        _r;                                     \
     })
 
 static u8 file_type(u16 mode) {
@@ -1024,9 +1129,10 @@ static int efs3_truncate(struct vnode *v, u64 size) {
     struct efs3 *fs = v->fs;
     if (v->type == VN_DIR) return -EISDIR;
     if (size > MAX_SIZE) return -EFBIG;
-    mutex_lock(&fs->lock);
-    int r = shrink(fs, (u32)v->ino, size);   /* a big cut: every step but the last */
+    int r = fs_lock(fs, true);
+    if (r == 0) r = shrink(fs, (u32)v->ino, size);   /* a big cut: every step but the last */
     if (r == 0) r = do_truncate(fs, v, size);
+    if (r < 0) tx_fail(fs, r);
     int e = tx_end(fs);
     mutex_unlock(&fs->lock);
     return r < 0 ? r : e;
@@ -1035,13 +1141,12 @@ static int efs3_truncate(struct vnode *v, u64 size) {
 /*
  * fallocate(): gives [off, off + len) zeroed blocks (holes filled; alloc_block zeroes them); `grow`
  * (mode 0) makes the file at least off + len long. One piece of the range, in one transaction. If
- * the disk fills up, the file still covers every block it got (fsck counts blocks up to the size).
+ * the disk fills up, that piece fails whole (the pieces before it stay).
  */
 static int do_fallocate(struct efs3 *fs, struct vnode *v, u64 off, u64 len, bool grow) {
     struct efs3_inode in;
     if (!inode_get(fs, (u32)v->ino, &in)) return -EIO;
     u64 first = off / BLOCK_SIZE, end = ALIGN_UP(off + len, BLOCK_SIZE) / BLOCK_SIZE, fb = first;
-    fs->read_failed = false;
     while (fb < end && bmap(fs, &in, fb, true)) fb++;
     u64 covered = fb == end ? off + len : fb > first ? fb * BLOCK_SIZE : 0;
     if (grow && covered > in.size) {
@@ -1098,6 +1203,8 @@ static int do_create(struct efs3 *fs, struct vnode *dir, const char *name, u32 l
     if (r < 0) return r;
     if (r > 0) return -EEXIST;
 
+    /* From here on a failure drops the transaction whole (TX), so nothing staged needs undoing; tx_end turns
+       an ENOSPC that followed a failed read into EIO. */
     u32 ino = alloc_inode(fs);
     if (!ino) return -ENOSPC;
     struct efs3_inode in;
@@ -1110,10 +1217,7 @@ static int do_create(struct efs3 *fs, struct vnode *dir, const char *name, u32 l
         in.links = 2;
         u32 b = bmap(fs, &in, 0, true);
         u8 *data = b ? bread(fs, b) : NULL;
-        if (!data) {
-            free_inode(fs, ino);
-            return -ENOSPC;
-        }
+        if (!data) return -ENOSPC;
         struct dirent_raw *dot = (struct dirent_raw *)data;
         *dot = (struct dirent_raw){(u32)ino, 12, 1, FT_DIR};
         dot->name[0] = '.';
@@ -1131,15 +1235,13 @@ static int do_create(struct efs3 *fs, struct vnode *dir, const char *name, u32 l
     if (!inode_put(fs, ino, &in)) return -EIO;
     if (!inode_get(fs, (u32)dir->ino, &d)) return -EIO;   /* re-read: allocation touched the cache */
     r = dir_add(fs, (u32)dir->ino, &d, name, len, ino, file_type(in.mode));
-    if (r < 0) {
-        destroy_inode(fs, ino, &in);
-        return r;
-    }
+    if (r < 0) return r;
     if (!inode_get(fs, (u32)dir->ino, &d)) return -EIO;
     if (type == VN_DIR) d.links++;
     stamp(&d, true);
     inode_put(fs, (u32)dir->ino, &d);
     if (fs->tx_error) return fs->tx_error;   /* the transaction will be dropped: no vnode for it */
+    if (fs->read_failed) return -EIO;
     *out = get_vnode(fs, ino);
     return *out ? 0 : -EIO;
 }
@@ -1147,7 +1249,13 @@ static int do_create(struct efs3 *fs, struct vnode *dir, const char *name, u32 l
 static int efs3_create(struct vnode *dir, const char *name, u32 len, int type, const struct vnode_attr *attr,
                        struct vnode **out) {
     struct efs3 *fs = dir->fs;
-    return TX(fs, do_create(fs, dir, name, len, type, attr, out));
+    *out = NULL;
+    int r = TX(fs, do_create(fs, dir, name, len, type, attr, out));
+    if (r < 0 && *out) {   /* made, but a disk error at the commit failed the call: the caller gets no vnode */
+        vnode_put(*out);
+        *out = NULL;
+    }
+    return r;
 }
 
 /* Drops one link of `ino`; frees it once unused (now, or when the last open file closes). */
@@ -1187,8 +1295,8 @@ static int do_remove(struct efs3 *fs, struct vnode *dir, const char *name, u32 l
 
 static int efs3_remove(struct vnode *dir, const char *name, u32 len, bool is_dir) {
     struct efs3 *fs = dir->fs;
-    mutex_lock(&fs->lock);
-    int r = end_and_reap(fs, do_remove(fs, dir, name, len, is_dir));
+    int r = fs_lock(fs, true);
+    if (r == 0) r = end_and_reap(fs, do_remove(fs, dir, name, len, is_dir));
     mutex_unlock(&fs->lock);
     return r;
 }
@@ -1244,17 +1352,17 @@ static int do_rename(struct efs3 *fs, struct vnode *od, const char *on, u32 ol, 
     if (r < 0) return r;
     if (src_dir && od->ino != nd->ino) {   /* ".." now points to the new parent */
         if (!inode_get(fs, s.ino, &src)) return -EIO;
-        dir_remove(fs, &src, "..", 2);
+        r = dir_remove(fs, &src, "..", 2);   /* only a read error or a corrupt record fails these (7.11) */
+        if (r < 0) return r;
         if (!inode_get(fs, s.ino, &src)) return -EIO;
-        dir_add(fs, s.ino, &src, "..", 2, (u32)nd->ino, FT_DIR);
-        if (inode_get(fs, (u32)od->ino, &odir)) {
-            odir.links--;
-            inode_put(fs, (u32)od->ino, &odir);
-        }
-        if (inode_get(fs, (u32)nd->ino, &ndir)) {
-            ndir.links++;
-            inode_put(fs, (u32)nd->ino, &ndir);
-        }
+        r = dir_add(fs, s.ino, &src, "..", 2, (u32)nd->ino, FT_DIR);
+        if (r < 0) return r;
+        if (!inode_get(fs, (u32)od->ino, &odir)) return -EIO;
+        odir.links--;
+        inode_put(fs, (u32)od->ino, &odir);
+        if (!inode_get(fs, (u32)nd->ino, &ndir)) return -EIO;
+        ndir.links++;
+        inode_put(fs, (u32)nd->ino, &ndir);
     }
     touch_dir(fs, (u32)od->ino);
     if (nd->ino != od->ino) touch_dir(fs, (u32)nd->ino);
@@ -1268,8 +1376,8 @@ static int do_rename(struct efs3 *fs, struct vnode *od, const char *on, u32 ol, 
 static int efs3_rename(struct vnode *od, const char *on, u32 ol, struct vnode *nd, const char *nn, u32 nl) {
     struct efs3 *fs = od->fs;
     if (nd->fs != fs) return -EXDEV;
-    mutex_lock(&fs->lock);
-    int r = end_and_reap(fs, do_rename(fs, od, on, ol, nd, nn, nl));
+    int r = fs_lock(fs, true);
+    if (r == 0) r = end_and_reap(fs, do_rename(fs, od, on, ol, nd, nn, nl));
     mutex_unlock(&fs->lock);
     return r;
 }
@@ -1333,7 +1441,7 @@ static int do_symlink(struct efs3 *fs, struct vnode *dir, const char *name, u32 
     int r = dir_find(fs, &d, name, len, &c);
     if (r < 0) return r;
     if (r > 0) return -EEXIST;
-    u32 ino = alloc_inode(fs);
+    u32 ino = alloc_inode(fs);   /* from here on a failure drops the transaction whole (TX) */
     if (!ino) return -ENOSPC;
     struct efs3_inode in;
     memset(&in, 0, sizeof in);
@@ -1343,24 +1451,17 @@ static int do_symlink(struct efs3 *fs, struct vnode *dir, const char *name, u32 
     in.gid = attr->gid;
     in.atime = in.mtime = in.ctime = time_realtime_ns();
     in.size = tlen;
-    u32 b = alloc_block(fs);
-    if (!b) {
-        free_inode(fs, ino);
-        return -ENOSPC;
-    }
+    u32 b = alloc_block(fs);   /* zeroed */
+    if (!b) return -ENOSPC;
     in.direct[0] = b;
-    u8 *page = kcalloc(1, BLOCK_SIZE);
-    if (!page) return -ENOMEM;
-    memcpy(page, target, tlen);
-    bwrite(fs, b, page);   /* with the transaction: the link and its target appear together */
-    kfree(page);
+    u8 *data = bread(fs, b);
+    if (!data) return -EIO;
+    memcpy(data, target, tlen);
+    bwrite(fs, b, data);   /* with the transaction: the link and its target appear together */
     if (!inode_put(fs, ino, &in)) return -EIO;
     if (!inode_get(fs, (u32)dir->ino, &d)) return -EIO;
     r = dir_add(fs, (u32)dir->ino, &d, name, len, ino, FT_SYMLINK);
-    if (r < 0) {
-        destroy_inode(fs, ino, &in);
-        return r;
-    }
+    if (r < 0) return r;
     touch_dir(fs, (u32)dir->ino);
     return 0;
 }
@@ -1374,7 +1475,8 @@ static int do_readlink(struct efs3 *fs, struct vnode *v, char *buf, u32 size) {
     struct efs3_inode in;
     if (!inode_get(fs, (u32)v->ino, &in)) return -EIO;
     if ((in.mode & S_IFMT) != S_IFLNK) return -EINVAL;
-    u8 *data = in.direct[0] ? bread(fs, in.direct[0]) : NULL;
+    u32 b = checked(fs, in.direct[0]);
+    u8 *data = b ? bread(fs, b) : NULL;
     if (!data) return -EIO;
     u32 n = (u32)MIN(in.size, (u64)size);
     memcpy(buf, data, n);
@@ -1460,7 +1562,7 @@ static int efs3_stat(struct vnode *v, struct vnode_stat *st) {
 
 static int efs3_sync(struct vnode *v) {
     struct efs3 *fs = v->fs;
-    return LOCKED(fs, block_flush(fs->dev) ? 0 : -EIO);   /* every transaction is already on the disk */
+    return LOCKED(fs, fs->failed ? fs->failed : block_flush(fs->dev) ? 0 : -EIO);   /* every transaction is already on the disk */
 }
 
 /* f_type of EFS3: "EFS3" in ASCII (0x45 0x46 0x53 0x33), like Linux's magic numbers (EXT4 is
@@ -1498,6 +1600,7 @@ static const struct vnode_ops efs3_ops = {
 
 /* Frees a file system that has no vnode left. */
 static void efs3_free(struct efs3 *fs) {
+    for (u32 i = 0; i < fs->tx_count; i++) pmm_free_page(fs->tx_phys[i]);   /* one kept by a failed commit */
     if (fs->jpage) pmm_free_page(fs->jpage);
     kfree(fs->tx_free);
     kfree(fs);
@@ -1541,7 +1644,7 @@ int efs3_mount(struct block_device *dev, struct vnode **root) {
     fs->sb_done = fs->sb;
     fs->block_hint = fs->sb.first_data;
     fs->inode_hint = 1;
-    mutex_lock(&fs->lock);
+    fs_lock(fs, false);
     /* inodes deleted while open when the power went off: free them now */
     u32 orphans = 0;
     for (u32 ino = 1; ino < fs->sb.inode_count; ino++) {

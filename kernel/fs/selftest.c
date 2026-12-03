@@ -9,7 +9,11 @@
  *   4. a directory record whose name does not fit it is an error;
  *   5. the biggest file size: what reaches it, and a file already on the disk that is bigger;
  *   6. writes report a failed read or write of the disk as EIO, and a full disk as ENOSPC;
- *   7. no memory is lost.
+ *   7. (E7.11) a disk error while a transaction commits or is replayed: never marked done, no more changes;
+ *   8. (E7.11) an operation that fails after changing metadata changes nothing, and EIO wins over ENOSPC;
+ *   9. (E7.11) a cut truncation keeps the old bytes; a deletion that cannot defer its frees fails;
+ *  10. (E7.11) block numbers outside the data area are never read, written or freed, nor a block left unzeroed;
+ *  11. no memory is lost.
  * The images are made here, independently of efs3.c's structures (the format is in tools/efs3.py).
  */
 #include <opaline/block.h>
@@ -36,11 +40,16 @@
 static u64 page_of[DISK_BLOCKS];
 static u64 reads_of[DISK_BLOCKS];
 static u64 fail_read = NO_BLOCK, fail_write = NO_BLOCK;
+static u64 fail_read_skip;        /* reads of fail_read that still succeed before it fails */
+static i64 fail_flush = -1;       /* flushes that still succeed before one fails (once); -1: none fails */
 
 static bool ram_read(struct block_device *dev, u64 lba, u32 count, u64 phys) {
     (void)dev, (void)count;
     u64 b = lba / SECTORS_PER_BLOCK;
-    if (b == fail_read) return false;
+    if (b == fail_read && fail_read_skip-- == 0) {
+        fail_read_skip = 0;
+        return false;
+    }
     reads_of[b]++;
     if (page_of[b]) memcpy(phys_to_virt(phys), phys_to_virt(page_of[b]), BLOCK_SIZE);
     else memset(phys_to_virt(phys), 0, BLOCK_SIZE);
@@ -56,8 +65,17 @@ static bool ram_write(struct block_device *dev, u64 lba, u32 count, u64 phys) {
     return true;
 }
 
-static struct block_device ram = {
-    .name = "ram", .sector_count = DISK_BLOCKS * SECTORS_PER_BLOCK, .read = ram_read, .write = ram_write};
+static bool ram_flush(struct block_device *dev) {
+    (void)dev;
+    if (fail_flush < 0) return true;
+    return fail_flush-- != 0;   /* the one that fails leaves -1 */
+}
+
+static struct block_device ram = {.name = "ram",
+                                  .sector_count = DISK_BLOCKS * SECTORS_PER_BLOCK,
+                                  .read = ram_read,
+                                  .write = ram_write,
+                                  .flush = ram_flush};
 
 /* A block of the disk, to look at or change behind the file system's back. */
 static u8 *raw(u64 b) {
@@ -72,6 +90,8 @@ static u8 *raw(u64 b) {
 
 static void erase(void) {
     fail_read = fail_write = NO_BLOCK;
+    fail_read_skip = 0;
+    fail_flush = -1;
     for (u64 b = 0; b < DISK_BLOCKS; b++) {
         block_forget(&ram, b);
         if (page_of[b]) pmm_free_page(page_of[b]);
@@ -459,6 +479,400 @@ static bool test_write_errors(void) {
     return true;
 }
 
+/* ---- E7.11: the journal and errors ----------------------------------------------------- */
+
+static u32 header_seq(void) { return ((u32 *)raw(JOURNAL))[2]; }
+
+static u64 free_inodes(struct vnode *v) {
+    struct vnode_statfs st;
+    v->ops->statfs(v, &st);
+    return st.ffree;
+}
+
+/* Name `i` of 255 bytes: 15 of them fill a directory block. */
+static const char *long_name(u32 i) {
+    static char name[NAME_MAX + 1];
+    memset(name, 'n', NAME_MAX);
+    name[0] = (char)('a' + i / 26 % 26), name[1] = (char)('a' + i % 26), name[2] = (char)('a' + i / 676);
+    return name;
+}
+
+static bool absent(struct vnode *dir, const char *name) {
+    struct vnode *v;
+    int r = dir->ops->lookup(dir, name, (u32)strlen(name), &v);
+    if (r == 0) vnode_put(v);
+    return r == -ENOENT;
+}
+
+/* A disk error at each step of a commit (6.1): the call fails with EIO, the file system takes no more changes, the
+   transaction is never marked done, and after mounting again the file is there exactly when its commit block is. */
+static bool test_commit_errors(void) {
+    static const struct {
+        u64 block;       /* the write that fails, or */
+        i64 flush;       /* the flush that fails (0: the first) */
+        bool visible;    /* the new file is seen until the next mount */
+        bool after;      /* and after it */
+        bool marked;     /* the header was written anyway (only its own flush failed) */
+        const char *what;
+    } cases[] = {
+        {JOURNAL + 2, -1, false, false, false, "a copy in the journal"},
+        {JOURNAL + 1, -1, false, false, false, "the descriptor"},
+        {NO_BLOCK, 0, false, false, false, "the flush before the commit block"},
+        {JOURNAL + 6, -1, true, false, false, "the commit block"},   /* creating a file stages 4 blocks */
+        {NO_BLOCK, 1, true, true, false, "the flush after the commit block"},
+        {TABLE, -1, true, true, false, "a write in place"},
+        {NO_BLOCK, 2, true, true, false, "the flush after the writes in place"},
+        {JOURNAL, -1, true, true, false, "the journal's header"},
+        {NO_BLOCK, 3, true, true, true, "the last flush"},
+    };
+    for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+        struct vnode *root, *f;
+        make_image(128, 16);
+        if (mount(&root) < 0 || root->ops->create(root, "a", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+        vnode_put(f);
+        const u64 inodes = free_inodes(root);
+        const u32 seq = header_seq();
+        fail_write = cases[i].block;
+        fail_flush = cases[i].flush;
+        f = (struct vnode *)1;
+        int r = root->ops->create(root, "b", 1, VN_FILE, &attr, &f);
+        fail_write = NO_BLOCK;
+        fail_flush = -1;
+        if (r != -EIO || f) FAIL("%s fails: create returned %d", cases[i].what, r);
+        r = root->ops->lookup(root, "b", 1, &f);
+        if (r == 0) vnode_put(f);
+        if (r != (cases[i].visible ? 0 : -ENOENT)) FAIL("%s fails: lookup returned %d", cases[i].what, r);
+        if ((r = root->ops->create(root, "c", 1, VN_FILE, &attr, &f)) != -EIO || !absent(root, "c"))
+            FAIL("%s failed: then create returned %d", cases[i].what, r);
+        if ((r = root->ops->lookup(root, "a", 1, &f)) < 0) FAIL("%s failed: then lookup returned %d", cases[i].what, r);
+        i64 w = f->ops->write(f, 0, "x", 1);
+        int t = f->ops->truncate(f, 5);
+        int s = f->ops->sync(f);
+        vnode_put(f);
+        if (w != -EIO || t != -EIO || s != -EIO || root->ops->remove(root, "a", 1, false) != -EIO)
+            FAIL("%s failed: then write returned %ld, truncate %d, sync %d", cases[i].what, w, t, s);
+        if ((header_seq() != seq) != cases[i].marked) FAIL("%s failed: the transaction was marked done", cases[i].what);
+        efs3_unmount(root);
+        if ((r = mount(&root)) < 0) FAIL("%s failed: mounting again returned %d", cases[i].what, r);
+        r = root->ops->lookup(root, "b", 1, &f);
+        if (r == 0) vnode_put(f);
+        u64 left = free_inodes(root);
+        efs3_unmount(root);
+        if (r != (cases[i].after ? 0 : -ENOENT) || left != inodes - cases[i].after)
+            FAIL("%s failed: after mounting again lookup returned %d, %lu free inodes (%lu before)", cases[i].what, r, left, inodes);
+    }
+    return true;
+}
+
+/* A disk error while the journal is replayed at mount (7.10): the mount fails and the transaction stays in the
+   journal, not marked done, until a mount that can write it. */
+static bool test_replay_errors(void) {
+    const u32 data = JOURNAL + 16;
+    static const struct {
+        u64 read, skip, write;
+        i64 flush;
+        bool marked;
+        const char *what;
+    } cases[] = {
+        {JOURNAL, 0, NO_BLOCK, -1, false, "reading the header"},
+        {JOURNAL + 1, 0, NO_BLOCK, -1, false, "reading the descriptor"},
+        {JOURNAL + 3, 0, NO_BLOCK, -1, false, "reading the commit block"},
+        {JOURNAL + 2, 0, NO_BLOCK, -1, false, "reading a copy"},
+        {NO_BLOCK, 0, JOURNAL + 16 + 5, -1, false, "writing a copy in place"},
+        {NO_BLOCK, 0, NO_BLOCK, 0, false, "the flush after the writes in place"},
+        {NO_BLOCK, 0, JOURNAL, -1, false, "writing the header"},
+        {NO_BLOCK, 0, NO_BLOCK, 1, true, "the flush after the header"},
+    };
+    struct vnode *root;
+    for (u32 i = 0; i < ARRAY_SIZE(cases); i++) {
+        make_image(128, 16);
+        memset(raw(JOURNAL + 2), 0x5A, BLOCK_SIZE);
+        make_transaction(1, (const u32[]){data + 5}, 1);
+        fail_read = cases[i].read;
+        fail_read_skip = cases[i].skip;
+        fail_write = cases[i].write;
+        fail_flush = cases[i].flush;
+        int r = mount(&root);
+        fail_read = fail_write = NO_BLOCK;
+        fail_flush = -1;
+        if (r != -EIO) FAIL("%s fails: mount returned %d", cases[i].what, r);
+        if ((header_seq() != 1) != cases[i].marked) FAIL("%s failed: the transaction was marked done", cases[i].what);
+        if ((r = mount(&root)) < 0) FAIL("%s failed: mounting again returned %d", cases[i].what, r);
+        efs3_unmount(root);
+        if (raw(data + 5)[7] != 0x5A || header_seq() != 2) FAIL("%s failed: mounting again did not replay it", cases[i].what);
+    }
+    /* a copy that fails only when the replay reads it again (the checksum read them all; the cache kept the last 256) */
+    const u32 big = JOURNAL + 1100;
+    make_image(1200, 1100);
+    memset(raw(JOURNAL + 2 + 1019), 0x5A, BLOCK_SIZE);   /* the last copy written there */
+    make_transaction(1020, (const u32[]){big + 5}, 1);
+    fail_read = JOURNAL + 2;
+    fail_read_skip = 1;
+    int r = mount(&root);
+    fail_read = NO_BLOCK;
+    if (r != -EIO || header_seq() != 1) FAIL("a copy read again by the replay fails: mount returned %d", r);
+    if (mount(&root) < 0) FAIL("mounting again");
+    efs3_unmount(root);
+    if (raw(big + 5)[7] != 0x5A) FAIL("mounting again did not replay the big transaction");
+    return true;
+}
+
+/* Operations that fail after staging changes: nothing changes (7.2, 7.3, 7.11), and a failed read is EIO, not
+   ENOSPC (the open point of E7.9). */
+static bool test_failed_operations(void) {
+    struct vnode *root, *f, *d, *v;
+    int r;
+
+    /* ENOSPC after a failed read of a bitmap: creating a file, a directory, a symbolic link, and a name that needs a
+       new directory block */
+    make_image(128, 16);
+    if (mount(&root) < 0 || root->ops->create(root, "f", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+    for (u32 i = 0; i < 15; i++)   /* the root's first block has no room for a 16th long name */
+        if (root->ops->link(root, long_name(i), NAME_MAX, f) < 0) FAIL("link %u", i);
+    static const struct {
+        u64 block;
+        int op;
+        const char *what;
+    } reads[] = {{1, 0, "create"}, {2, 1, "mkdir"}, {2, 2, "symlink"}, {2, 3, "link (a new directory block)"}};
+    for (u32 i = 0; i < ARRAY_SIZE(reads); i++) {
+        const u64 blocks = free_blocks(root), inodes = free_inodes(root);
+        const char *name = reads[i].op == 3 ? long_name(15) : "n";
+        const u32 len = (u32)strlen(name);
+        fail_read = reads[i].block;
+        block_forget(&ram, reads[i].block);
+        switch (reads[i].op) {
+        case 0: r = root->ops->create(root, name, len, VN_FILE, &attr, &v); break;
+        case 1: r = root->ops->create(root, name, len, VN_DIR, &attr, &v); break;
+        case 2: r = root->ops->symlink(root, name, len, "f", &attr); break;
+        default: r = root->ops->link(root, name, len, f); break;
+        }
+        fail_read = NO_BLOCK;
+        if (r == 0 && reads[i].op < 2) vnode_put(v);
+        if (r != -EIO || !absent(root, name) || free_blocks(root) != blocks || free_inodes(root) != inodes)
+            FAIL("%s with an unreadable bitmap returned %d", reads[i].what, r);
+    }
+    vnode_put(f);
+    efs3_unmount(root);
+
+    /* ENOSPC after staging: a full directory of 12 blocks needs its indirect block and then one more, on a disk
+       with one or two blocks left; the indirect block it got must not stay allocated */
+    make_image(128, 16);
+    if (mount(&root) < 0 || root->ops->create(root, "f", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+    if (root->ops->create(root, "d", 1, VN_DIR, &attr, &d) < 0 || d->ops->create(d, "g", 1, VN_FILE, &attr, &v) < 0)
+        FAIL("no directory");
+    vnode_put(v);
+    for (u32 i = 0; i < 12 * 15; i++)   /* 12 blocks of 15 long names: the 181st needs the indirect block */
+        if (root->ops->link(root, long_name(i), NAME_MAX, f) < 0) FAIL("link %u", i);
+    struct vnode_stat st;
+    if (root->ops->stat(root, &st) < 0 || st.size != 12 * BLOCK_SIZE) FAIL("the directory has %lu bytes", st.size);
+    struct vnode *fill;
+    static u8 buf[BLOCK_SIZE];
+    if (d->ops->create(d, "fill", 4, VN_FILE, &attr, &fill) < 0) FAIL("no file to fill the disk");
+    for (u64 fb = 0; free_blocks(root) > 2; fb++)
+        if (fill->ops->write(fill, fb * BLOCK_SIZE, buf, BLOCK_SIZE) != BLOCK_SIZE) FAIL("filling the disk");
+    for (int left = 2; left >= 1; left--) {
+        if (free_blocks(root) != (u64)left) FAIL("%lu blocks left, not %d", free_blocks(root), left);
+        for (int op = left == 2 ? 0 : 1; op < (left == 2 ? 1 : 4); op++) {
+            const u64 inodes = free_inodes(root);
+            static const char *const what[] = {"symlink", "link", "create", "rename"};
+            const char *name = long_name(500);
+            switch (op) {
+            case 0: r = root->ops->symlink(root, name, NAME_MAX, "f", &attr); break;
+            case 1: r = root->ops->link(root, name, NAME_MAX, f); break;
+            case 2: r = root->ops->create(root, name, NAME_MAX, VN_FILE, &attr, &v); break;
+            default: r = d->ops->rename(d, "g", 1, root, name, NAME_MAX); break;
+            }
+            if (r == 0 && op == 2) vnode_put(v);
+            if (r != -ENOSPC || !absent(root, long_name(500)) || free_blocks(root) != (u64)left || free_inodes(root) != inodes ||
+                (op == 3 && absent(d, "g")))
+                FAIL("%s into a full directory with %d blocks left returned %d (%lu blocks left)", what[op], left, r,
+                     free_blocks(root));
+        }
+        if (left == 2 && fill->ops->write(fill, 200 * BLOCK_SIZE, buf, BLOCK_SIZE) != BLOCK_SIZE) FAIL("filling the disk");
+    }
+    vnode_put(fill);
+    vnode_put(d);
+    vnode_put(f);
+    efs3_unmount(root);
+
+    /* a directory moved to another parent whose ".." cannot be removed (7.11): a corrupt record after ".", or a
+       failed read of its block */
+    for (int way = 0; way < 2; way++) {
+        make_image(128, 16);
+        struct vnode *a, *b, *m;
+        if (mount(&root) < 0 || root->ops->create(root, "a", 1, VN_DIR, &attr, &a) < 0 ||
+            root->ops->create(root, "b", 1, VN_DIR, &attr, &b) < 0 || a->ops->create(a, "m", 1, VN_DIR, &attr, &m) < 0)
+            FAIL("no directories");
+        const u32 block = inode_words((u32)m->ino)[I_DIRECT];
+        vnode_put(m);
+        if (way == 0) {
+            raw(block)[16] = 3;   /* the record at 12 (".."): rec_len 3 */
+        } else {
+            fail_read = block;
+            block_forget(&ram, block);
+        }
+        r = a->ops->rename(a, "m", 1, b, "m", 1);
+        fail_read = NO_BLOCK;
+        struct vnode_stat sa, sb;
+        if (a->ops->stat(a, &sa) < 0 || b->ops->stat(b, &sb) < 0) FAIL("stat");
+        if (r != -EIO || absent(a, "m") || !absent(b, "m") || sa.links != 3 || sb.links != 2)
+            FAIL("a move whose \"..\" %s returned %d (links %u and %u)", way ? "cannot be read" : "is corrupt", r, sa.links,
+                 sb.links);
+        vnode_put(a);
+        vnode_put(b);
+        efs3_unmount(root);
+    }
+    return true;
+}
+
+/* 7.5: a truncation that does not commit keeps the old size and its bytes; one that does shows zeros past the cut. */
+static bool test_truncate_tail(void) {
+    static u8 buf[2 * BLOCK_SIZE];
+    struct vnode *root, *f;
+    struct vnode_stat st;
+    make_image(128, 16);
+    if (mount(&root) < 0 || root->ops->create(root, "f", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+    memset(buf, 'A', sizeof buf);
+    if (f->ops->write(f, 0, buf, sizeof buf) != sizeof buf) FAIL("write");
+    const u32 ino = (u32)f->ino;
+    fail_write = JOURNAL + 1;   /* the descriptor: the transaction never commits */
+    int r = f->ops->truncate(f, 5000);
+    fail_write = NO_BLOCK;
+    vnode_put(f);
+    efs3_unmount(root);
+    if (r != -EIO) FAIL("a truncation that cannot commit returned %d", r);
+    const u8 *tail = raw(inode_words(ino)[I_DIRECT + 1]);
+    for (u32 i = 5000 - BLOCK_SIZE; i < BLOCK_SIZE; i++)
+        if (tail[i] != 'A') FAIL("a truncation that did not commit zeroed byte %u of the disk", BLOCK_SIZE + i);
+    if (mount(&root) < 0 || root->ops->lookup(root, "f", 1, &f) < 0) FAIL("no file after mounting again");
+    memset(buf, 0, sizeof buf);
+    if (f->ops->stat(f, &st) < 0 || st.size != 2 * BLOCK_SIZE || f->ops->read(f, 0, buf, sizeof buf) != sizeof buf)
+        FAIL("the file after a truncation that did not commit");
+    for (u32 i = 0; i < sizeof buf; i++)
+        if (buf[i] != 'A') FAIL("byte %u after a truncation that did not commit", i);
+    if (f->ops->truncate(f, 5000) || f->ops->truncate(f, 2 * BLOCK_SIZE) || f->ops->read(f, 0, buf, sizeof buf) != sizeof buf)
+        FAIL("truncate");
+    for (u32 i = 0; i < sizeof buf; i++)
+        if (buf[i] != (i < 5000 ? 'A' : 0)) FAIL("byte %u after cutting at 5000 and growing again", i);
+    vnode_put(f);
+    efs3_unmount(root);
+    return true;
+}
+
+/* 7.6: blocks are freed in the bitmap only when the transaction commits; a deletion whose list of them cannot grow
+   fails whole. */
+static bool test_deferred_frees(void) {
+    static u8 buf[BLOCK_SIZE];
+    struct vnode *root, *f;
+    make_image(1200, 16);
+    if (mount(&root) < 0 || root->ops->create(root, "f", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+    const u64 empty = free_blocks(root);
+    for (u64 fb = 0; fb < 300; fb++)
+        if (f->ops->write(f, fb * BLOCK_SIZE, buf, BLOCK_SIZE) != BLOCK_SIZE) FAIL("write");
+    vnode_put(f);
+    const u64 full = free_blocks(root);
+    efs3_free_list_max = 256;
+    int r = root->ops->remove(root, "f", 1, false);
+    efs3_free_list_max = ~0u;
+    if (r != -ENOMEM || absent(root, "f") || free_blocks(root) != full)
+        FAIL("a deletion of 301 blocks with room for 256 returned %d (%lu free blocks, %lu before)", r, free_blocks(root), full);
+    if ((r = root->ops->remove(root, "f", 1, false)) != 0 || free_blocks(root) != empty) FAIL("deleting it then returned %d", r);
+    efs3_unmount(root);
+    return true;
+}
+
+/* Block numbers that inodes and indirect blocks hold are used only inside the data area (open point of E7.9). */
+static bool test_block_numbers(void) {
+    const u32 data = JOURNAL + 16;
+    static u8 buf[BLOCK_SIZE], before[BLOCK_SIZE];
+    struct vnode *root, *f;
+    /* where:
+         0: a direct block, 1: the indirect block, 2: an entry of the indirect block, 3: the double indirect block */
+    static const u32 bad[] = {1, 2, TABLE, JOURNAL, JOURNAL + 3, JOURNAL + 15, 128, 1000, 40000, 0xFFFFFFFFu};
+    for (int where = 0; where < 4; where++)
+        for (u32 i = 0; i < ARRAY_SIZE(bad); i++) {
+            const u64 fb = where == 0 ? 0 : where < 3 ? 12 : 12 + 1024;
+            make_image(128, 16);
+            if (mount(&root) < 0 || root->ops->create(root, "f", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+            memset(buf, 'B', sizeof buf);
+            if (f->ops->write(f, fb * BLOCK_SIZE, buf, BLOCK_SIZE) != BLOCK_SIZE) FAIL("write");
+            const u32 ino = (u32)f->ino;
+            vnode_put(f);
+            const u64 blocks = free_blocks(root);
+            efs3_unmount(root);
+            u32 *in = inode_words(ino);
+            if (where == 0) in[I_DIRECT] = bad[i];
+            else if (where == 1) in[I_INDIRECT] = bad[i];
+            else if (where == 2) ((u32 *)raw(in[I_INDIRECT]))[0] = bad[i];
+            else in[I_DINDIRECT] = bad[i];
+            raw(TABLE)[904] = 0xFF;   /* in unused inode 7: where bit 40000 of the block bitmap would be */
+            const bool on_disk = bad[i] < DISK_BLOCKS;
+            if (on_disk) memcpy(before, raw(bad[i]), BLOCK_SIZE);
+            if (mount(&root) < 0 || root->ops->lookup(root, "f", 1, &f) < 0) FAIL("no file after mounting again");
+            i64 rd = f->ops->read(f, fb * BLOCK_SIZE, buf, BLOCK_SIZE);
+            memset(buf, 'C', sizeof buf);
+            i64 wr = f->ops->write(f, fb * BLOCK_SIZE, buf, BLOCK_SIZE);
+            vnode_put(f);
+            const bool same = !on_disk || !memcmp(before, raw(bad[i]), BLOCK_SIZE);   /* before the deletion changes it */
+            int rm = root->ops->remove(root, "f", 1, false);
+            const u64 left = free_blocks(root);
+            efs3_unmount(root);
+            if (rd != -EIO || wr != -EIO || rm != 0)
+                FAIL("block number %#x (%d): read returned %ld, write %ld, remove %d", bad[i], where, rd, wr, rm);
+            if (!same) FAIL("block number %#x (%d): that block changed", bad[i], where);
+            if (raw(TABLE)[904] != 0xFF) FAIL("block number %#x (%d): the inode table changed", bad[i], where);
+            for (u32 b = 0; b <= data; b++)
+                if (!get_bit(2, b)) FAIL("block number %#x (%d): metadata block %u is free in the bitmap", bad[i], where, b);
+            /* what the bad pointer hid stays allocated (only a repair tool could know it is unused) */
+            u64 freed = left - blocks;
+            u64 expect = where == 0 ? 0 : where == 1 ? 0 : where == 2 ? 1 : 0;
+            if (freed != expect) FAIL("block number %#x (%d): %lu blocks freed, not %lu", bad[i], where, freed, expect);
+        }
+
+    /* a bitmap that hands out a metadata block (the old kernel panicked) */
+    make_image(128, 16);
+    set_bits(raw(2), data + 1, 128);
+    raw(2)[(TABLE + 1) / 8] &= (u8)~(1 << ((TABLE + 1) % 8));
+    ((u32 *)raw(0))[S_FREE_BLOCKS] = 1;
+    memcpy(before, raw(TABLE + 1), BLOCK_SIZE);
+    if (mount(&root) < 0 || root->ops->create(root, "f", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+    i64 w = f->ops->write(f, 0, "x", 1);
+    vnode_put(f);
+    struct vnode *v;
+    int r = root->ops->create(root, "d", 1, VN_DIR, &attr, &v);
+    if (r == 0) vnode_put(v);
+    efs3_unmount(root);
+    if (w != -EIO || r != -EIO || memcmp(before, raw(TABLE + 1), BLOCK_SIZE))
+        FAIL("a bitmap that hands out the inode table: write returned %ld, mkdir %d", w, r);
+    return true;
+}
+
+/* A block just allocated that cannot be zeroed: it was free, so it may hold anything (here the number of the root
+   directory's block, as if it were an indirect block). The write fails and nothing points to it. */
+static bool test_unzeroed_block(void) {
+    const u32 data = JOURNAL + 16;
+    static u8 buf[BLOCK_SIZE], before[BLOCK_SIZE];
+    struct vnode *root, *f;
+    make_image(128, 16);
+    if (mount(&root) < 0 || root->ops->create(root, "f", 1, VN_FILE, &attr, &f) < 0) FAIL("no file");
+    for (u64 fb = 0; fb < 12; fb++)
+        if (f->ops->write(f, fb * BLOCK_SIZE, buf, BLOCK_SIZE) != BLOCK_SIZE) FAIL("write");
+    const u32 next = inode_words((u32)f->ino)[I_DIRECT + 11] + 1;   /* where its indirect block goes */
+    u32 *junk = (u32 *)raw(next);
+    for (u32 i = 0; i < BLOCK_SIZE / 4; i++) junk[i] = data;
+    memcpy(before, raw(data), BLOCK_SIZE);
+    memset(buf, 'D', sizeof buf);
+    fail_write = next;
+    i64 w = f->ops->write(f, 12 * BLOCK_SIZE, buf, BLOCK_SIZE);
+    fail_write = NO_BLOCK;
+    vnode_put(f);
+    efs3_unmount(root);
+    if (w != -EIO || memcmp(before, raw(data), BLOCK_SIZE) || get_bit(2, next))
+        FAIL("a new block that cannot be zeroed: write returned %ld%s%s", w, memcmp(before, raw(data), BLOCK_SIZE) ?
+             ", the root directory was overwritten" : "", get_bit(2, next) ? ", the block stays allocated" : "");
+    return true;
+}
+
 bool efs3_selftest(void) {
     struct pmm_stats before, after;
     struct heap_stats heap_before, heap_after;
@@ -466,7 +880,8 @@ bool efs3_selftest(void) {
     pmm_get_stats(&before);
     heap_get_stats(&heap_before);
     if (!test_good_images() || !test_superblocks() || !test_journal() || !test_directory_records() || !test_sizes() ||
-        !test_write_errors())
+        !test_write_errors() || !test_commit_errors() || !test_replay_errors() || !test_failed_operations() ||
+        !test_truncate_tail() || !test_deferred_frees() || !test_block_numbers() || !test_unzeroed_block())
         return false;
     erase();
     pmm_get_stats(&after);
@@ -477,6 +892,7 @@ bool efs3_selftest(void) {
         FAIL("memory lost: %ld pages, %ld allocations", lost,
              (i64)heap_after.live_allocations - (i64)heap_before.live_allocations);
     console_set_color(COLOR_TEXT);
-    kprintf("EFS3 self-test passed: size limits, bad superblocks, journals and directories, disk errors, no memory lost\n");
+    kprintf("EFS3 self-test passed: size limits, bad superblocks, journals and directories, disk errors, failed commits "
+            "and operations, bad block numbers, no memory lost\n");
     return true;
 }

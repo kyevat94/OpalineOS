@@ -1199,6 +1199,23 @@ próprio commit.
   teste de boot `irq-fault` (`test=irqfault`), que faz uma thread do kernel, dentro de um processo, ler
   memória não mapeada segurando um spinlock; a suíte tem **21** testes. Relatório:
   [`reports/e7.10-irq-sleep.md`](reports/e7.10-irq-sleep.md).
+- **E7.11 — journal e erros do EFS3**: o commit (`tx_commit`) e o replay da montagem não olhavam o que o
+  disco respondia: uma escrita ou um flush que falhava ainda marcava a transação como feita, e ela nunca era
+  reparada; um journal que não se lia passava por vazio. Agora todo resultado é conferido. Uma falha antes do
+  bloco de commit descarta a transação; uma falha nele ou depois a guarda para a próxima montagem, nunca
+  marcada como feita. Nos dois casos a chamada responde `EIO` e o sistema de arquivos recusa toda mudança até
+  ser montado de novo (`fs->failed`, como o `errors=remount-ro` do ext4); um replay que não termina faz a
+  montagem falhar. **Uma operação que falha não muda nada**: um erro, ou uma leitura de metadados que falhou
+  (`read_failed`), descarta a transação inteira (`tx_fail`), e o erro de leitura vence como `EIO` (criar um
+  arquivo respondia `ENOSPC`). O corte (`set_size`) põe o fim do último bloco na transação em vez de zerá-lo
+  direto no disco; uma remoção cuja lista de blocos liberados não cresce falha com `ENOMEM` em vez de liberar
+  na hora. Números de bloco lidos do disco fora da área de dados (`block_ok`) nunca são lidos, gravados nem
+  liberados: `EIO`, e o arquivo ainda pode ser apagado; um bitmap que entrega um bloco de metadados dá `EIO`
+  em vez de pânico. Achados aqui: um bloco novo cujo zeramento falhou era usado com o conteúdo velho, e um
+  bloco indireto ilegível era lido como buraco. Testes: sete partes novas no autoteste `efs3_selftest`, cujo
+  disco na memória agora também falha flushes e uma leitura depois de N boas; o `posixtest` fica em **631**
+  (nada disso se provoca de um programa). O `tools/efs3.py` foi avaliado e não mudou. Relatório:
+  [`reports/e7.11-journal.md`](reports/e7.11-journal.md).
 
 ### 10.2 Geral
 
