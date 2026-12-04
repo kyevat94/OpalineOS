@@ -1,6 +1,6 @@
 # OpalineOS — `posixtest` typed in the shell (after E7.11)
 
-As of 2026-12-03 · after E7.11 · kernel 0.7.0-e7 · status: **done**, not pushed yet
+As of 2026-12-03 · after E7.11 · kernel 0.7.0-e7 · status: **done**, pushed to GitHub on 2026-12-04 (`3765ccf`)
 
 ## Summary
 

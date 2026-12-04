@@ -26,7 +26,7 @@ above.
 | E7.9 | EFS3: size limits | done | 2026-12-01 | `39194f5` | [`e7.9-efs3-limits.md`](e7.9-efs3-limits.md) |
 | E7.10 | Sleeping with interrupts off | done | 2026-12-02 | `bad35dd` | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
 | E7.11 | EFS3 journal and errors | done | 2026-12-03 | `3b00153` | [`e7.11-journal.md`](e7.11-journal.md) |
-| `posixtest` in the shell | Test fix: `posixtest` typed in the shell | done | 2026-12-03 | this commit | [`e7-posixtest-shell.md`](e7-posixtest-shell.md) |
+| `posixtest` in the shell | Test fix: `posixtest` typed in the shell | done | 2026-12-03 | `3765ccf` | [`e7-posixtest-shell.md`](e7-posixtest-shell.md) |
 | E7.12 | Sockets | pending | | | |
 | E7.13 | Shell | pending | | | |
 | E7.14 | VFS | pending | | | |
