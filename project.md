@@ -1216,6 +1216,13 @@ próprio commit.
   disco na memória agora também falha flushes e uma leitura depois de N boas; o `posixtest` fica em **631**
   (nada disso se provoca de um programa). O `tools/efs3.py` foi avaliado e não mudou. Relatório:
   [`reports/e7.11-journal.md`](reports/e7.11-journal.md).
+- **`posixtest` digitado no shell (correção do teste, 2026-12-03)**: digitado no shell, o `posixtest` tinha
+  18 falhas, todas do próprio teste, que só rodava no boot. 17 verificações rodam o programa de novo pelo
+  `argv[0]`, que o shell passa só como `posixtest` (`ENOENT`); agora o caminho vem do `AT_EXECFN`, tornado
+  absoluto. 1 verificação tomava o terminal de volta sem ser líder de sessão (`EPERM`, como no Linux), depois
+  de outra tirar o terminal do shell; as duas só rodam num líder de sessão (como no boot). No shell: 629
+  verificações, 0 falhas; no boot, 631, como antes. O teste `shell` da suíte agora digita `posixtest`. Nenhuma
+  mudança no kernel. Relatório: [`reports/e7-posixtest-shell.md`](reports/e7-posixtest-shell.md).
 
 ### 10.2 Geral
 

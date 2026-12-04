@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-03 | Test fix | `posixtest` typed in the shell had 18 failures, all from the test: it ran itself again through `argv[0]` (only `posixtest` under the shell) and took the terminal back without leading its session; fixed in the test (path from `AT_EXECFN`; terminal checks only in a session leader), and the suite's `shell` test now types `posixtest`; no kernel change; full suite green (21 tests, a single run) | this commit | not yet |
 | 2026-12-03 | E7.11 | The EFS3 journal and errors: a commit or a replay that met a disk error still marked its transaction done (review 6.1, 7.10), a failed operation still committed what it had staged (7.2, 7.3, 7.11), a cut zeroed its last block on the disk before its transaction (7.5), and a block freed in a transaction could be freed at once when memory ran short (7.6); block numbers from the disk were used unchecked (a crafted image could overwrite the inode bitmap or panic the kernel), and creating a file answered `ENOSPC` after a read error; now a failed operation changes nothing, a commit error keeps the transaction for the next mount and makes the file system refuse changes until then, a replay error fails the mount, and bad block numbers give `EIO`; `posixtest` 631 (unchanged), new EFS3 self-tests; full suite 21 of 21 in a single run | `3b00153` | 2026-12-03 |
 | 2026-12-03 | Docs | Three open points of E7.9 and E7.10 placed: two in E7.11, one in E7.14; 3.F2 and 5.2 stay open until the end of E7 | `1db0431` | 2026-12-03 |
 | 2026-12-02 | E7.10 | Sleeping with interrupts off: `TCSETS` and `getrandom` copied user memory under a spinlock, so another thread's `munmap` could make the kernel serve a fault with interrupts off and hang the machine, set the terminal to zeros, or stop it for seconds (review 2.9, 9.2, M5.3); both copy outside the lock, and a fault on user memory with interrupts off now panics with its cause (an oops on Linux); `posixtest` 631 checks and a new `irq-fault` boot test; full suite 21 of 21 in a single run | `bad35dd` | 2026-12-02 |
@@ -436,6 +437,21 @@ priorities: 6.1, 7.10, 7.2, 7.3, 7.11, 7.5 and 7.6, and the two open points of E
   and VirtualBox. `tools/efs3.py` judged and left unchanged (a `struct.error` on a pointer past the image, for
   E7.19).
 - Full suite: 21 of 21 in a single run on the final code (about 1 h 45 min, nothing else running; 41 CPython modules pass, `test_tarfile` 2164 s; `powercut` 1719 s).
+
+## `posixtest` typed in the shell — 2026-12-03
+
+Report: [`reports/e7-posixtest-shell.md`](reports/e7-posixtest-shell.md).
+
+- The project owner typed `posixtest` in the shell (VirtualBox) and got 18 failures; reproduced in QEMU on a
+  fresh disk. None was a kernel bug: the test had only run at boot, as `/apps/posixtest` and a session leader.
+- 17 failures: the checks that run the program again used `argv[0]`, which the shell passes as the bare name
+  `posixtest` (`ENOENT`). `posixtest` now takes its path from `AT_EXECFN` and makes it absolute.
+- 1 failure: the terminal takeover checks need `posixtest` to lead its session (`TIOCSCTTY`, `EPERM` as on
+  Linux), and the first of them took the shell's terminal away. They now run only in a session leader, as at
+  boot, and say so otherwise.
+- Typed in the shell: 629 checks, 0 failures; at boot: 631, as before. The suite's `shell` test now types
+  `posixtest` and fails on any failure; negative gates in QEMU (17 and 1 failures with each fix set aside).
+- Full suite: 21 of 21 in a single run on the final code (about 1 h 44 min, nothing else running; 41 CPython modules pass, `test_tarfile` 2203 s, `powercut` 1608 s, `shell` 96 s with `posixtest`); the `kernel/`, `tests/` and `tools/` diff was the same before and after.
 
 ## Open points placed — 2026-12-03
 

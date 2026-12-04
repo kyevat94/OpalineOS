@@ -26,6 +26,7 @@ above.
 | E7.9 | EFS3: size limits | done | 2026-12-01 | `39194f5` | [`e7.9-efs3-limits.md`](e7.9-efs3-limits.md) |
 | E7.10 | Sleeping with interrupts off | done | 2026-12-02 | `bad35dd` | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
 | E7.11 | EFS3 journal and errors | done | 2026-12-03 | `3b00153` | [`e7.11-journal.md`](e7.11-journal.md) |
+| `posixtest` in the shell | Test fix: `posixtest` typed in the shell | done | 2026-12-03 | this commit | [`e7-posixtest-shell.md`](e7-posixtest-shell.md) |
 | E7.12 | Sockets | pending | | | |
 | E7.13 | Shell | pending | | | |
 | E7.14 | VFS | pending | | | |
@@ -43,13 +44,13 @@ above.
   missed). **24** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
   7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5 and 7.6), **94** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | **631** |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | **21** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | **21 of 21, single run** |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | **41** |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | **631** at boot, 629 typed in the shell |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | **21** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | **21 of 21, single run** | 21 of 21, single run |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | **41** | **41** |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
@@ -231,6 +232,19 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   unreachable and is pinned only as a rule; the `ENOMEM` of the replay, and version 1 images, by reading.
   `posixtest` is unchanged (631): none of this can be caused from a program.
 - **Full suite:** 21 of 21 in a single run on the final code (about 1 h 45 min, nothing else running; 41 CPython modules pass, `test_tarfile` 2164 s; `powercut` 1719 s).
+
+### `posixtest` typed in the shell (2026-12-03)
+
+- **Problem:** the project owner typed `posixtest` in the shell (VirtualBox) and got 18 failures. Not kernel
+  bugs: the test assumed it ran as at boot. 17 checks run the program again through `argv[0]`, which the shell
+  passes as the bare name `posixtest` (`ENOENT`); 1 check needs `posixtest` to lead its session, and under the
+  shell it does not (`EPERM`, as on Linux), after a check that took the shell's terminal away.
+- **Fix (test only):** the program's own path comes from `AT_EXECFN`, made absolute; the two terminal
+  takeover checks run only in a session leader (at boot) and say so otherwise. Typed in the shell: 629 checks,
+  0 failures; at boot: 631, as before.
+- **Negative gates (QEMU):** the suite's `shell` test now types `posixtest`; without the path fix it fails
+  with 17 failures, without the session-leader guard with 1.
+- **Full suite:** 21 of 21 in a single run on the final code (about 1 h 44 min, nothing else running; 41 CPython modules pass, `test_tarfile` 2203 s, `powercut` 1608 s, `shell` 96 s with `posixtest`); the `kernel/`, `tests/` and `tools/` diff was the same before and after.
 
 ## Pending sub-stages
 

@@ -458,6 +458,23 @@ def shell_test():
         s.wait_for("opaline:/apps$ ", timeout=10, start=len(s.text()) - 200)
         s.screenshot(os.path.join(BUILD, "shell.png"))
 
+        # posixtest typed in the shell, as a user runs it: found in $PATH (argv[0] is only its name),
+        # not a session leader; every check it runs there must pass (about 45 s in QEMU)
+        if not problems:
+            mark = len(s.text())
+            s.type("cd /home\n")
+            s.wait_for("opaline:/home$ ", timeout=10, start=mark)
+            mark = len(s.text())
+            s.type("posixtest\n")
+            if not s.wait_for("posixtest: ", timeout=300, start=mark):
+                problems.append("posixtest typed in the shell did not finish in 300 s")
+            else:
+                s.wait_for("opaline:/home$ ", timeout=20, start=mark)
+                out = s.text()[mark:]
+                fails = [line.strip() for line in out.splitlines() if line.strip().startswith("FAIL ")]
+                if fails or "POSIXTEST_OK posixtest" not in out:
+                    problems.append("posixtest typed in the shell: " + ("; ".join(fails[:5]) or "no POSIXTEST_OK"))
+
         # leaving the main shell turns the computer off (ACPI): QEMU must exit by itself
         s.type("exit\n")
         deadline = time.time() + 20

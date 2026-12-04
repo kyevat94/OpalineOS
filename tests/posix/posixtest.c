@@ -2157,22 +2157,28 @@ static void test_kernel_core(void) {
     }
     CHECK(rounds_ok == 5, "two threads calling execve at once: one program runs");
 
-    /* the terminal of a session whose leader exited is free again */
-    pid = fork();
-    if (pid == 0) _exit(setsid() > 0 && ioctl(0, TIOCSCTTY, 1) == 0 ? 0 : 1);   /* root takes it */
-    waitpid(pid, &status, 0);
-    int taken = exited_with(status, 0);
-    pid = fork();
-    if (pid == 0) {
-        uid_t uid = 30000 + (uid_t)(getpid() % 10000);
-        setsid();
-        setgroups(0, NULL);
-        if (setgid(uid) || setuid(uid)) _exit(200);
-        _exit(ioctl(0, TIOCSCTTY, 0) == 0 ? 0 : 1);
+    /* the terminal of a session whose leader exited is free again. Only when this test leads its
+       session (as at boot): run from the shell, it would take the shell's terminal and could not
+       take it back (TIOCSCTTY needs a session leader) */
+    if (getsid(0) == getpid()) {
+        pid = fork();
+        if (pid == 0) _exit(setsid() > 0 && ioctl(0, TIOCSCTTY, 1) == 0 ? 0 : 1);   /* root takes it */
+        waitpid(pid, &status, 0);
+        int taken = exited_with(status, 0);
+        pid = fork();
+        if (pid == 0) {
+            uid_t uid = 30000 + (uid_t)(getpid() % 10000);
+            setsid();
+            setgroups(0, NULL);
+            if (setgid(uid) || setuid(uid)) _exit(200);
+            _exit(ioctl(0, TIOCSCTTY, 0) == 0 ? 0 : 1);
+        }
+        waitpid(pid, &status, 0);
+        CHECK(taken && exited_with(status, 0), "after a session leader with the terminal exits, another session takes it");
+        CHECK(ioctl(0, TIOCSCTTY, 1) == 0 && tcgetpgrp(0) == getpgrp(), "and this test takes it back");
+    } else {
+        printf("  (not a session leader, as when run from the shell: the 2 terminal takeover checks are not run)\n");
     }
-    waitpid(pid, &status, 0);
-    CHECK(taken && exited_with(status, 0), "after a session leader with the terminal exits, another session takes it");
-    CHECK(ioctl(0, TIOCSCTTY, 1) == 0 && tcgetpgrp(0) == getpgrp(), "and this test takes it back");
 
     /* sigaltstack on the alternate stack: EPERM, and the old stack is not written */
     stack_t s = {.ss_sp = malloc(SIGSTKSZ), .ss_size = SIGSTKSZ, .ss_flags = 0};
@@ -5268,8 +5274,25 @@ static void test_irq_sleep(void) {
     CHECK(decided && ran, "another thread runs during a long getrandom: interrupts stay on");
 }
 
+/* The program's own path, for the checks that run it again. A shell that found it in $PATH passes only
+   its name as argv[0] ("posixtest"); the path the kernel ran is in AT_EXECFN. A relative path is made
+   absolute, since some checks change directory. */
+static const char *find_self(const char *argv0) {
+    const char *p = argv0;
+    const char *execfn = (const char *)getauxval(AT_EXECFN);
+    if (!strchr(p, '/') && execfn && strchr(execfn, '/')) p = execfn;
+    static char abs_path[4096];
+    if (p[0] != '/' && getcwd(abs_path, sizeof abs_path) &&
+        strlen(abs_path) + 1 + strlen(p) < sizeof abs_path) {
+        strcat(abs_path, "/");
+        strcat(abs_path, p);
+        p = abs_path;
+    }
+    return p;
+}
+
 int main(int argc, char **argv) {
-    self_path = argv[0];
+    self_path = find_self(argv[0]);
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
         setvbuf(stdout, NULL, _IONBF, 0);
         return raw_keys();
