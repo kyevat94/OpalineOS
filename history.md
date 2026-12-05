@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-05 | E7.14 | The VFS: a file's offset and `O_APPEND` were not atomic (review 6.4: two threads writing through one open file, or two processes appending through their own opens, overwrote each other); `..` and `getcwd` failed in `/dev/shm` (6.2); a mount point could be renamed (6.3); `O_TRUNC` with `O_RDONLY` did nothing (6.10); a pipe read allocated the whole capacity before it waited (6.11), and pipe and FIFO opens that ran out of memory leaked an end or a count (6.12, M6.1); a directory's permission checks were not one step with its change (6.13); names were composed a pair at a time (6.5); and EFS3 copied the program's memory under its mutex (the open point of E7.10: a panic if the fault read a file of the same file system); now an offset lock per open file and an inode lock per vnode (Linux's `f_pos_lock` and `i_rwsem`, also held by directory changes from their checks on), the whole of NFC from tables made from Python's Unicode 16.0, and EFS3 copies through a kernel buffer with no lock held; `posixtest` 655 checks, 4 new EFS3 self-test steps; full suite owed (one joint run with E7.12 and E7.16) | `188eb72`, `46b9404`, `8afbecf`, `31d7270`, `a4214da`, docs (this commit) | |
 | 2026-12-04 | E7.12 | Sockets: an address length was checked as 32 bits but copied as 64 into a stack buffer (latent overflow, review 5.3); sockets passed over themselves with `SCM_RIGHTS` were never freed (8.1); descriptors in flight were neither counted nor limited (8.2); now the length is an `int` throughout, a collector (Linux's algorithm) frees unreachable sockets in flight at the next release of a socket, and a non-root user with more than `RLIMIT_NOFILE` descriptors in flight gets `ETOOMANYREFS`; `posixtest` 640 checks; full suite owed (one joint run with E7.16 and E7.14; two runs here failed only on host-load time limits) | (this commit) | |
 | 2026-12-03 | Test fix | `posixtest` typed in the shell had 18 failures, all from the test: it ran itself again through `argv[0]` (only `posixtest` under the shell) and took the terminal back without leading its session; fixed in the test (path from `AT_EXECFN`; terminal checks only in a session leader), and the suite's `shell` test now types `posixtest`; no kernel change; full suite green (21 tests, a single run) | `3765ccf` | 2026-12-04 |
 | 2026-12-03 | E7.11 | The EFS3 journal and errors: a commit or a replay that met a disk error still marked its transaction done (review 6.1, 7.10), a failed operation still committed what it had staged (7.2, 7.3, 7.11), a cut zeroed its last block on the disk before its transaction (7.5), and a block freed in a transaction could be freed at once when memory ran short (7.6); block numbers from the disk were used unchecked (a crafted image could overwrite the inode bitmap or panic the kernel), and creating a file answered `ENOSPC` after a read error; now a failed operation changes nothing, a commit error keeps the transaction for the next mount and makes the file system refuse changes until then, a replay error fails the mount, and bad block numbers give `EIO`; `posixtest` 631 (unchanged), new EFS3 self-tests; full suite 21 of 21 in a single run | `3b00153` | 2026-12-03 |
@@ -430,6 +431,33 @@ with `SCM_RIGHTS`, so this path had to be solid first.
   the one for reachable sockets first passed (its check had nothing in the queue it would wrongly free) and the
   check was made stronger.
 - Full suite: owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together. Two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
+
+## E7.14 — the VFS — 2026-12-05
+
+Report: [`reports/e7.14-vfs.md`](reports/e7.14-vfs.md). Findings 6.4 (the ninth of the review's verified
+priorities), 6.2, 6.3, 6.5, 6.10, 6.11, 6.12, 6.13 and M6.1, and the open point of E7.10 that the project owner
+placed here. Done in its own worktree (branch `e7.14-vfs`, from E7.12's `a1dafba`), in parallel with E7.16; not
+merged into `main` yet.
+
+- **Offsets and appends** (6.4): `struct file` has an offset lock (`read`, `write`, `lseek` and `preadv2`/`pwritev2`
+  at -1 of a regular file hold it) and `struct vnode` an inode lock, held by a write of a regular file from the look
+  at the size for `O_APPEND` to the end, as Linux's `f_pos_lock` and `i_rwsem`.
+- **Directory changes** (6.13): the inode lock of the directory is held from the permission, sticky-bit and busy
+  checks to the change (create, `mkdir`, `mknod`, `bind`, `unlink`, `rmdir`, `symlink`, `link`, `rename` with both
+  directories in address order), and `chmod`/`chown` hold the lock of what they change.
+- **Smaller ones**: `..` of `/dev/shm` is `/dev` (6.2); renaming a mount point or the root is `EBUSY` (6.3); `O_TRUNC`
+  truncates with `O_RDONLY` (6.10); a pipe read allocates what is there, after waiting (6.11); a pipe or FIFO open
+  with no memory leaves nothing behind (6.12, M6.1).
+- **NFC** (6.5): the whole of UAX #15 (decomposition, canonical order, composition with blocking, Hangul);
+  `tools/gen_nfc.py` makes the tables (all of Unicode 16.0, as Python's, which `tools/efs3.py` uses) and 408 test
+  names for the EFS3 self-test.
+- **EFS3's copies** (E7.10's open point): reads and writes go through a kernel buffer of up to 256 KiB, one locked
+  step per piece, and the copy to or from the program happens with no lock held.
+- 15 new checks in `posixtest` (655) and 4 new steps in the EFS3 self-test. Nine negative gates in QEMU, one per
+  fix (the `O_APPEND` and sticky-bit races with a temporary yield at the racy point, as E7.10's); two of the checks
+  were made stronger when their gates first passed. `qemu/boot`, `vbox/boot` (402 s), `shell`, `persistence` and
+  `python` pass on the final code.
+- Full suite: owed, in one run on `main` with E7.12, E7.16 and E7.14 together, as the project owner decided.
 
 ## E7.11 — the EFS3 journal and errors — 2026-12-03
 

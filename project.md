@@ -1237,6 +1237,23 @@ próprio commit.
   antes de um envio acima do limite. Isso importa para a E8: o compositor provavelmente vai passar os buffers
   das janelas por sockets unix com `SCM_RIGHTS`. Testes: `test_socket_refs` do `posixtest`, **640**
   verificações (638 digitado no shell). Relatório: [`reports/e7.12-sockets.md`](reports/e7.12-sockets.md).
+- **E7.14 — VFS**: o deslocamento de um arquivo e o `O_APPEND` não eram atômicos (achado 6.4, a nona
+  prioridade da revisão): duas threads escrevendo pelo mesmo arquivo aberto sobrescreviam os registros uma da
+  outra, e dois processos com `O_APPEND` em aberturas separadas também. Agora há duas travas, como no Linux: a
+  do deslocamento, por arquivo aberto (`f_pos_lock`: `read`, `write`, `lseek`, `preadv2`/`pwritev2` em -1), e a
+  do inode (`i_rwsem`), que a escrita segura do tamanho lido para o `O_APPEND` até o fim. A trava do inode também
+  é a do diretório: criar, apagar, renomear e ligar seguram a trava do diretório desde as verificações de
+  permissão, do sticky bit e de ponto de montagem até a mudança, e `chmod`/`chown` seguram a do que mudam (6.13).
+  O `..` de `/dev/shm` e o `getcwd` lá dentro funcionam (6.2); renomear um ponto de montagem (`/dev`) dá `EBUSY`
+  (6.3); `O_TRUNC` com `O_RDONLY` trunca, como no Linux (6.10); a leitura de um pipe só aloca o que há para
+  levar, depois de esperar (6.11); um pipe ou FIFO aberto sem memória não deixa ponta, arquivo nem contador
+  para trás (6.12, M6.1). Os nomes passam pela NFC inteira do UAX #15 (decomposição, ordem canônica das
+  marcas, composição com bloqueio, Hangul), com tabelas geradas pelo `tools/gen_nfc.py` a partir do Unicode
+  16.0 do Python, o mesmo do `tools/efs3.py` (6.5). E o EFS3 não copia mais a memória do programa com o seu
+  mutex: os dados passam por um buffer do kernel, e a cópia acontece sem trava (o ponto aberto da E7.10: uma
+  falta ali que lesse outro arquivo do mesmo sistema de arquivos pegava o mutex de novo e dava pânico). Testes:
+  `test_vfs_e714` do `posixtest`, **655** verificações, e quatro passos novos no self-test do EFS3.
+  Relatório: [`reports/e7.14-vfs.md`](reports/e7.14-vfs.md).
 
 ### 10.2 Geral
 

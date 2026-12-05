@@ -176,7 +176,7 @@ reasons, 256 descriptors, larger budgets), and `test_tarfile` also found `PATH_M
 
 Known and not fixed in the page-cache work (all older than it): `read()` overlays the cache without
 its lock; `O_APPEND` is not atomic; a user fault in the direct write path while holding the file
-system's lock could deadlock; the fallback when the cache cannot give a page has no test. Next speed
+system's lock could deadlock (these two fixed in E7.14: [`e7.14-vfs.md`](e7.14-vfs.md)); the fallback when the cache cannot give a page has no test. Next speed
 target: each `execve` reads and copies all 782 KB of `ld-musl` (`kernel/proc/elf.c`).
 
 ## Recorded for later
