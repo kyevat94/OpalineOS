@@ -13,7 +13,9 @@
  *   8. (E7.11) an operation that fails after changing metadata changes nothing, and EIO wins over ENOSPC;
  *   9. (E7.11) a cut truncation keeps the old bytes; a deletion that cannot defer its frees fails;
  *  10. (E7.11) block numbers outside the data area are never read, written or freed, nor a block left unzeroed;
- *  11. no memory is lost.
+ *  11. (E7.14) names normalize to NFC as Python does; a pipe or FIFO open that runs out of memory leaves
+ *      nothing behind; a pipe reader that waits holds no buffer;
+ *  12. no memory is lost.
  * The images are made here, independently of efs3.c's structures (the format is in tools/efs3.py).
  */
 #include <opaline/block.h>
@@ -21,6 +23,7 @@
 #include <opaline/errno.h>
 #include <opaline/mm.h>
 #include <opaline/panic.h>
+#include <opaline/sched.h>
 #include <opaline/string.h>
 #include <opaline/vfs.h>
 
@@ -873,6 +876,90 @@ static bool test_unzeroed_block(void) {
     return true;
 }
 
+/* ---- E7.14: names, pipes and FIFOs ---------------------------------------------------- */
+
+static bool test_names(void) {
+    u32 wrong = vfs_nfc_selftest();
+    if (wrong) FAIL("%u names normalize to something else than Python's NFC", wrong);
+    return true;
+}
+
+/* 6.12: a pipe whose first or second end cannot be made gives neither, and leaves no file, pipe or buffer */
+static bool test_pipe_ends(void) {
+    for (u32 n = 1; n <= 2; n++) {
+        struct heap_stats h0, h1;
+        heap_get_stats(&h0);
+        u64 files = file_count();
+        struct file *r = (struct file *)1, *w = (struct file *)1;
+        vfs_test_fail_file_new = n;
+        int e = pipe_create(&r, &w);
+        vfs_test_fail_file_new = 0;
+        heap_get_stats(&h1);
+        if (e != -ENOMEM || r || w || file_count() != files || h1.live_allocations != h0.live_allocations)
+            FAIL("pipe with its %s end out of memory: returned %d, %s, %ld files and %ld allocations left",
+                 n == 1 ? "read" : "write", e, r || w ? "an end returned" : "no end returned",
+                 (i64)(file_count() - files), (i64)(h1.live_allocations - h0.live_allocations));
+    }
+    return true;
+}
+
+/* M6.1: a FIFO open that runs out of memory counts as no open: the reader still sees the end of the file */
+static bool test_fifo_open(void) {
+    struct vnode *root, *node;
+    struct file *rd = NULL, *wr = (struct file *)1;
+    make_image(128, 16);
+    if (mount(&root) < 0 || root->ops->create(root, "fifo", 4, VN_FIFO, &attr, &node) < 0) FAIL("no FIFO");
+    vnode_ref(node);
+    int e = fifo_open(node, O_RDONLY | O_NONBLOCK, &rd);
+    vnode_ref(node);
+    vfs_test_fail_file_new = 1;
+    int e2 = e < 0 ? e : fifo_open(node, O_WRONLY | O_NONBLOCK, &wr);
+    vfs_test_fail_file_new = 0;
+    char c;
+    i64 got = e < 0 ? e : file_read(rd, &c, 1);
+    if (e == 0) file_put(rd);
+    vnode_put(node);
+    efs3_unmount(root);
+    if (e < 0 || e2 != -ENOMEM || wr) FAIL("FIFO opens: %d, then %d with no memory", e, e2);
+    if (got != 0)
+        FAIL("a FIFO writer whose open ran out of memory still counts: the read gave %ld, not the end of the file", got);
+    return true;
+}
+
+/* 6.11: a reader waiting on an empty pipe of 1 MiB holds no buffer of that size; it gets the byte that comes */
+static struct file *wait_end;
+static i64 wait_got;
+static char wait_byte[2];
+
+static void pipe_reader(void *arg) {
+    (void)arg;
+    wait_got = file_read(wait_end, wait_byte, 1 << 20);   /* one byte comes: the rest of the buffer is never touched */
+}
+
+static bool test_pipe_wait(void) {
+    struct file *r, *w;
+    if (pipe_create(&r, &w) < 0) FAIL("no pipe");
+    if (pipe_size(r->vn, true, 1 << 20) != 1 << 20) FAIL("no pipe of 1 MiB");
+    struct heap_stats h0, h1;
+    heap_get_stats(&h0);
+    wait_end = r;
+    wait_got = -1;
+    struct thread *t = thread_create("pipewait", pipe_reader, NULL);
+    if (!t) FAIL("no thread");
+    for (int i = 0; i < 100 && t->state != THREAD_BLOCKED; i++) thread_yield();
+    bool blocked = t->state == THREAD_BLOCKED;
+    heap_get_stats(&h1);
+    i64 held = (i64)h1.bytes_in_use - (i64)h0.bytes_in_use;
+    i64 wrote = file_write(w, "x", 1);
+    thread_join(t);
+    file_put(r);
+    file_put(w);
+    if (!blocked) FAIL("the pipe reader never waited");
+    if (held >= 512 * 1024) FAIL("a reader waiting on an empty pipe holds %ld KiB", held / 1024);
+    if (wrote != 1 || wait_got != 1 || wait_byte[0] != 'x') FAIL("the waiting reader got %ld bytes", wait_got);
+    return true;
+}
+
 bool efs3_selftest(void) {
     struct pmm_stats before, after;
     struct heap_stats heap_before, heap_after;
@@ -881,7 +968,8 @@ bool efs3_selftest(void) {
     heap_get_stats(&heap_before);
     if (!test_good_images() || !test_superblocks() || !test_journal() || !test_directory_records() || !test_sizes() ||
         !test_write_errors() || !test_commit_errors() || !test_replay_errors() || !test_failed_operations() ||
-        !test_truncate_tail() || !test_deferred_frees() || !test_block_numbers() || !test_unzeroed_block())
+        !test_truncate_tail() || !test_deferred_frees() || !test_block_numbers() || !test_unzeroed_block() ||
+        !test_names() || !test_pipe_ends() || !test_fifo_open() || !test_pipe_wait())
         return false;
     erase();
     pmm_get_stats(&after);
@@ -893,6 +981,7 @@ bool efs3_selftest(void) {
              (i64)heap_after.live_allocations - (i64)heap_before.live_allocations);
     console_set_color(COLOR_TEXT);
     kprintf("EFS3 self-test passed: size limits, bad superblocks, journals and directories, disk errors, failed commits "
-            "and operations, bad block numbers, no memory lost\n");
+            "and operations, bad block numbers, NFC names, pipe and FIFO opens with no memory, a waiting pipe reader, "
+            "no memory lost\n");
     return true;
 }

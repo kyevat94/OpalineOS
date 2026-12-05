@@ -18,6 +18,7 @@
 #ifndef OPALINE_VFS_H
 #define OPALINE_VFS_H
 
+#include <opaline/sched.h>
 #include <opaline/types.h>
 
 #define NAME_MAX  255
@@ -139,6 +140,10 @@ struct vnode {
     struct vnode *cache_next;   /* used by the file system's vnode cache */
     struct memobj *memobj;      /* page cache while the file is mapped (opaline/uvm.h) */
     struct vnode *fifo;         /* a VN_FIFO while open: the pipe vnode its openers share (pipe.c) */
+    /* The inode lock (E7.14, Linux's i_rwsem): held by a write to a regular file (so an O_APPEND write
+       finds the end and writes there in one step), by a change of a directory's entries from its
+       permission checks to the change itself, and by a change of attributes. */
+    struct mutex lock;
 };
 
 /* An open file (shared by dup'ed descriptors). */
@@ -147,13 +152,20 @@ struct file {
     u64 offset;
     u32 flags;
     int refs;
+    struct mutex pos_lock;      /* a regular file's offset: read, used and moved in one step (E7.14) */
 };
+
+/* The offset lock of a regular file (Linux's f_pos_lock); other files have no offset to keep. */
+void file_pos_lock(struct file *f);
+void file_pos_unlock(struct file *f);
 
 void vnode_ref(struct vnode *v);
 void vnode_put(struct vnode *v);
 
 /* Validates a name component and composes it to NFC into `out` (NAME_MAX + 1 bytes). Returns its length or -errno. */
 int vfs_normalize_name(const char *name, u32 len, char *out);
+/* Self-test: how many of the generated names (kernel/lib/nfc_table.h) normalize wrong; 0 is right. */
+u32 vfs_nfc_selftest(void);
 
 void vfs_init(void);
 int vfs_mount_root(struct vnode *root);
@@ -173,6 +185,8 @@ struct file *file_new(struct vnode *v, u32 flags);   /* takes over the reference
 void file_ref(struct file *f);
 void file_put(struct file *f);
 u64 file_count(void);   /* open files not yet freed (for the self-tests) */
+/* Self-tests only (E7.14): if n > 0, the n-th file_new from now fails as if out of memory. */
+extern u32 vfs_test_fail_file_new;
 /* poll() support: a counter that every readiness change bumps, and the queue poll() sleeps on. */
 void vfs_poll_notify(void);
 u64 vfs_poll_generation(void);

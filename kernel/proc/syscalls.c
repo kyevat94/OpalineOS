@@ -278,26 +278,31 @@ static i64 sys_prwv(u64 fd, u64 iov_addr, u64 count, i64 off, u64 flags, bool wr
     if (f->vn->type != VN_FILE) return -ESPIPE;
     if (count > 1024) return -EINVAL;
     if (!user_ok(iov_addr, count * sizeof(struct iovec), false)) return -EFAULT;
+    /* as file_read and file_write (6.4): the file offset under its lock, a write under the inode lock */
+    if (off == -1) file_pos_lock(f);
+    if (write) mutex_lock(&f->vn->lock);
     u64 pos = off == -1 ? f->offset : (u64)off;
+    i64 total = 0, err = 0;
     if (write && ((f->flags & O_APPEND) || (flags & RWF_APPEND)) && !(flags & RWF_NOAPPEND)) {
         struct vnode_stat st;
-        int e = f->vn->ops->stat(f->vn, &st);
-        if (e < 0) return e;
+        err = f->vn->ops->stat(f->vn, &st);
         pos = st.size;
     }
     const struct iovec *iov = (const struct iovec *)iov_addr;
-    i64 total = 0;
-    for (u64 i = 0; i < count; i++) {
+    for (u64 i = 0; i < count && !err; i++) {
         if (!iov[i].len) continue;
         i64 r = do_pread(f, iov[i].base, iov[i].len, (i64)(pos + (u64)total), write);
         if (r < 0) {
-            if (!total) return r;
+            if (!total) err = r;
             break;
         }
         total += r;
         if ((u64)r < iov[i].len) break;
     }
-    if (off == -1) f->offset = pos + (u64)total;
+    if (off == -1 && !err) f->offset = pos + (u64)total;
+    if (write) mutex_unlock(&f->vn->lock);
+    if (off == -1) file_pos_unlock(f);
+    if (err) return err;
     if (write && total > 0 && (flags & (RWF_DSYNC | RWF_SYNC))) do_fsync(f);
     return total;
 }
@@ -528,18 +533,19 @@ static i64 sys_lseek(u64 fd, i64 offset, u64 whence) {
         return 0;
     }
     if (f->vn->type != VN_FILE && f->vn->type != VN_DIR) return -ESPIPE;
-    i64 base;
-    if (whence == 0) base = 0;
-    else if (whence == 1) base = (i64)f->offset;
+    if (whence > 2) return -EINVAL;
+    file_pos_lock(f);   /* SEEK_CUR between two reads of another thread moves from where they left it (6.4) */
+    i64 base = 0, r = 0;
+    if (whence == 1) base = (i64)f->offset;
     else if (whence == 2) {
         struct vnode_stat s;
-        int r = f->vn->ops->stat(f->vn, &s);
-        if (r < 0) return r;
+        r = f->vn->ops->stat(f->vn, &s);
         base = (i64)s.size;
-    } else return -EINVAL;
-    if (base + offset < 0) return -EINVAL;
-    f->offset = (u64)(base + offset);
-    return (i64)f->offset;
+    }
+    if (r == 0 && base + offset < 0) r = -EINVAL;
+    if (r == 0) r = (i64)(f->offset = (u64)(base + offset));
+    file_pos_unlock(f);
+    return r;
 }
 
 static i64 sys_ioctl(u64 fd, u64 request, u64 arg) {

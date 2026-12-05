@@ -37,25 +37,36 @@ struct pipe {
  */
 static i64 ring_read(struct pipe *p, void *out, u64 n) {
     if (n == 0) return 0;
-    u64 bsize = MIN(n, (u64)p->cap);   /* the capacity may change meanwhile: no more than bsize is taken */
-    u8 *bounce = kmalloc(bsize);
-    if (!bounce) return -ENOMEM;
-    u64 f = irq_save();
-    i64 err = 0;
-    while (p->len == 0 && p->writers > 0 && !err) {
-        if (thread_current()->io_nonblock) err = -EAGAIN;
-        else if (waitqueue_wait_intr(&p->wait) < 0) err = -EINTR;   /* a signal arrived */
-    }
-    if (err) {
+    /* The bounce buffer is the size of what is there to take, allocated once data came (6.11): not the whole
+       capacity, and nothing held while the reader waits. Another reader may take the data meanwhile: then
+       this one waits again. */
+    u8 *bounce = NULL;
+    u64 bsize = 0, got;
+    for (;;) {
+        u64 f = irq_save();
+        i64 err = 0;
+        while (p->len == 0 && p->writers > 0 && !err) {
+            if (thread_current()->io_nonblock) err = -EAGAIN;
+            else if (waitqueue_wait_intr(&p->wait) < 0) err = -EINTR;   /* a signal arrived */
+        }
+        if (err || (p->len && bsize) || !p->len) {   /* an error, data and a buffer, or the end of the file */
+            got = err ? 0 : MIN(bsize, (u64)p->len);
+            for (u64 i = 0; i < got; i++) bounce[i] = p->buf[(p->head + i) % p->cap];
+            p->head = (u32)((p->head + got) % p->cap);
+            p->len -= (u32)got;
+            irq_restore(f);
+            if (err) {
+                kfree(bounce);
+                return err;
+            }
+            break;
+        }
+        u64 want = MIN(n, (u64)p->len);   /* data, no buffer yet */
         irq_restore(f);
-        kfree(bounce);
-        return err;
+        bounce = kmalloc(want);
+        if (!bounce) return -ENOMEM;
+        bsize = want;
     }
-    u64 got = MIN(bsize, (u64)p->len);
-    for (u64 i = 0; i < got; i++) bounce[i] = p->buf[(p->head + i) % p->cap];
-    p->head = (u32)((p->head + got) % p->cap);
-    p->len -= (u32)got;
-    irq_restore(f);
     memcpy(out, bounce, got);
     kfree(bounce);
     if (got) {
@@ -186,7 +197,12 @@ int pipe_create(struct file **read_end, struct file **write_end) {
     v->priv = p;
     *read_end = file_new(v, O_RDONLY);
     *write_end = file_new(v, O_WRONLY);
-    if (!*read_end || !*write_end) return -ENOMEM;
+    if (!*read_end || !*write_end) {   /* both or neither (6.12): the end that was made goes, and the pipe with it */
+        file_put(*read_end);
+        file_put(*write_end);
+        *read_end = *write_end = NULL;
+        return -ENOMEM;
+    }
     return 0;
 }
 
@@ -326,7 +342,12 @@ int fifo_open(struct vnode *node, u32 flags, struct file **out) {
         vnode_put(v);
         return err;
     }
+    /* No memory for the open file (M6.1): this open is undone, its counts too, or the other side would wait
+       for ever for an end of file or an EPIPE. The extra reference keeps the pipe while that is done. */
+    vnode_ref(v);
     *out = file_new(v, flags);
+    if (!*out) fifo_close(v, flags);
+    vnode_put(v);
     return *out ? 0 : -ENOMEM;
 }
 

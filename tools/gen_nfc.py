@@ -1,45 +1,150 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 The OpalineOS authors
-"""Generates kernel/lib/nfc_table.h: pairs (base letter, combining mark) -> precomposed character.
+"""Generates kernel/lib/nfc_table.h: the Unicode data the kernel needs to store file names in NFC.
 
-The kernel uses it to store file names in NFC (e.g. "a" + U+0303 -> "ã"). It covers the Latin,
-Greek and Cyrillic letters the console font has, which is what file names typed on OpalineOS
-can contain today. Full Unicode normalization comes with the text stack (stage E12).
+The kernel normalizes every name to NFC (Unicode's canonical composition, as tools/efs3.py does with
+Python's unicodedata.normalize("NFC", ...)), so "ação" typed with combining accents and "ação" typed
+precomposed are the same file. Since E7.14 it is the whole algorithm of UAX #15, not pairs of adjacent
+code points: canonical decomposition, canonical ordering of combining marks, then canonical composition
+(with blocked marks, composition exclusions and Hangul syllables). The tables:
+
+    nfc_ccc       ranges of code points with their canonical combining class (other code points: 0)
+    nfc_decomp    each code point with a canonical decomposition (Hangul syllables aside, which are
+                  decomposed by rule): its full decomposition, in nfc_pool
+    nfc_pairs     (first, second) -> primary composite, every pair NFC composes
+    nfc_tests     names and their NFC, from Python, for the kernel's self-test
 
     python tools/gen_nfc.py
 """
 import os
+import random
 import unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "kernel", "lib", "nfc_table.h")
 
-BASES = list(range(0x41, 0x5B)) + list(range(0x61, 0x7B)) + list(range(0xC0, 0x250)) + \
-        list(range(0x370, 0x400)) + list(range(0x400, 0x530)) + list(range(0x1E00, 0x1F00))
-MARKS = range(0x300, 0x370)
+S_BASE, S_COUNT = 0xAC00, 11172
+
+
+def code_points():
+    return (cp for cp in range(0x110000) if not 0xD800 <= cp <= 0xDFFF)
+
+
+def ccc_ranges():
+    ranges = []
+    for cp in code_points():
+        k = unicodedata.combining(chr(cp))
+        if not k:
+            continue
+        if ranges and ranges[-1][1] == cp - 1 and ranges[-1][2] == k:
+            ranges[-1][1] = cp
+        else:
+            ranges.append([cp, cp, k])
+    return ranges
+
+
+def decompositions():
+    out = []
+    for cp in code_points():
+        if S_BASE <= cp < S_BASE + S_COUNT:
+            continue
+        d = unicodedata.normalize("NFD", chr(cp))
+        if d != chr(cp):
+            out.append((cp, [ord(c) for c in d]))
+    return out
+
+
+def pairs():
+    out = []
+    for cp in code_points():
+        d = unicodedata.decomposition(chr(cp))
+        if not d or d.startswith("<"):
+            continue
+        parts = [int(x, 16) for x in d.split()]
+        # a primary composite: NFC makes it again from its two parts (not excluded, not a singleton)
+        if len(parts) == 2 and unicodedata.normalize("NFC", chr(parts[0]) + chr(parts[1])) == chr(cp):
+            out.append((parts[0], parts[1], cp))
+    return sorted(out)
+
+
+def tests():
+    """Names whose NFC tells a pair-at-a-time composition from the real one, then random mixes of
+    letters, precomposed letters, combining marks of every class, Hangul and singletons."""
+    fixed = [
+        "ạ́", "ạ́", "ạ́", "ạ́",   # two marks, either order
+        "가", "각", "각",              # Hangul L+V, L+V+T, LV+T
+        "Å", "Ω", "Å",                                     # singletons
+        "क़", "क़",                                          # an exclusion stays apart
+        "ế", "ợ̃", "́a", "à֮́̕",
+        "á́", "آٔ", "ǖ", "Ǖ̱",
+        "ä́b̧̆", "ᾌ", "ᾄ",
+        "ೀ", "ෝ", "ဦ", "ゔ", "パ",
+        "x̖̖̀̀̀", "ação", "ãção",
+    ]
+    letters = [0x41, 0x61, 0x65, 0x6F, 0x75, 0xC5, 0xE1, 0x1EA1, 0x1F00, 0x391, 0x3B1, 0x418, 0x627, 0x915, 0x1100,
+               0x1161, 0x11A8, 0xAC00, 0xAC01, 0x212B, 0x2126, 0x3046, 0x30CF, 0x0958, 0x0DD9, 0x1025, 0x0CBF]
+    marks = [0x300, 0x301, 0x302, 0x303, 0x308, 0x30A, 0x313, 0x315, 0x316, 0x31B, 0x323, 0x327, 0x331, 0x345,
+             0x5AE, 0x653, 0x654, 0x93C, 0x3099, 0x309A, 0x0DCF, 0x0DCA, 0x102E, 0x0CD5, 0x1DCE]
+    rnd = random.Random(714)
+    found = []
+    for _ in range(400):
+        s = "".join(chr(rnd.choice(letters if rnd.random() < 0.4 else marks)) for _ in range(rnd.randint(1, 9)))
+        found.append(s)
+    cases = fixed + found
+    out, seen = [], set()
+    for s in cases:
+        n = unicodedata.normalize("NFC", s)
+        if s in seen or len(s.encode()) > 255:
+            continue
+        seen.add(s)
+        out.append((s.encode(), n.encode()))
+    return out
+
+
+def c_string(b):
+    return '"' + "".join(f"\\x{c:02x}" for c in b) + '"'
 
 
 def main():
-    pairs = []
-    for base in BASES:
-        for mark in MARKS:
-            s = unicodedata.normalize("NFC", chr(base) + chr(mark))
-            if len(s) == 1 and ord(s) != base:
-                pairs.append((base, mark, ord(s)))
-    pairs.sort()
+    ccc = ccc_ranges()
+    dec = decompositions()
+    prs = pairs()
+    tst = tests()
+    pool, entries = [], []
+    for cp, d in dec:
+        entries.append((cp, len(pool), len(d)))
+        pool.extend(d)
     lines = [
         "/* SPDX-License-Identifier: GPL-3.0-or-later",
         " * Copyright (C) 2026 The OpalineOS authors */",
         "/* Generated by tools/gen_nfc.py from Python's Unicode " + unicodedata.unidata_version + " data. Do not edit. */",
-        "/* { base, combining mark, precomposed }, sorted by base then mark */",
-        "static const struct { u32 base, mark, composed; } nfc_pairs[] = {",
+        "",
+        "/* canonical combining classes: { first, last, class }, sorted; code points outside are class 0 */",
+        "static const struct { u32 first, last; u8 ccc; } nfc_ccc[] = {",
     ]
-    for b, m, c in pairs:
-        lines.append(f"    {{0x{b:04X}, 0x{m:04X}, 0x{c:04X}}},")
+    lines += [f"    {{0x{a:04X}, 0x{b:04X}, {k}}}," for a, b, k in ccc]
+    lines += ["};", "",
+              "/* full canonical decompositions (Hangul syllables are decomposed by rule): { code point, start in",
+              "   nfc_pool, length }, sorted */",
+              "static const struct { u32 cp; u16 start; u8 len; } nfc_decomp[] = {"]
+    lines += [f"    {{0x{cp:04X}, {st}, {n}}}," for cp, st, n in entries]
+    lines += ["};", "", "static const u32 nfc_pool[] = {"]
+    for i in range(0, len(pool), 8):
+        lines.append("    " + " ".join(f"0x{c:04X}," for c in pool[i:i + 8]))
+    lines += ["};", "",
+              "/* primary composites: { first, second, composed }, sorted by first then second */",
+              "static const struct { u32 base, mark, composed; } nfc_pairs[] = {"]
+    lines += [f"    {{0x{a:04X}, 0x{b:04X}, 0x{c:04X}}}," for a, b, c in prs]
+    lines += ["};", "",
+              "/* self-test: { a name in UTF-8, its NFC from Python } */",
+              "static const struct { const char *in, *nfc; } nfc_tests[] = {"]
+    lines += [f"    {{{c_string(a)}, {c_string(b)}}}," for a, b in tst]
     lines.append("};")
     with open(OUT, "w", newline="\n", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"OK: {OUT}: {len(pairs)} pairs")
+    print(f"OK: {OUT}: {len(ccc)} class ranges, {len(entries)} decompositions ({len(pool)} code points), "
+          f"{len(prs)} pairs, {len(tst)} tests")
+    assert len(pool) < 65536 and max(n for _, _, n in entries) < 256
 
 
 if __name__ == "__main__":

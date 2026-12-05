@@ -28,7 +28,54 @@ void vnode_put(struct vnode *v) {
 
 #include "../lib/nfc_table.h"
 
+/*
+ * NFC (UAX #15), as tools/efs3.py stores names (6.5): every code point is decomposed (full canonical
+ * decomposition; Hangul syllables by rule), the combining marks of each run are put in the canonical order
+ * (stable, by combining class), then each mark composes with the last starter unless a mark of the same or
+ * a higher class, or a starter, came between (it is blocked). So the same name typed with its marks in any
+ * order, or with a precomposed letter and the rest as marks, is the same file.
+ */
+#define H_SBASE 0xAC00
+#define H_LBASE 0x1100
+#define H_VBASE 0x1161
+#define H_TBASE 0x11A7
+#define H_LCOUNT 19
+#define H_VCOUNT 21
+#define H_TCOUNT 28
+#define H_NCOUNT (H_VCOUNT * H_TCOUNT)
+#define H_SCOUNT (H_LCOUNT * H_NCOUNT)
+
+static u8 ccc_of(u32 cp) {
+    u32 lo = 0, hi = ARRAY_SIZE(nfc_ccc);
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        if (cp < nfc_ccc[mid].first) hi = mid;
+        else if (cp > nfc_ccc[mid].last) lo = mid + 1;
+        else return nfc_ccc[mid].ccc;
+    }
+    return 0;
+}
+
+static const u32 *decomp_of(u32 cp, u32 *n) {
+    u32 lo = 0, hi = ARRAY_SIZE(nfc_decomp);
+    while (lo < hi) {
+        u32 mid = (lo + hi) / 2;
+        if (cp < nfc_decomp[mid].cp) hi = mid;
+        else if (cp > nfc_decomp[mid].cp) lo = mid + 1;
+        else {
+            *n = nfc_decomp[mid].len;
+            return nfc_pool + nfc_decomp[mid].start;
+        }
+    }
+    return NULL;
+}
+
 static u32 compose(u32 base, u32 mark) {
+    if (base >= H_LBASE && base < H_LBASE + H_LCOUNT && mark >= H_VBASE && mark < H_VBASE + H_VCOUNT)
+        return H_SBASE + ((base - H_LBASE) * H_VCOUNT + (mark - H_VBASE)) * H_TCOUNT;   /* L + V */
+    if (base >= H_SBASE && base < H_SBASE + H_SCOUNT && (base - H_SBASE) % H_TCOUNT == 0 && mark > H_TBASE &&
+        mark < H_TBASE + H_TCOUNT)
+        return base + (mark - H_TBASE);   /* LV + T */
     u32 lo = 0, hi = ARRAY_SIZE(nfc_pairs);
     while (lo < hi) {
         u32 mid = (lo + hi) / 2;
@@ -62,10 +109,14 @@ static u32 utf8_encode(u32 cp, char *out) {
     return 4;
 }
 
+/* A name of NAME_MAX bytes decomposes to at most 1.5 code points a byte (U+01D5: 2 bytes, 3 code points) */
+#define DECOMP_MAX (NAME_MAX * 3 / 2 + 1)
+
 int vfs_normalize_name(const char *name, u32 len, char *out) {
     if (len == 0) return -ENOENT;
-    u32 cps[NAME_MAX + 1], n = 0;
-    for (u32 i = 0; i < len;) {
+    u32 cps[DECOMP_MAX], n = 0;
+    u8 cc[DECOMP_MAX];
+    for (u32 i = 0; i < len;) {   /* decode and decompose */
         u8 c = (u8)name[i];
         u32 cp, need;
         if (c < 0x80) cp = c, need = 0;
@@ -75,21 +126,57 @@ int vfs_normalize_name(const char *name, u32 len, char *out) {
         else return -EINVAL;
         if (i + need >= len + (need == 0)) return -EINVAL;
         for (u32 k = 1; k <= need; k++) {
-            u8 cc = (u8)name[i + k];
-            if ((cc & 0xC0) != 0x80) return -EINVAL;
-            cp = cp << 6 | (cc & 0x3F);
+            u8 cc8 = (u8)name[i + k];
+            if ((cc8 & 0xC0) != 0x80) return -EINVAL;
+            cp = cp << 6 | (cc8 & 0x3F);
         }
         static const u32 min_for[] = {0, 0x80, 0x800, 0x10000};
         if (cp < min_for[need] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return -EINVAL;   /* overlong/invalid */
         if (cp == 0 || cp == '/') return -EINVAL;
         i += need + 1;
-        u32 composed = n ? compose(cps[n - 1], cp) : 0;
-        if (composed) cps[n - 1] = composed;
-        else if (n < NAME_MAX) cps[n++] = cp;
-        else return -ENAMETOOLONG;
+        u32 parts[3], k = 1;
+        const u32 *d = parts;
+        parts[0] = cp;
+        if (cp >= H_SBASE && cp < H_SBASE + H_SCOUNT) {
+            u32 s = cp - H_SBASE;
+            parts[0] = H_LBASE + s / H_NCOUNT;
+            parts[1] = H_VBASE + s % H_NCOUNT / H_TCOUNT;
+            parts[2] = H_TBASE + s % H_TCOUNT;
+            k = parts[2] == H_TBASE ? 2 : 3;
+        } else {
+            const u32 *t = decomp_of(cp, &k);
+            if (t) d = t;
+            else k = 1;
+        }
+        for (u32 j = 0; j < k; j++) {
+            if (n == DECOMP_MAX) return -ENAMETOOLONG;
+            cps[n] = d[j];
+            cc[n++] = ccc_of(d[j]);
+        }
+    }
+    for (u32 i = 1; i < n; i++)   /* canonical order: marks sorted by class, stable, never across a starter */
+        for (u32 j = i; j > 0 && cc[j] && cc[j - 1] > cc[j]; j--) {
+            u32 t = cps[j];
+            cps[j] = cps[j - 1];
+            cps[j - 1] = t;
+            u8 tc = cc[j];
+            cc[j] = cc[j - 1];
+            cc[j - 1] = tc;
+        }
+    /* composition: 256 as the last class means no starter yet (nothing composes) */
+    u32 starter = 0, kept = 1, last = cc[0] ? 256 : 0;
+    for (u32 i = 1; i < n; i++) {
+        u32 c = cps[i], composed = compose(cps[starter], c);
+        if (composed && (last < cc[i] || last == 0)) {   /* not blocked: last == 0 means right after the starter */
+            cps[starter] = composed;
+            continue;
+        }
+        if (cc[i] == 0) starter = kept;
+        last = cc[i];
+        cps[kept++] = c;
     }
     u32 bytes = 0;
-    for (u32 i = 0; i < n; i++) {
+    for (u32 i = 0; i < kept; i++) {
         char tmp[4];
         u32 k = utf8_encode(cps[i], tmp);
         if (bytes + k > NAME_MAX) return -ENAMETOOLONG;
@@ -98,6 +185,17 @@ int vfs_normalize_name(const char *name, u32 len, char *out) {
     }
     out[bytes] = 0;
     return (int)bytes;
+}
+
+/* Self-test (E7.14): names and their NFC from Python's unicodedata; the number that came out wrong. */
+u32 vfs_nfc_selftest(void) {
+    u32 wrong = 0;
+    for (u32 i = 0; i < ARRAY_SIZE(nfc_tests); i++) {
+        char out[NAME_MAX + 1];
+        int r = vfs_normalize_name(nfc_tests[i].in, (u32)strlen(nfc_tests[i].in), out);
+        if (r != (int)strlen(nfc_tests[i].nfc) || memcmp(out, nfc_tests[i].nfc, (u64)r) != 0) wrong++;
+    }
+    return wrong;
 }
 
 static bool is_dot(const char *s, u32 len) { return (len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.'); }
@@ -139,7 +237,37 @@ static int may(struct vnode *v, int want, bool real) {
 int vfs_permission(struct vnode *v, int want) { return may(v, want, false); }
 
 int vfs_setattr(struct vnode *v, const struct vnode_attr *attr) {
-    return v->ops->setattr ? v->ops->setattr(v, attr) : -EPERM;
+    if (!v->ops->setattr) return -EPERM;
+    mutex_lock(&v->lock);   /* a directory's mode does not change between another call's checks and its change */
+    int r = v->ops->setattr(v, attr);
+    mutex_unlock(&v->lock);
+    return r;
+}
+
+/*
+ * The inode lock of a directory (6.13): a change of its entries holds it from its permission checks (write and
+ * search, the sticky bit, a busy mount point) to the change, so no other change of the same directory, and no
+ * chmod or chown of it, comes in between, as Linux holds the parent's i_rwsem. The walk to the directory
+ * happens before; the checks look up the name again under the lock. A rename takes both directories, in
+ * address order: no call holds one directory's lock while it waits for another's otherwise.
+ */
+static void dir_lock(struct vnode *d) { mutex_lock(&d->lock); }
+static void dir_unlock(struct vnode *d) { mutex_unlock(&d->lock); }
+
+static void dirs_lock(struct vnode *a, struct vnode *b) {
+    if (a == b) return dir_lock(a);
+    if ((u64)a > (u64)b) {
+        struct vnode *t = a;
+        a = b;
+        b = t;
+    }
+    dir_lock(a);
+    dir_lock(b);
+}
+
+static void dirs_unlock(struct vnode *a, struct vnode *b) {
+    dir_unlock(a);
+    if (b != a) dir_unlock(b);
 }
 
 /* Mode, owner and group of a file created in `parent`. */
@@ -370,8 +498,11 @@ static u64 live_files;
 
 u64 file_count(void) { return __atomic_load_n(&live_files, __ATOMIC_ACQUIRE); }
 
+u32 vfs_test_fail_file_new;
+
 struct file *file_new(struct vnode *v, u32 flags) {
-    struct file *f = kcalloc(1, sizeof *f);
+    bool fail = vfs_test_fail_file_new && --vfs_test_fail_file_new == 0;   /* a self-test's simulated failure */
+    struct file *f = fail ? NULL : kcalloc(1, sizeof *f);
     if (!f) {
         vnode_put(v);
         return NULL;
@@ -381,6 +512,14 @@ struct file *file_new(struct vnode *v, u32 flags) {
     f->refs = 1;
     __atomic_add_fetch(&live_files, 1, __ATOMIC_ACQ_REL);
     return f;
+}
+
+void file_pos_lock(struct file *f) {
+    if (f->vn->type == VN_FILE) mutex_lock(&f->pos_lock);
+}
+
+void file_pos_unlock(struct file *f) {
+    if (f->vn->type == VN_FILE) mutex_unlock(&f->pos_lock);
 }
 
 void file_ref(struct file *f) { __atomic_add_fetch(&f->refs, 1, __ATOMIC_ACQ_REL); }
@@ -413,9 +552,11 @@ static int open_create(const char *path, struct vnode *cwd, u32 flags, u32 mode,
         }
         int len = vfs_normalize_name(raw, raw_len, name);
         struct vnode_attr attr;
+        dir_lock(parent);
         r = len < 0 ? len : may(parent, MAY_WRITE | MAY_EXEC, false);
         if (r == 0) r = new_attr(parent, VN_FILE, mode, &attr);
         if (r == 0) r = parent->ops->create ? parent->ops->create(parent, name, (u32)len, VN_FILE, &attr, out) : -EPERM;
+        dir_unlock(parent);
         vnode_put(parent);
         if (r == -EEXIST && !(flags & O_EXCL) && tries < 3) continue;   /* created meanwhile */
         *created = r == 0;
@@ -455,7 +596,9 @@ int vfs_open(const char *path, struct vnode *cwd, u32 flags, u32 mode, struct fi
         return -ENXIO;
     }
     if (v->type == VN_FIFO) return fifo_open(v, flags, out);
-    if ((flags & O_TRUNC) && acc != O_RDONLY && v->type == VN_FILE && v->ops->truncate) {
+    /* O_TRUNC cuts a regular file whatever the access mode, as Linux does (6.10): the write permission it needs
+       was checked above */
+    if ((flags & O_TRUNC) && v->type == VN_FILE && v->ops->truncate) {
         r = vnode_truncate(v, 0);
         if (r < 0) {
             vnode_put(v);
@@ -561,25 +704,37 @@ i64 file_read(struct file *f, void *buf, u64 len) {
     struct thread *t = thread_current();
     bool nb = t->io_nonblock;
     t->io_nonblock = f->flags & O_NONBLOCK;   /* pipes and the terminal look at it instead of waiting */
+    file_pos_lock(f);   /* two threads reading through one open file never read the same bytes (6.4) */
     i64 r = vnode_read_at(f->vn, f->offset, buf, len);
-    t->io_nonblock = nb;
     if (r > 0 && f->vn->type == VN_FILE) f->offset += (u64)r;
+    file_pos_unlock(f);
+    t->io_nonblock = nb;
     return r;
 }
 
 i64 file_write(struct file *f, const void *buf, u64 len) {
     if ((f->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
     if (!f->vn->ops->write) return -EINVAL;
-    if ((f->flags & O_APPEND) && f->vn->type == VN_FILE) {
+    /* A regular file (6.4): the offset lock, so writes through one open file (dup'ed, or shared by threads) each
+       get their own bytes; and the inode lock, so an O_APPEND write finds the end and writes there with no other
+       write in between, even through another open of the file, as Linux does. */
+    bool reg = f->vn->type == VN_FILE;
+    file_pos_lock(f);
+    if (reg) mutex_lock(&f->vn->lock);
+    i64 r = 0;
+    if ((f->flags & O_APPEND) && reg) {
         struct vnode_stat st;
-        if (f->vn->ops->stat(f->vn, &st) == 0) f->offset = st.size;
+        r = f->vn->ops->stat(f->vn, &st);
+        if (r == 0) f->offset = st.size;
     }
     struct thread *t = thread_current();
     bool nb = t->io_nonblock;
     t->io_nonblock = f->flags & O_NONBLOCK;
-    i64 r = vnode_write_at(f->vn, f->offset, buf, len);
+    if (r == 0) r = vnode_write_at(f->vn, f->offset, buf, len);
     t->io_nonblock = nb;
-    if (r > 0 && f->vn->type == VN_FILE) f->offset += (u64)r;
+    if (r > 0 && reg) f->offset += (u64)r;
+    if (reg) mutex_unlock(&f->vn->lock);
+    file_pos_unlock(f);
     return r;
 }
 
@@ -592,9 +747,11 @@ int vfs_mkdir(const char *path, struct vnode *cwd, u32 mode) {
     int r = vfs_lookup_parent(path, cwd, &parent, name, &len);
     if (r < 0) return r;
     struct vnode_attr attr;
+    dir_lock(parent);
     r = may(parent, MAY_WRITE | MAY_EXEC, false);
     if (r == 0) r = new_attr(parent, VN_DIR, mode, &attr);
     if (r == 0) r = parent->ops->create ? parent->ops->create(parent, name, len, VN_DIR, &attr, &v) : -EPERM;
+    dir_unlock(parent);
     vnode_put(parent);
     if (r == 0) vnode_put(v);
     return r;
@@ -615,6 +772,7 @@ static int make_node(const char *path, struct vnode *cwd, int type, u32 mode, st
         return r;
     }
     struct vnode_attr attr;
+    dir_lock(parent);
     r = may(parent, MAY_WRITE | MAY_EXEC, false);
     if (r == 0) r = new_attr(parent, type, mode, &attr);
     if (r == 0 && type == VN_CHARDEV) {   /* device files: EEXIST first, then EPERM (no devices on EFS3) */
@@ -622,6 +780,7 @@ static int make_node(const char *path, struct vnode *cwd, int type, u32 mode, st
         if (r == -EEXIST) vnode_put(v);
     }
     if (r == 0) r = parent->ops->create ? parent->ops->create(parent, name, len, type, &attr, &v) : -EPERM;
+    dir_unlock(parent);
     vnode_put(parent);
     if (r == 0) {
         if (out) *out = v;
@@ -670,22 +829,17 @@ int vfs_remove(const char *path, struct vnode *cwd, bool is_dir) {
         vnode_put(parent);
         return r == 0 ? -EISDIR : r;
     }
+    dir_lock(parent);   /* the checks and the removal in one step (6.13) */
     r = may(parent, MAY_WRITE | MAY_EXEC, false);
     if (r == 0) r = sticky_ok(parent, name, len);
-    if (r < 0) {
-        vnode_put(parent);
-        return r;
-    }
     struct vnode *target;
-    if (parent->ops->lookup(parent, name, len, &target) == 0) {
+    if (r == 0 && parent->ops->lookup(parent, name, len, &target) == 0) {
         bool busy = target->mounted != NULL || target->covers != NULL || target == root;
         vnode_put(target);
-        if (busy) {
-            vnode_put(parent);
-            return -EBUSY;
-        }
+        if (busy) r = -EBUSY;
     }
-    r = parent->ops->remove ? parent->ops->remove(parent, name, len, is_dir) : -EPERM;
+    if (r == 0) r = parent->ops->remove ? parent->ops->remove(parent, name, len, is_dir) : -EPERM;
+    dir_unlock(parent);
     vnode_put(parent);
     return r;
 }
@@ -695,6 +849,17 @@ static int not_busy(struct vnode *dir, const char *name, u32 len) {
     struct vnode *t;
     if (dir->ops->lookup(dir, name, len, &t) < 0) return 0;
     bool busy = t->mounted != NULL || t->covers != NULL || t == root;
+    vnode_put(t);
+    return busy ? -EBUSY : 0;
+}
+
+/* What is renamed (6.3): a mount point (a directory something is mounted on, as /dev) or the root cannot move,
+   EBUSY as on Linux. The directory mounted elsewhere (/tmp/.shm, mounted on /dev/shm) may: as Linux's bind
+   mount, the mount follows it. */
+static int source_not_busy(struct vnode *dir, const char *name, u32 len) {
+    struct vnode *t;
+    if (dir->ops->lookup(dir, name, len, &t) < 0) return 0;   /* not there: the rename says so */
+    bool busy = t->mounted != NULL || t == root;
     vnode_put(t);
     return busy ? -EBUSY : 0;
 }
@@ -717,11 +882,16 @@ int vfs_rename2(const char *old_path, struct vnode *old_cwd, const char *new_pat
         return r;
     }
     if (od->fs != nd->fs) r = -EXDEV;
-    else if ((os || ns) && (r = must_be_dir(od, on, ol)) < 0) {}   /* a slash on either name: only a directory moves */
-    else if ((r = may(od, MAY_WRITE | MAY_EXEC, false)) < 0 || (r = may(nd, MAY_WRITE | MAY_EXEC, false)) < 0) {}
-    else if ((r = sticky_ok(od, on, ol)) < 0 || (r = sticky_ok(nd, nn, nl)) < 0) {}
-    else if ((r = not_busy(nd, nn, nl)) < 0) {}   /* a directory may now replace an empty one */
-    else r =od->ops->rename ? od->ops->rename(od, on, ol, nd, nn, nl) : -EPERM;
+    else {
+        dirs_lock(od, nd);   /* the checks and the rename in one step (6.13) */
+        if ((os || ns) && (r = must_be_dir(od, on, ol)) < 0) {}   /* a slash on either name: only a directory moves */
+        else if ((r = may(od, MAY_WRITE | MAY_EXEC, false)) < 0 || (r = may(nd, MAY_WRITE | MAY_EXEC, false)) < 0) {}
+        else if ((r = sticky_ok(od, on, ol)) < 0 || (r = sticky_ok(nd, nn, nl)) < 0) {}
+        else if ((r = source_not_busy(od, on, ol)) < 0) {}   /* a mount point stays where it is (6.3) */
+        else if ((r = not_busy(nd, nn, nl)) < 0) {}   /* a directory may now replace an empty one */
+        else r = od->ops->rename ? od->ops->rename(od, on, ol, nd, nn, nl) : -EPERM;
+        dirs_unlock(od, nd);
+    }
     vnode_put(od);
     vnode_put(nd);
     return r;
@@ -759,10 +929,12 @@ int vfs_symlink(const char *target, const char *path, struct vnode *cwd) {
         return r;
     }
     struct vnode_attr attr;
+    dir_lock(parent);
     r = may(parent, MAY_WRITE | MAY_EXEC, false);
     if (r == 0) r = new_attr(parent, VN_SYMLINK, 0777, &attr);
     attr.mode = 0777;   /* links are always rwx for everyone: the target's mode is what counts */
     if (r == 0) r = parent->ops->symlink ? parent->ops->symlink(parent, name, len, target, &attr) : -EPERM;
+    dir_unlock(parent);
     vnode_put(parent);
     return r;
 }
@@ -792,10 +964,12 @@ int vfs_link(const char *old_path, struct vnode *old_cwd, const char *new_path, 
         vnode_put(v);
         return r;
     }
+    dir_lock(parent);
     if (slash) r = must_be_dir(parent, name, len) == -ENOENT ? -ENOENT : -EEXIST;   /* as symlink */
     else r = may(parent, MAY_WRITE | MAY_EXEC, false);
     if (r == 0 && parent->fs != v->fs) r = -EXDEV;
     if (r == 0) r = parent->ops->link ? parent->ops->link(parent, name, len, v) : -EPERM;
+    dir_unlock(parent);
     vnode_put(parent);
     vnode_put(v);
     return r;
