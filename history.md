@@ -455,18 +455,6 @@ with `SCM_RIGHTS`, so this path had to be solid first.
   check was made stronger.
 - Full suite: **20 of 21** in the joint run on `main` (`04d5c8c`, 2026-12-05, E7.12, E7.16 and E7.14 merged): only `powercut` failed, on E7.10's timing check "another thread runs during a long getrandom" in one of its 40 boots, with the host at 93% CPU (a game client open). Run alone right after on an idle host, `powercut` passed (1651 s, 40 boots, `posixtest` 655 checks with 0 failures in each). `cpython` 1495 s, 41 modules, `test_tarfile` 659 s. Before that, two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
 
-## Joint full suite of E7.12, E7.16 and E7.14 — 2026-12-05
-
-- E7.16 and E7.14 were made in parallel, each in its own worktree and branch cut from E7.12's commit `a1dafba`, with a
-  lock file so that only one of them used a VM at a time; the project owner moved the full suite to one run with all three.
-- Merge: E7.16 fast-forward (`05b0196`), E7.14 merged (`22d24a9`); only the documents conflicted, both sides kept;
-  progress table fixed in `04d5c8c`.
-- Full suite on `04d5c8c`: **20 of 21**. `powercut` failed in one of its 40 boots on E7.10's "another thread runs
-  during a long getrandom" with the host at 93% CPU (a game client open); every other check of that boot passed. Run
-  alone right after on an idle host, `powercut` passed (1651 s, `posixtest` 655 checks with 0 failures in each boot).
-  `cpython` 1495 s, 41 modules, `test_tarfile` 659 s; `vbox/boot` 348 s.
-- New open point: that timing check fails on a loaded host (seen in E7.12, E7.16 and here); not a kernel bug.
-
 ## E7.14 — the VFS — 2026-12-05
 
 Report: [`reports/e7.14-vfs.md`](reports/e7.14-vfs.md). Findings 6.4 (the ninth of the review's verified
@@ -493,6 +481,18 @@ merged into `main` yet.
   were made stronger when their gates first passed. `qemu/boot`, `vbox/boot` (402 s), `shell`, `persistence` and
   `python` pass on the final code.
 - Full suite: **20 of 21** in the joint run on `main` (`04d5c8c`, 2026-12-05, E7.12, E7.16 and E7.14 merged): only `powercut` failed, on E7.10's timing check "another thread runs during a long getrandom" in one of its 40 boots, with the host at 93% CPU (a game client open). Run alone right after on an idle host, `powercut` passed (1651 s, 40 boots, `posixtest` 655 checks with 0 failures in each). `cpython` 1495 s, 41 modules, `test_tarfile` 659 s.
+
+## Joint full suite of E7.12, E7.16 and E7.14 — 2026-12-05
+
+- E7.16 and E7.14 were made in parallel, each in its own worktree and branch cut from E7.12's commit `a1dafba`, with a
+  lock file so that only one of them used a VM at a time; the project owner moved the full suite to one run with all three.
+- Merge: E7.16 fast-forward (`05b0196`), E7.14 merged (`22d24a9`); only the documents conflicted, both sides kept;
+  progress table fixed in `04d5c8c`.
+- Full suite on `04d5c8c`: **20 of 21**. `powercut` failed in one of its 40 boots on E7.10's "another thread runs
+  during a long getrandom" with the host at 93% CPU (a game client open); every other check of that boot passed. Run
+  alone right after on an idle host, `powercut` passed (1651 s, `posixtest` 655 checks with 0 failures in each boot).
+  `cpython` 1495 s, 41 modules, `test_tarfile` 659 s; `vbox/boot` 348 s.
+- New open point: that timing check fails on a loaded host (seen in E7.12, E7.16 and here); not a kernel bug.
 
 ## E7.11 — the EFS3 journal and errors — 2026-12-03
 
