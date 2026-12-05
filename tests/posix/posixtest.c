@@ -5521,7 +5521,10 @@ static void *vf_reader(void *arg) {
 /* 6.13: as uid 1000, unlinks the name in the sticky directory until killed */
 static void vf_unlinker(const char *name) {
     if (setgid(1000) || setuid(1000)) _exit(1);
-    for (;;) unlink(name);
+    for (;;) {
+        unlink(name);
+        sched_yield();   /* root gets the directory between two unlinks */
+    }
 }
 
 /* EFS3's copies (E7.14): another thread moves a mapping of a file of the same file system, never touched yet,
