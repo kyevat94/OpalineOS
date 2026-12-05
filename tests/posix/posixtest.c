@@ -5677,7 +5677,8 @@ static void test_vfs_e714(void) {
     int lost = 0, rounds = 0;
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    while (u > 0 && ms_since(&t0) < 1500) {
+    long ms;   /* 1.5 s, and at least 20 rounds (VirtualBox's disk is slower), at most 6 s */
+    while (u > 0 && ((ms = ms_since(&t0)) < 1500 || (rounds < 20 && ms < 6000))) {
         fd = open("/tmp/vf/st/a", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd >= 0) {
             fchown(fd, 1000, 1000);
@@ -5698,7 +5699,7 @@ static void test_vfs_e714(void) {
         waitpid(u, NULL, 0);
     }
     printf("  (%d rounds, root's file removed by uid 1000 in %d)\n", rounds, lost);
-    CHECK(u > 0 && rounds > 20 && lost == 0, "sticky directory: a check and the unlink it allows are one step");
+    CHECK(u > 0 && rounds >= 20 && lost == 0, "sticky directory: a check and the unlink it allows are one step");
     remove_tree("/tmp/vf/st");
 
     /* EFS3 (E7.14): a fault on the buffer of a read or a write, which reads another file of the same file system,
