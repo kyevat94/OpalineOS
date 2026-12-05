@@ -305,6 +305,21 @@ class QemuSession:
             self.monitor(f"sendkey {key}")
             time.sleep(0.05)
 
+    def key(self, name):
+        """Sends one key by its QEMU name ("a", "shift-a", "ctrl_r", "kp_enter"...), like type() does."""
+        self.monitor(f"sendkey {name}")
+        time.sleep(0.05)
+
+    def mouse_move(self, dx, dy, dz=0):
+        """Moves the mouse by (dx, dy), dy positive = down; dz is the wheel (positive = up)."""
+        self.monitor(f"mouse_move {dx} {dy} {dz}" if dz else f"mouse_move {dx} {dy}")
+        time.sleep(0.05)
+
+    def mouse_button(self, mask):
+        """Sets the pressed buttons (bit 0 = left, 1 = right, 2 = middle); 0 releases all."""
+        self.monitor(f"mouse_button {mask}")
+        time.sleep(0.05)
+
     def screenshot(self, out):
         self.monitor(f"screendump {os.path.abspath(out).replace(os.sep, '/')} -f png")
         time.sleep(1.5)
@@ -795,9 +810,112 @@ def cpython_test(only=None, sessions=CPYTHON_SESSIONS):
     return not problems, "\n".join(f"==== vm{i} ====\n{t}" for i, t in enumerate(texts)), problems
 
 
+def input_test():
+    """Stage E8.1: the evdev devices /dev/input/event0 (keyboard) and event1 (mouse). Runs
+    /apps/inputtest in the shell, then sends one key or mouse action at a time through the QEMU
+    monitor and waits for the events it must print before the next action. The table below is the
+    one place with the expectations (event lines are "event <N> type=<t> code=<c> value=<v>"; type
+    1 = EV_KEY, 2 = EV_REL). No expected string occurs in the line typed for it."""
+    ev = lambda n, t, c, v: f"event {n} type={t} code={c} value={v}"
+    key = lambda code: [ev(0, 1, code, 1), ev(0, 1, code, 0)]       # every key: press, then release
+    # (what, actions, expected): an expected entry is a string that must appear, in this order,
+    # after the previous one; ("sum", code, total) = the REL values of that code on event1 add up to total
+    table = [
+        ("plain key", [("key", "a")], key(30)),                                     # KEY_A
+        ("shift first", [("key", "shift-a")], [ev(0, 1, 42, 1), ev(0, 1, 30, 1)]),  # KEY_LEFTSHIFT before KEY_A
+        ("right ctrl", [("key", "ctrl_r")], key(97)),                               # KEY_RIGHTCTRL (E0 1D)
+        ("AltGr", [("key", "alt_r")], key(100)),                                    # KEY_RIGHTALT (E0 38)
+        ("left meta", [("key", "meta_l")], key(125)),                               # KEY_LEFTMETA (E0 5B)
+        ("ABNT2 slash", [("key", "ro")], key(89)),                                  # KEY_RO, set-1 scan code 0x73
+        ("ABNT2 keypad dot", [("key", "kp_comma")], key(121)),                      # KEY_KPCOMMA, scan code 0x7E
+        ("cursor up", [("key", "up")], key(103)),                                   # KEY_UP (E0 48)
+        ("delete", [("key", "delete")], key(111)),                                  # KEY_DELETE (E0 53)
+        ("keypad enter", [("key", "kp_enter")], key(96)),                           # KEY_KPENTER (E0 1C)
+        ("F1", [("key", "f1")], key(59)),                                           # KEY_F1
+        # assumption to verify: QEMU's dy is in screen direction (positive = down) like evdev REL_Y
+        ("mouse move", [("move", 10, -5, 0)], [("sum", 0, 10), ("sum", 1, -5)]),    # REL_X = 0, REL_Y = 1
+        ("left button", [("button", 1), ("button", 0)],                             # BTN_LEFT = 272
+         [ev(1, 1, 272, 1), ev(1, 1, 272, 0)]),
+        # assumption to verify: QEMU mask 2 = right, 4 = middle
+        ("right button", [("button", 2), ("button", 0)],                            # BTN_RIGHT = 273
+         [ev(1, 1, 273, 1), ev(1, 1, 273, 0)]),
+        ("middle button", [("button", 4), ("button", 0)],                           # BTN_MIDDLE = 274
+         [ev(1, 1, 274, 1), ev(1, 1, 274, 0)]),
+        # assumption to verify: QEMU dz > 0 = wheel up, and REL_WHEEL (code 8) positive = up
+        ("wheel up", [("move", 0, 0, 1)], [ev(1, 2, 8, 1)]),
+        ("escape ends the program", [("key", "esc")], ["INPUTTEST_DONE"]),
+    ]
+    path = os.path.join(BUILD, "input.img")
+    build.make_image(path)
+    s = QemuSession(path, log_name="serial-input.log")
+    try:
+        if not s.wait_for("opaline:/home$ ", timeout=QEMU_TIMEOUT):
+            return False, s.text(), ["the shell prompt never appeared"]
+        problems = []
+        mark = len(s.text())
+        s.type("inputtest\n")
+        if not s.wait_for("inputtest: ready", timeout=60, start=mark):
+            seen = [l for l in s.text()[mark:].splitlines() if "inputtest: cannot open" in l]
+            problems.append(f"\"inputtest: ready\" not printed ({seen[0].strip() if seen else 'no inputtest output'})")
+            return False, s.text(), problems
+        head = s.text()[mark:]
+        for dev in ("/dev/input/event0", "/dev/input/event1"):
+            if not re.search(rf'inputtest: {dev} name="', head):
+                problems.append(f"no identity line with name=\" for {dev}")
+        if "inputtest: unprivileged open: EACCES" not in head:
+            problems.append("the unprivileged open of event0 did not fail with EACCES")
+
+        def rel_sum(since, code):
+            return sum(int(m.group(1)) for m in
+                       re.finditer(rf"event 1 type=2 code={code} value=(-?\d+)", s.text()[since:]))
+
+        for what, actions, expected in table:
+            mark = len(s.text())
+            for action in actions:
+                {"key": s.key, "move": s.mouse_move, "button": s.mouse_button}[action[0]](*action[1:])
+            pos, failed = mark, None
+            for want in expected:
+                if isinstance(want, tuple):
+                    _, code, total = want
+                    deadline = time.time() + 10
+                    while rel_sum(mark, code) != total and time.time() < deadline:
+                        time.sleep(0.2)
+                    if rel_sum(mark, code) != total:
+                        failed = f"REL code {code} sums to {rel_sum(mark, code)}, expected {total}"
+                        break
+                    continue
+                deadline = time.time() + 10
+                while s.text().find(want, pos) < 0 and time.time() < deadline and s.proc.poll() is None:
+                    time.sleep(0.2)
+                found = s.text().find(want, pos)
+                if found < 0:
+                    failed = f"{want!r} not printed"
+                    break
+                pos = found + len(want)
+            if failed:
+                problems.append(f"{what}: {failed}")
+                break
+        else:
+            # the program restored the terminal and flushed the keys: the prompt comes back, then "exit"
+            if not s.wait_for("opaline:/home$ ", timeout=20, start=pos):
+                problems.append("the shell prompt did not come back after INPUTTEST_DONE")
+        if not problems:
+            s.type("exit\n")
+            deadline = time.time() + 20
+            while s.proc.poll() is None and time.time() < deadline:
+                time.sleep(0.2)
+            if s.proc.poll() is None:
+                problems.append("\"exit\" did not power the machine off (QEMU still running)")
+        return not problems, s.text(), problems
+    finally:
+        s.close()
+        os.remove(path)
+
+
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
                  ("powercut", "qemu", powercut_test), ("python", "qemu", python_test),
-                 ("repl", "qemu", repl_test), ("cpython", "qemu", cpython_test)]
+                 ("repl", "qemu", repl_test), ("cpython", "qemu", cpython_test),
+                 ("input", "qemu", input_test)]
 
 
 # ---- VirtualBox ---------------------------------------------------------
