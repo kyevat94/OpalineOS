@@ -30,7 +30,10 @@
  * use, and that no call leaves a reference behind; and, since stage E7.9, the
  * biggest file size and every call that could go past it; and, since stage E7.10,
  * kernel copies of user memory that another thread unmaps, and a big getrandom
- * that keeps interrupts on.
+ * that keeps interrupts on; and, since stage E7.14, file offsets and O_APPEND
+ * shared by threads and processes, /dev/shm's "..", a mount point that cannot be
+ * renamed, O_TRUNC with O_RDONLY, names in NFC, the sticky bit under a race, and
+ * a read or write whose buffer becomes a mapping of another file meanwhile.
  * "posixtest rawkeys", "vmin", "flushraw", "sleep" and "env NAME" are used by the shell test.
  * Prints "ok"/"FAIL" per check and ends with exit code 0 only if all passed.
  */
@@ -5453,6 +5456,288 @@ static const char *find_self(const char *argv0) {
     return p;
 }
 
+/* ---- E7.14: the VFS ------------------------------------------------------------------------ */
+
+/* A record of 64 bytes: who wrote it and its number */
+#define VF_REC 64
+#define VF_N 120
+
+static int vf_fd;
+
+static void vf_record(char *rec, int who, int i) {
+    memset(rec, 'a' + who, VF_REC);
+    snprintf(rec, VF_REC, "w%d.%05d", who, i);
+    rec[VF_REC - 1] = '\n';
+}
+
+static void *vf_writer(void *arg) {
+    int who = (int)(intptr_t)arg;
+    char rec[VF_REC];
+    for (int i = 0; i < VF_N; i++) {
+        vf_record(rec, who, i);
+        if (write(vf_fd, rec, VF_REC) != VF_REC) return (void *)1;
+    }
+    return NULL;
+}
+
+/* The file holds exactly VF_N records of each writer in `whos`, each whole and once: 1 if so */
+static int vf_records_ok(const char *path, int whos) {
+    struct stat st;
+    memset(&st, 0, sizeof st);
+    if (stat(path, &st) != 0 || st.st_size != (off_t)whos * VF_N * VF_REC) {
+        printf("  (%s: %lld bytes, %d expected)\n", path, (long long)st.st_size, whos * VF_N * VF_REC);
+        return 0;
+    }
+    int fd = open(path, O_RDONLY);
+    static unsigned char seen[4][VF_N];
+    memset(seen, 0, sizeof seen);
+    char rec[VF_REC], want[VF_REC];
+    int ok = fd >= 0;
+    while (ok && read(fd, rec, VF_REC) == VF_REC) {
+        int who = rec[1] - '0', i = atoi(rec + 3);
+        ok = rec[0] == 'w' && who >= 0 && who < whos && i >= 0 && i < VF_N && !seen[who][i]++;
+        if (ok) vf_record(want, who, i);
+        ok = ok && !memcmp(rec, want, VF_REC);
+    }
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+static int vf_read_seen[2 * VF_N], vf_read_bad;
+
+static void *vf_reader(void *arg) {
+    (void)arg;
+    char rec[VF_REC];
+    ssize_t n;
+    while ((n = read(vf_fd, rec, VF_REC)) == VF_REC) {
+        int who = rec[1] - '0', i = atoi(rec + 3);
+        if (who < 0 || who > 1 || i < 0 || i >= VF_N) vf_read_bad++;
+        else __atomic_add_fetch(&vf_read_seen[who * VF_N + i], 1, __ATOMIC_RELAXED);
+    }
+    if (n != 0) vf_read_bad++;
+    return NULL;
+}
+
+/* 6.13: as uid 1000, unlinks the name in the sticky directory until killed */
+static void vf_unlinker(const char *name) {
+    if (setgid(1000) || setuid(1000)) _exit(1);
+    for (;;) {
+        unlink(name);
+        sched_yield();   /* root gets the directory between two unlinks */
+    }
+}
+
+/* EFS3's copies (E7.14): another thread moves a mapping of a file of the same file system, never touched yet,
+   onto the last page of the buffer of a big read or write */
+static char *vf_buf;
+static size_t vf_size;
+static int vf_trap, vf_ready;
+static volatile int vf_go, vf_moved;
+
+static void *vf_mover(void *arg) {
+    (void)arg;
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, vf_trap, 0);
+    __atomic_store_n(&vf_ready, 1, __ATOMIC_RELEASE);
+    while (!vf_go) {}
+    if (m != MAP_FAILED &&
+        mremap(m, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, vf_buf + vf_size - 4096) == vf_buf + vf_size - 4096)
+        vf_moved = 1;
+    return NULL;
+}
+
+/* One round: the mover is set off as the call starts; returns the call's result */
+static long vf_round(int fd, int write_it) {
+    pthread_t t;
+    vf_go = vf_moved = 0;
+    vf_ready = 0;
+    if (mmap(vf_buf, vf_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != vf_buf)
+        return -2;
+    memset(vf_buf, 'B', vf_size);   /* the pages exist: the call's check of the buffer finds them */
+    if (pthread_create(&t, NULL, vf_mover, NULL)) return -3;
+    while (!__atomic_load_n(&vf_ready, __ATOMIC_ACQUIRE)) sched_yield();
+    vf_go = 1;
+    long r = write_it ? pwrite(fd, vf_buf, vf_size, 0) : pread(fd, vf_buf, vf_size, 0);
+    pthread_join(t, NULL);
+    return r;
+}
+
+static void test_vfs_e714(void) {
+    puts("the VFS (E7.14):");
+    char rec[VF_REC];
+
+    /* 6.4: one open file, its offset shared by two threads: each write gets its own place */
+    remove_tree("/tmp/vf");
+    mkdir("/tmp/vf", 0755);
+    vf_fd = open("/tmp/vf/shared", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    pthread_t a, b;
+    void *ra = (void *)1, *rb = (void *)1;
+    if (vf_fd >= 0 && !pthread_create(&a, NULL, vf_writer, (void *)0)) {
+        if (!pthread_create(&b, NULL, vf_writer, (void *)1)) pthread_join(b, &rb);
+        pthread_join(a, &ra);
+    }
+    close(vf_fd);
+    CHECK(!ra && !rb && vf_records_ok("/tmp/vf/shared", 2),
+          "two threads writing through one open file: every record whole, none overwritten");
+
+    /* the same with O_APPEND */
+    vf_fd = open("/tmp/vf/append", O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    ra = rb = (void *)1;
+    if (vf_fd >= 0 && !pthread_create(&a, NULL, vf_writer, (void *)0)) {
+        if (!pthread_create(&b, NULL, vf_writer, (void *)1)) pthread_join(b, &rb);
+        pthread_join(a, &ra);
+    }
+    close(vf_fd);
+    CHECK(!ra && !rb && vf_records_ok("/tmp/vf/append", 2), "two threads appending through one O_APPEND file");
+
+    /* two processes, each with its own O_APPEND open of the file */
+    close(open("/tmp/vf/procs", O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    pid_t kids[2];
+    for (int k = 0; k < 2; k++)
+        if ((kids[k] = fork()) == 0) {
+            vf_fd = open("/tmp/vf/procs", O_WRONLY | O_APPEND);
+            _exit(vf_fd < 0 || vf_writer((void *)(intptr_t)k) ? 1 : 0);
+        }
+    int st0 = -1, st1 = -1;
+    if (kids[0] > 0) waitpid(kids[0], &st0, 0);
+    if (kids[1] > 0) waitpid(kids[1], &st1, 0);
+    CHECK(st0 == 0 && st1 == 0 && vf_records_ok("/tmp/vf/procs", 2),
+          "two processes appending, each through its own open: every record whole, none overwritten");
+
+    /* two threads reading through one open file: each record read once */
+    vf_fd = open("/tmp/vf/shared", O_RDONLY);
+    memset(vf_read_seen, 0, sizeof vf_read_seen);
+    vf_read_bad = 0;
+    if (vf_fd >= 0 && !pthread_create(&a, NULL, vf_reader, NULL)) {
+        if (!pthread_create(&b, NULL, vf_reader, NULL)) pthread_join(b, NULL);
+        pthread_join(a, NULL);
+    }
+    close(vf_fd);
+    int once = vf_fd >= 0 && !vf_read_bad;
+    for (int i = 0; i < 2 * VF_N; i++) once = once && vf_read_seen[i] == 1;
+    CHECK(once, "two threads reading through one open file: each record read once");
+
+    /* 6.10: O_TRUNC cuts the file even with O_RDONLY (Linux) */
+    int fd = open("/tmp/vf/trunc", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int w = fd >= 0 && write(fd, "contents", 8) == 8;
+    close(fd);
+    fd = open("/tmp/vf/trunc", O_RDONLY | O_TRUNC);
+    struct stat s;
+    CHECK(w && fd >= 0 && fstat(fd, &s) == 0 && s.st_size == 0, "open with O_RDONLY | O_TRUNC truncates (Linux)");
+    close(fd);
+
+    /* 6.2: ".." and getcwd in /dev/shm */
+    char cwd[256], here[256];
+    struct stat dev, up;
+    int got = getcwd(here, sizeof here) != NULL;
+    int in = chdir("/dev/shm") == 0;
+    char *c = in ? getcwd(cwd, sizeof cwd) : NULL;
+    CHECK(got && in && c && !strcmp(cwd, "/dev/shm"), "getcwd in /dev/shm");
+    CHECK(stat("/dev", &dev) == 0 && stat("/dev/shm/..", &up) == 0 && up.st_ino == dev.st_ino && up.st_dev == dev.st_dev,
+          "/dev/shm/.. is /dev");
+    CHECK(in && chdir("..") == 0 && getcwd(cwd, sizeof cwd) && !strcmp(cwd, "/dev"), "chdir(\"..\") from /dev/shm: /dev");
+    if (got) chdir(here);
+
+    /* 6.3: a mount point does not move (EBUSY, as Linux) */
+    remove_tree("/devx");
+    errno = 0;
+    int r = rename("/dev", "/devx");
+    int e = errno;
+    if (r == 0) rename("/devx", "/dev");   /* put back what the old kernel moved */
+    errno = e;
+    CHECK(r == -1 && e == EBUSY, "rename of the mount point /dev: EBUSY");
+
+    /* 6.5: a name is the same file whatever the order of its marks, or a precomposed letter in it */
+    fd = open("/tmp/vf/a\xcc\x81\xcc\xa3", O_WRONLY | O_CREAT | O_TRUNC, 0644);   /* a + U+0301 + U+0323 */
+    close(fd);
+    struct stat n1, n2, n3, n4;
+    CHECK(fd >= 0 && stat("/tmp/vf/a\xcc\xa3\xcc\x81", &n1) == 0 &&    /* a + U+0323 + U+0301 */
+          stat("/tmp/vf/\xc3\xa1\xcc\xa3", &n2) == 0 &&                  /* U+00E1 + U+0323 */
+          stat("/tmp/vf/\xe1\xba\xa1\xcc\x81", &n3) == 0 &&              /* U+1EA1 + U+0301 */
+          stat("/tmp/vf/a\xcc\x81\xcc\xa3", &n4) == 0 && n1.st_ino == n4.st_ino && n2.st_ino == n4.st_ino &&
+          n3.st_ino == n4.st_ino,
+          "one name with two marks in any order, or a precomposed letter and a mark: one file (NFC)");
+    DIR *d = opendir("/tmp/vf");
+    struct dirent *de;
+    int listed = 0;
+    while (d && (de = readdir(d)))
+        if (!strcmp(de->d_name, "\xe1\xba\xa1\xcc\x81")) listed = 1;   /* stored as NFC: U+1EA1 U+0301 */
+    if (d) closedir(d);
+    CHECK(listed, "the name is stored in NFC (U+1EA1 U+0301)");
+    fd = open("/tmp/vf/\xe1\x84\x80\xe1\x85\xa1\xe1\x86\xa8", O_WRONLY | O_CREAT | O_TRUNC, 0644);   /* Hangul L V T */
+    close(fd);
+    CHECK(fd >= 0 && stat("/tmp/vf/\xea\xb0\x81", &n1) == 0, "Hangul jamo compose to their syllable (U+AC01)");
+
+    /* 6.13: in a sticky directory, uid 1000 unlinks a name over and over, while root puts its own file there
+       and back; a file of root's is never removed */
+    remove_tree("/tmp/vf/st");
+    mkdir("/tmp/vf/st", 0777);
+    chmod("/tmp/vf/st", 01777);
+    pid_t u = fork();
+    if (u == 0) vf_unlinker("/tmp/vf/st/n");
+    int lost = 0, rounds = 0;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    long ms;   /* 1.5 s, and at least 20 rounds (VirtualBox's disk is slower), at most 6 s */
+    while (u > 0 && ((ms = ms_since(&t0)) < 1500 || (rounds < 20 && ms < 6000))) {
+        fd = open("/tmp/vf/st/a", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            fchown(fd, 1000, 1000);
+            close(fd);
+            rename("/tmp/vf/st/a", "/tmp/vf/st/n");   /* the name is uid 1000's: it may go */
+        }
+        sched_yield();   /* the unlinker looks at it now */
+        fd = open("/tmp/vf/st/r", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        close(fd);
+        if (rename("/tmp/vf/st/r", "/tmp/vf/st/n") != 0) continue;   /* now it is root's: it must stay */
+        sched_yield();   /* an unlink allowed by a look at the old file would remove it now */
+        struct stat sn;
+        if (lstat("/tmp/vf/st/n", &sn) != 0 || sn.st_uid != 0) lost++;
+        rounds++;
+    }
+    if (u > 0) {
+        kill(u, SIGKILL);
+        waitpid(u, NULL, 0);
+    }
+    printf("  (%d rounds, root's file removed by uid 1000 in %d)\n", rounds, lost);
+    CHECK(u > 0 && rounds >= 20 && lost == 0, "sticky directory: a check and the unlink it allows are one step");
+    remove_tree("/tmp/vf/st");
+
+    /* EFS3 (E7.14): a fault on the buffer of a read or a write, which reads another file of the same file system,
+       is served (it never meets the file system's lock held by the call) */
+    vf_size = 1 << 20;   /* small: the check runs in every boot with selftest (VirtualBox's disk is slow) */
+    remove_tree("/tmp/vf/big");
+    fd = open("/tmp/vf/big", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    vf_trap = open("/tmp/vf/trap", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    memset(rec, 'T', sizeof rec);
+    int ready = fd >= 0 && vf_trap >= 0 && write(vf_trap, rec, sizeof rec) == (ssize_t)sizeof rec &&
+                ftruncate(vf_trap, 4096) == 0;
+    vf_buf = mmap(NULL, vf_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ready = ready && vf_buf != MAP_FAILED;
+    for (size_t i = 0; ready && i < vf_size; i += 4096) vf_buf[i] = (char)('a' + i / 4096 % 26);
+    ready = ready && pwrite(fd, vf_buf, vf_size, 0) == (ssize_t)vf_size;
+    int moved_w = 0, moved_r = 0, ok_w = ready, ok_r = ready;
+    for (int i = 0; ready && i < 3; i++) {
+        long rw = vf_round(fd, 1);
+        ok_w = ok_w && rw == (long)vf_size;
+        moved_w += vf_moved;
+    }
+    /* the file as it was, for the reads */
+    for (size_t i = 0; ready && i < vf_size; i += 4096) vf_buf[i] = (char)('a' + i / 4096 % 26);
+    ready = ready && pwrite(fd, vf_buf, vf_size, 0) == (ssize_t)vf_size;
+    for (int i = 0; ready && i < 6; i++) {
+        long rr = vf_round(fd, 0);
+        ok_r = ok_r && rr == (long)vf_size && vf_buf[vf_size - 4096] == (char)('a' + (vf_size / 4096 - 1) % 26);
+        moved_r += vf_moved;
+    }
+    printf("  (the mapping moved onto the buffer in %d of 3 writes and %d of 6 reads)\n", moved_w, moved_r);
+    CHECK(ready && ok_w, "a write whose buffer becomes a mapping of another file meanwhile: written whole");
+    CHECK(ready && ok_r, "a read whose buffer becomes a mapping of another file meanwhile: read whole");
+    if (vf_buf != MAP_FAILED) munmap(vf_buf, vf_size);
+    close(fd);
+    close(vf_trap);
+    remove_tree("/tmp/vf");
+}
+
 int main(int argc, char **argv) {
     self_path = find_self(argv[0]);
     if (argc >= 2 && !strcmp(argv[1], "rawkeys")) {
@@ -5556,6 +5841,7 @@ int main(int argc, char **argv) {
     test_size_limits();
     test_irq_sleep();
     test_socket_refs();
+    test_vfs_e714();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

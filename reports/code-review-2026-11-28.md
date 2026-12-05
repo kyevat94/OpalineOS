@@ -114,6 +114,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
 8. **A failed `exec` in the shell powers the machine off** (9.1).
 9. **`O_APPEND` and file offsets are not atomic** (6.4), including two *separate* opens of the same
    file.
+   **Fixed in E7.14**, with 6.2, 6.3, 6.5, 6.10 to 6.13 and M6.1 (2026-12-05, [`e7.14-vfs.md`](e7.14-vfs.md)).
 10. **AHCI timeout and error recovery** (8.3 plus the missed TFES recovery). **The unbounded PS/2
     drain** (8.6) hangs on real hardware without an i8042.
 11. **Build and tests.**

@@ -45,10 +45,18 @@ static struct {
 static struct vnode *get_null(void) { return &null_vnode; }
 static struct vnode *get_zero(void) { return &zero_vnode; }
 
+static struct vnode devfs_root;
+
+/* the shm directory: "." and ".." (6.2: the walk and getcwd come here for ".." of the directory mounted on it) */
 static int empty_lookup(struct vnode *dir, const char *name, u32 len, struct vnode **out) {
     if (len == 1 && name[0] == '.') {
         vnode_ref(dir);
         *out = dir;
+        return 0;
+    }
+    if (len == 2 && name[0] == '.' && name[1] == '.') {
+        vnode_ref(&devfs_root);
+        *out = &devfs_root;
         return 0;
     }
     return -ENOENT;

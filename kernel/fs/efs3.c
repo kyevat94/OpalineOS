@@ -1086,10 +1086,52 @@ static i64 do_read(struct efs3 *fs, struct vnode *v, u64 off, void *buf, u64 len
     return data_read(fs, &in, off, buf, len);
 }
 
+/*
+ * The caller's buffer may be the program's memory, which is never touched under fs->lock (E7.14): a fault there
+ * may read a file of this file system (a mapping put at that address meanwhile), and take fs->lock again, and it
+ * takes mm->lock, which comes before fs->lock. Data goes through a kernel buffer, a piece at a time, each piece
+ * one locked step; out of memory, a small one on the stack.
+ */
+#define BOUNCE_MAX (256 * KiB)   /* one write transaction: its metadata fits the journal */
+
+struct bounce {
+    u8 small[512];
+    u8 *heap;
+    u8 *buf;
+    u64 size;
+};
+
+static void bounce_get(struct bounce *b, u64 len) {
+    b->size = MIN(len, (u64)BOUNCE_MAX);
+    b->heap = b->size > sizeof b->small ? kmalloc(b->size) : NULL;
+    if (!b->heap) b->size = MIN(b->size, sizeof b->small);
+    b->buf = b->heap ? b->heap : b->small;
+}
+
+/* A fault on the program's memory in a copy ends the process (SIGSEGV), and the copy goes on with zeros
+   (kernel_user_fault maps a zero page): what it copied must not be used. */
+static bool copy_faulted(void) {
+    __asm__ volatile("" ::: "memory");   /* the copy, and a fault in it, before the look at exiting */
+    struct process *p = thread_current()->process;
+    return p && p->exiting;
+}
+
 static i64 efs3_read(struct vnode *v, u64 off, void *buf, u64 len) {
     struct efs3 *fs = v->fs;
     if (v->type == VN_DIR) return -EISDIR;
-    return LOCKED(fs, do_read(fs, v, off, buf, len));
+    struct bounce b;
+    bounce_get(&b, len);
+    i64 done = 0, r = 0;
+    while ((u64)done < len) {
+        u64 n = MIN(len - (u64)done, b.size);
+        r = LOCKED(fs, do_read(fs, v, off + (u64)done, b.buf, n));
+        if (r <= 0) break;
+        memcpy((u8 *)buf + done, b.buf, (u64)r);   /* no lock held: a fault here may read a file */
+        done += r;
+        if ((u64)r < n) break;
+    }
+    kfree(b.heap);
+    return done ? done : r;
 }
 
 static i64 do_write(struct efs3 *fs, struct vnode *v, u64 off, const void *buf, u64 len) {
@@ -1105,16 +1147,26 @@ static i64 efs3_write(struct vnode *v, u64 off, const void *buf, u64 len) {
     struct efs3 *fs = v->fs;
     if (v->type == VN_DIR) return -EISDIR;
     if (len && off >= MAX_SIZE) return -EFBIG;   /* a write that crosses it ends there (bmap), as on Linux */
-    /* big writes in pieces of 256 KiB, one transaction each, so the metadata of one fits the journal */
+    /* big writes in pieces of 256 KiB, one transaction each, so the metadata of one fits the journal; each piece
+       is copied from the caller's buffer before the lock (see efs3_read) */
+    struct bounce b;
+    bounce_get(&b, len);
     u64 done = 0;
+    i64 r = 0;
     while (done < len) {
-        u64 n = MIN(len - done, 256 * KiB);
-        i64 r = TX(fs, do_write(fs, v, off + done, (const u8 *)buf + done, n));
-        if (r < 0) return done ? (i64)done : r;
+        u64 n = MIN(len - done, b.size);
+        memcpy(b.buf, (const u8 *)buf + done, n);
+        if (copy_faulted()) {   /* zeros, not the program's data: nothing of it is written */
+            r = -EFAULT;
+            break;
+        }
+        r = TX(fs, do_write(fs, v, off + done, b.buf, n));
+        if (r < 0) break;
         done += (u64)r;
         if ((u64)r < n) break;
     }
-    return (i64)done;
+    kfree(b.heap);
+    return done ? (i64)done : r;
 }
 
 static int do_truncate(struct efs3 *fs, struct vnode *v, u64 size) {
