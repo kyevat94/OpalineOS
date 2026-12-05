@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-05 | E7.16 | Memory: runs of pages were searched from page 0 with interrupts off (review 3.F4); a file's page cache grew its index to any offset a mapping asked for (3.F7); a sync wrote back every cached page while holding `mm->lock` (3.F9); kernel stack ranges were never reused (3.F13); a size near 2^64 wrapped to a one-page block (3.F5); a freed object came back at the next allocation, so a stale double free went unseen (3.F6); now next fit over whole bitmap words, the index stops at the file's size, only pages a shared mapping wrote are written back (`msync` without `mm->lock`), freed stack ranges are reused, wrapping sizes get `NULL`, and freed small objects wait in a quarantine of 64; six new boot self-tests; `posixtest` 640 (unchanged); full suite owed (one joint run with E7.12 and E7.14) | (branch `e7.16-memory`) | |
 | 2026-12-04 | E7.12 | Sockets: an address length was checked as 32 bits but copied as 64 into a stack buffer (latent overflow, review 5.3); sockets passed over themselves with `SCM_RIGHTS` were never freed (8.1); descriptors in flight were neither counted nor limited (8.2); now the length is an `int` throughout, a collector (Linux's algorithm) frees unreachable sockets in flight at the next release of a socket, and a non-root user with more than `RLIMIT_NOFILE` descriptors in flight gets `ETOOMANYREFS`; `posixtest` 640 checks; full suite owed (one joint run with E7.16 and E7.14; two runs here failed only on host-load time limits) | (this commit) | |
 | 2026-12-03 | Test fix | `posixtest` typed in the shell had 18 failures, all from the test: it ran itself again through `argv[0]` (only `posixtest` under the shell) and took the terminal back without leading its session; fixed in the test (path from `AT_EXECFN`; terminal checks only in a session leader), and the suite's `shell` test now types `posixtest`; no kernel change; full suite green (21 tests, a single run) | `3765ccf` | 2026-12-04 |
 | 2026-12-03 | E7.11 | The EFS3 journal and errors: a commit or a replay that met a disk error still marked its transaction done (review 6.1, 7.10), a failed operation still committed what it had staged (7.2, 7.3, 7.11), a cut zeroed its last block on the disk before its transaction (7.5), and a block freed in a transaction could be freed at once when memory ran short (7.6); block numbers from the disk were used unchecked (a crafted image could overwrite the inode bitmap or panic the kernel), and creating a file answered `ENOSPC` after a read error; now a failed operation changes nothing, a commit error keeps the transaction for the next mount and makes the file system refuse changes until then, a replay error fails the mount, and bad block numbers give `EIO`; `posixtest` 631 (unchanged), new EFS3 self-tests; full suite 21 of 21 in a single run | `3b00153` | 2026-12-03 |
@@ -409,6 +410,27 @@ priorities: 2.9, 9.2 and M5.3.
 - Found by reading, not in the review: EFS3 copies user memory under its file-system mutex; a fault there that
   reads a file of the same file system would take the mutex again. An open point for the owner.
 - Full suite: 21 of 21 in a single run on the final code (1 h 41 min; `test_tarfile` 2148 s).
+
+## E7.16 — memory — 2026-12-05
+
+Report: [`reports/e7.16-memory.md`](reports/e7.16-memory.md). Findings 3.F4 and 3.F7 (the review's verified
+priority "bound the page-cache index by the file size, stop scanning from page 0"), 3.F9, 3.F13, 3.F5 and 3.F6.
+Done in a worktree of its own (branch `e7.16-memory`), beside E7.14.
+
+- `alloc_run` searches for a run of pages from where the last one ended and wraps once (next fit), testing a
+  whole bitmap word at a time where it can; it searched from page 0 bit by bit, with interrupts off.
+- A file's page cache grows its index only up to the file's size; a page past the end is a private zero page
+  (Linux sends `SIGBUS`). A mapping 1 TiB past the end asked for a 2 GiB array.
+- A file's shared pages are mapped read-only until written; the write fault marks the page dirty, and a sync
+  writes only dirty pages. The marks stay until the last shared mapping goes (no reverse map to write-protect
+  other address spaces again). `msync` writes without `mm->lock`.
+- Freed kernel stack ranges go on a list and are reused by the next stack of the same size.
+- `kmalloc` gives `NULL` for a size whose header and rounding would wrap.
+- Freed small objects wait in a quarantine of the last 64 frees, still marked free, so a stale pointer freed
+  again is caught for at least 64 frees; large blocks are not quarantined.
+- Six new checks in the boot self-tests (memory and user space; the page-cache checks use a file of their own in
+  memory that counts its writes). `posixtest` 640, unchanged. Six negative gates in QEMU, one per fix, each failing its own check; the fixed code passes `qemu/boot` and `vbox/boot` (one QEMU run first lost E7.10's getrandom timing check, as in E7.12; the next passed).
+- Full suite: owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together.
 
 ## E7.12 — sockets — 2026-12-04
 

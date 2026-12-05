@@ -215,15 +215,40 @@ void vmm_unmap(u64 virt) {
  * Kernel stacks live in their own region, each below an unmapped guard page:
  * running off the end of a stack faults (and becomes a double fault, which has
  * its own IST stack) instead of silently corrupting memory.
+ *
+ * A freed stack's address range (and the page tables under it) is kept on a list
+ * and given to the next stack of the same size, so the region does not grow with
+ * every thread ever started. Only if there is no memory for the list entry is the
+ * range dropped, as before.
  */
 #define STACK_REGION_BASE 0xFFFFB00000000000ULL
 static u64 stack_region_next = STACK_REGION_BASE;
 
+struct free_stack {
+    u64 top;
+    size_t pages;
+    struct free_stack *next;
+};
+static struct free_stack *free_stacks;   /* under `lock` */
+
 u64 vmm_alloc_stack(size_t pages) {
     u64 f = spin_lock(&lock);
-    u64 bottom = stack_region_next + PAGE_SIZE;           /* skip the guard page */
-    stack_region_next = bottom + pages * PAGE_SIZE;
+    struct free_stack *reuse = NULL;
+    for (struct free_stack **p = &free_stacks; *p; p = &(*p)->next)
+        if ((*p)->pages == pages) {
+            reuse = *p;
+            *p = reuse->next;
+            break;
+        }
+    u64 bottom;
+    if (reuse) {
+        bottom = reuse->top - pages * PAGE_SIZE;
+    } else {
+        bottom = stack_region_next + PAGE_SIZE;           /* skip the guard page */
+        stack_region_next = bottom + pages * PAGE_SIZE;
+    }
     spin_unlock(&lock, f);
+    kfree(reuse);
     for (size_t i = 0; i < pages; i++) {
         u64 phys = pmm_alloc_page();
         if (!phys) {
@@ -243,6 +268,14 @@ void vmm_free_stack(u64 top, size_t pages) {
         vmm_unmap(va);
         pmm_free_page(phys);
     }
+    struct free_stack *n = kmalloc(sizeof *n);
+    if (!n) return;   /* the range is not reused */
+    n->top = top;
+    n->pages = pages;
+    u64 f = spin_lock(&lock);
+    n->next = free_stacks;
+    free_stacks = n;
+    spin_unlock(&lock, f);
 }
 
 u64 vmm_translate(u64 virt) {

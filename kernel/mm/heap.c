@@ -13,6 +13,15 @@
  *
  * kfree() finds the header from the page the pointer lies in, so it can check
  * the pointer and detect double frees (freed objects carry a marker word).
+ *
+ * A freed small object is not reused at once: it waits in a quarantine of the
+ * last QUARANTINE frees, still marked free. A stale pointer freed again while
+ * the object waits there, or on the free list after it, is caught; without the
+ * quarantine the next allocation of its size class would get the same object
+ * back, and the stale free would free a live object. Large allocations go back
+ * to the page allocator at once, which searches for runs from where the last
+ * one ended (pmm.c), so the same pages are rarely handed back soon; that is not
+ * a guarantee.
  */
 #include <opaline/mm.h>
 #include <opaline/panic.h>
@@ -24,6 +33,9 @@
 #define HEADER_SIZE  64
 #define FREE_MARKER  0xF4EEB10CDEADBEEFULL
 #define POISON_BYTE  0xDE
+#define QUARANTINE   64            /* freed small objects held back from reuse */
+/* larger requests cannot be a page run: size + HEADER_SIZE, rounded up to pages, would wrap */
+#define MAX_LARGE    ((size_t)-1 - HEADER_SIZE - (PAGE_SIZE - 1))
 
 static const u32 class_size[] = {16, 32, 64, 128, 256, 512, 1024, 2048};
 #define NUM_CLASSES ARRAY_SIZE(class_size)
@@ -50,6 +62,8 @@ _Static_assert(sizeof(struct large) == HEADER_SIZE, "large header size");
 
 static struct slab *partial[NUM_CLASSES];
 static struct heap_stats stats;
+static void *quarantine[QUARANTINE];   /* a ring: the oldest entry leaves first */
+static unsigned quarantine_next, quarantine_used;
 
 static unsigned class_for(size_t size) {
     unsigned c = 0;
@@ -106,6 +120,7 @@ static void *kmalloc_unlocked(size_t size) {
         stats.bytes_in_use += class_size[c];
         return obj;
     }
+    if (size > MAX_LARGE) return NULL;
     u64 pages = ALIGN_UP(size + HEADER_SIZE, PAGE_SIZE) / PAGE_SIZE;
     u64 phys = pmm_alloc_pages(pages);
     if (!phys) return NULL;
@@ -132,6 +147,21 @@ size_t ksize(const void *ptr) {
     panic("ksize: %p was not allocated by kmalloc", ptr);
 }
 
+/* A small object leaves the quarantine: back on its slab's free list (it keeps its marker). */
+static void release_object(void *ptr) {
+    struct slab *s = (struct slab *)ALIGN_DOWN((u64)ptr, PAGE_SIZE);
+    u64 *obj = ptr;
+    obj[0] = (u64)s->free_list;
+    s->free_list = obj;
+    if (s->used-- == s->capacity) list_push(s);   /* was full: has room again */
+    if (s->used == 0 && (s->next || s->prev)) {   /* empty, and not the class's only slab */
+        list_remove(s);
+        s->magic = 0;
+        pmm_free_page(hhdm_to_phys(s));
+        stats.slab_pages--;
+    }
+}
+
 static void kfree_unlocked(void *ptr) {
     if (!ptr) return;
     u64 page = ALIGN_DOWN((u64)ptr, PAGE_SIZE);
@@ -146,18 +176,14 @@ static void kfree_unlocked(void *ptr) {
         u64 *obj = ptr;
         if (obj[1] == FREE_MARKER) panic("kfree: double free of %p", ptr);
         memset(obj, POISON_BYTE, size);
-        obj[0] = (u64)s->free_list;
         obj[1] = FREE_MARKER;
-        s->free_list = obj;
-        if (s->used-- == s->capacity) list_push(s);   /* was full: has room again */
         stats.live_allocations--;
         stats.bytes_in_use -= size;
-        if (s->used == 0 && (s->next || s->prev)) {   /* empty, and not the class's only slab */
-            list_remove(s);
-            s->magic = 0;
-            pmm_free_page(hhdm_to_phys(s));
-            stats.slab_pages--;
-        }
+        void *old = quarantine[quarantine_next];
+        quarantine[quarantine_next] = obj;
+        quarantine_next = (quarantine_next + 1) % QUARANTINE;
+        if (quarantine_used < QUARANTINE) quarantine_used++;
+        else release_object(old);
         return;
     }
     if (magic == LARGE_MAGIC) {

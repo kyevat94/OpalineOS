@@ -57,6 +57,36 @@ static bool test_pmm(void) {
     return true;
 }
 
+/* 3.F4: a run is searched from where the last one ended, not from page 0: a run freed below
+   is not the next one handed out. */
+static bool test_pmm_next_fit(void) {
+    u64 x = pmm_alloc_pages(2), y = pmm_alloc_pages(2);
+    if (!x || !y) FAIL("no run of 2 pages");
+    pmm_free_pages(x, 2);
+    u64 z = pmm_alloc_pages(2);
+    if (!z) FAIL("no run of 2 pages");
+    bool again = z == x;
+    pmm_free_pages(y, 2);
+    pmm_free_pages(z, 2);
+    if (again) FAIL("the run freed at %p was handed out again at once: the search starts at page 0", (void *)x);
+    return true;
+}
+
+/* 3.F13: a freed kernel stack's address range is given to the next stack of its size. */
+static bool test_stack_reuse(void) {
+    u64 a = vmm_alloc_stack(4);
+    if (!a) FAIL("no kernel stack");
+    vmm_free_stack(a, 4);
+    u64 b = vmm_alloc_stack(4);
+    if (!b) FAIL("no kernel stack");
+    for (u64 va = b - 4 * PAGE_SIZE; va < b; va += PAGE_SIZE)
+        if (vmm_translate(va) == VMM_NOT_MAPPED) FAIL("stack page %p is not mapped", (void *)va);
+    if (vmm_translate(b - 5 * PAGE_SIZE) != VMM_NOT_MAPPED) FAIL("the guard page below %p is mapped", (void *)b);
+    vmm_free_stack(b, 4);
+    if (b != a) FAIL("a freed stack range is not reused (top %p, then %p)", (void *)a, (void *)b);
+    return true;
+}
+
 static bool test_vmm(void) {
     const u64 test_virt = 0xFFFFA00000000000ULL;   /* unused part of the kernel half */
     u64 phys = pmm_alloc_page();
@@ -127,9 +157,53 @@ static bool test_heap(u64 *peak_kib) {
     return true;
 }
 
+/* 3.F5: a size whose page count would wrap gets NULL, not a small block. */
+static bool test_heap_limits(void) {
+    static const size_t sizes[] = {(size_t)-1, (size_t)-1 - 63, (size_t)-1 - 64, (size_t)-1 - PAGE_SIZE,
+                                   (size_t)-1 - 64 - PAGE_SIZE + 2};
+    for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+        void *p = kmalloc(sizes[i]);
+        if (p) {
+            size_t got = ksize(p);
+            kfree(p);
+            FAIL("kmalloc(%#lx) returned a block of %lu bytes", sizes[i], got);
+        }
+    }
+    void *p = kmalloc(16);
+    void *q = krealloc(p, (size_t)-1 - 10);
+    if (q) {   /* p is gone with it */
+        kfree(q);
+        FAIL("krealloc to %#lx bytes returned a block", (size_t)-1 - 10);
+    }
+    kfree(p);
+    return true;
+}
+
+/* 3.F6: a freed object is not handed out again at once, so a stale pointer freed again after
+   its object was reallocated is still caught as a double free (the quarantine's window). */
+static bool test_heap_quarantine(void) {
+    enum { N = 63 };
+    static void *again[N];
+    void *p = kmalloc(48);
+    if (!p) FAIL("kmalloc(48) returned NULL");
+    kfree(p);
+    bool reused = false;
+    for (int i = 0; i < N; i++) {
+        again[i] = kmalloc(48);
+        if (!again[i]) FAIL("kmalloc(48) returned NULL");
+        reused |= again[i] == p;
+    }
+    for (int i = 0; i < N; i++) kfree(again[i]);
+    if (reused) FAIL("a freed object was handed out again within %d allocations (%p)", N, p);
+    return true;
+}
+
 bool mm_selftest(void) {
     u64 peak = 0;
-    if (!test_pmm() || !test_vmm() || !test_heap(&peak)) return false;
-    kprintf("Memory self-test passed: pages, mapping and 40000 heap operations (peak %lu KiB)\n", peak);
+    /* the stack test last: the freed range's list entry stays allocated, which test_heap counts */
+    if (!test_pmm() || !test_pmm_next_fit() || !test_vmm() || !test_heap(&peak) || !test_heap_limits() ||
+        !test_heap_quarantine() || !test_stack_reuse())
+        return false;
+    kprintf("Memory self-test passed: pages, page runs, stacks, mapping, 40000 heap operations (peak %lu KiB), sizes, quarantine\n", peak);
     return true;
 }

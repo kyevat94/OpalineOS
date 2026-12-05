@@ -29,6 +29,7 @@ static u32 *refs;            /* reference count per page (HHDM pointer), right a
 static u64 page_count;       /* pages covered by the bitmap */
 static u64 total_pages, free_pages;
 static u64 search_hint;      /* word index where the next search starts */
+static u64 run_hint;         /* page where the next search for a run starts */
 
 static inline bool bit_used(u64 page) { return bitmap[page / 64] & (1ULL << (page % 64)); }
 static inline void bit_set(u64 page) { bitmap[page / 64] |= 1ULL << (page % 64); }
@@ -94,24 +95,47 @@ static u64 alloc_one(void) {
     return 0;
 }
 
-static u64 alloc_run(size_t count) {
+/* First page of a free run of `count` pages within [from, to), or page_count if there is none.
+   Whole words are tested at once: a full word (64 used pages) costs one test, not 64. */
+static u64 find_run(u64 from, u64 to, u64 count) {
     u64 run = 0;
-    for (u64 p = 0; p < page_count; p++) {
-        if (bit_used(p)) {
-            run = 0;
-            continue;
-        }
-        if (++run == count) {
-            u64 first = p + 1 - count;
-            for (u64 q = first; q <= p; q++) {
-                bit_set(q);
-                refs[q] = 1;
+    for (u64 p = from; p < to;) {
+        if (p % 64 == 0 && p + 64 <= to) {
+            u64 w = bitmap[p / 64];
+            if (w == ~0ULL) {
+                run = 0;
+                p += 64;
+                continue;
             }
-            free_pages -= count;
-            return first * PAGE_SIZE;
+            if (w == 0) {
+                run += 64;
+                p += 64;
+                if (run >= count) return p - run;
+                continue;
+            }
         }
+        if (bit_used(p)) run = 0;
+        else if (++run == count) return p + 1 - count;
+        p++;
     }
-    return 0;
+    return page_count;
+}
+
+/* Next fit: the search starts where the last run ended, not at page 0 (where the kernel's
+   long-lived allocations are), and wraps around once. */
+static u64 alloc_run(size_t count) {
+    if (count > page_count) return 0;
+    u64 start = run_hint < page_count ? run_hint : 0;
+    u64 first = find_run(start, page_count, count);
+    if (first == page_count && start) first = find_run(0, MIN(page_count, start + count - 1), count);
+    if (first == page_count) return 0;
+    for (u64 q = first; q < first + count; q++) {
+        bit_set(q);
+        refs[q] = 1;
+    }
+    free_pages -= count;
+    run_hint = first + count;
+    return first * PAGE_SIZE;
 }
 
 u64 pmm_alloc_page(void) {

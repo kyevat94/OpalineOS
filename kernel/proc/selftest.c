@@ -9,7 +9,9 @@
  *   4. mm_map refuses a writable shared mapping of a file without write permission (the mmap
  *      system call refuses it first, so no program can reach that check);
  *   5. process_by_pid gives a reference: the process stays when it is collected meanwhile;
- *   6. no memory is lost once every process ended.
+ *   6. a file's page cache: msync writes back only the pages written, and a mapping far past
+ *      the end of the file does not grow the cache's index (a file of its own, in memory);
+ *   7. no memory is lost once every process ended.
  * The programs are read from /apps on the root file system.
  */
 #include <opaline/block.h>
@@ -74,6 +76,67 @@ static bool test_map_permission(void) {
     return true;
 }
 
+/* A file of PC_PAGES pages that counts its writes; vnode_put leaves it alone (static). */
+enum { PC_PAGES = 8 };
+static u64 pc_writes, pc_write_offset;
+
+static i64 pc_read(struct vnode *v, u64 offset, void *buf, u64 len) {
+    (void)v;
+    for (u64 i = 0; i < len; i++)
+        ((u8 *)buf)[i] = offset + i < PC_PAGES * PAGE_SIZE ? (u8)((offset + i) / PAGE_SIZE + 1) : 0;
+    return (i64)len;
+}
+
+static i64 pc_write(struct vnode *v, u64 offset, const void *buf, u64 len) {
+    (void)v, (void)buf;
+    pc_writes++;
+    pc_write_offset = offset;
+    return (i64)len;
+}
+
+static int pc_stat(struct vnode *v, struct vnode_stat *out) {
+    (void)v;
+    *out = (struct vnode_stat){.mode = 0100644, .links = 1, .size = PC_PAGES * PAGE_SIZE};
+    return 0;
+}
+
+static void pc_put(struct vnode *v) { (void)v; }
+
+static const struct vnode_ops pc_ops = {.read = pc_read, .write = pc_write, .stat = pc_stat, .put = pc_put};
+
+static bool test_page_cache(void) {
+    static struct vnode file = {.type = VN_FILE, .refs = 1, .ops = &pc_ops};
+    struct mm *mm = mm_create();
+    if (!mm) FAIL("page cache: no memory for an address space");
+    u64 len = PC_PAGES * PAGE_SIZE;
+    i64 a = mm_map(mm, 0, len, PROT_READ | PROT_WRITE, MAP_SHARED, &file, 0, true);
+    if (a < 0) FAIL("page cache: mm_map returned %ld", a);
+    /* 3.F9: every page read, one written: msync writes that one only */
+    if (!mm_user_access(mm, (u64)a, len, false)) FAIL("page cache: the mapping cannot be read");
+    u8 byte = 0x5A;
+    if (!mm_write(mm, (u64)a + 3 * PAGE_SIZE + 7, &byte, 1, false)) FAIL("page cache: the mapping cannot be written");
+    pc_writes = 0;
+    int r = mm_sync(mm, (u64)a, len);
+    if (r != 0) FAIL("page cache: msync returned %d", r);
+    if (pc_writes != 1 || pc_write_offset != 3 * PAGE_SIZE)
+        FAIL("page cache: msync wrote %lu pages (the last at %#lx), expected only the page written, at %#lx",
+             pc_writes, pc_write_offset, 3 * PAGE_SIZE);
+    /* 3.F7: pages 1 GiB past the end of the file, through a private and a shared mapping */
+    u64 far = 1ULL << 30;
+    i64 p = mm_map(mm, 0, PAGE_SIZE, PROT_READ, MAP_PRIVATE, &file, far, false);
+    i64 q = mm_map(mm, 0, PAGE_SIZE, PROT_READ, MAP_SHARED, &file, far + PAGE_SIZE, false);
+    if (p < 0 || q < 0) FAIL("page cache: mm_map past the end returned %ld and %ld", p, q);
+    if (!mm_user_access(mm, (u64)p, PAGE_SIZE, false) || !mm_user_access(mm, (u64)q, PAGE_SIZE, false))
+        FAIL("page cache: a mapping past the end of the file cannot be read");
+    u64 count = file.memobj ? file.memobj->count : 0;
+    if (count > PC_PAGES)
+        FAIL("page cache: its index has %lu entries for a file of %u pages (mappings 1 GiB past the end)", count,
+             PC_PAGES);
+    mm_put(mm);
+    if (file.memobj) FAIL("page cache: still there after the last mapping went");
+    return true;
+}
+
 /* kill() and the like find a process by its id, and it may end and be collected before they use it.
    The kernel does here what another thread's wait would do, between the lookup and the use. */
 static bool test_process_reference(void) {
@@ -130,6 +193,7 @@ bool user_selftest(void) {
 
     if (!test_map_permission()) return false;
     if (!test_process_reference()) return false;
+    if (!test_page_cache()) return false;
 
     pmm_get_stats(&after);
     struct heap_stats hs;
@@ -140,7 +204,7 @@ bool user_selftest(void) {
              after.free_pages, cached);
 
     console_set_color(COLOR_TEXT);
-    kprintf("User-space self-test passed: 6 processes, 3 crashes contained, no memory lost\n");
+    kprintf("User-space self-test passed: 6 processes, 3 crashes contained, page cache, no memory lost\n");
     return true;
 }
 

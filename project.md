@@ -1237,6 +1237,22 @@ próprio commit.
   antes de um envio acima do limite. Isso importa para a E8: o compositor provavelmente vai passar os buffers
   das janelas por sockets unix com `SCM_RIGHTS`. Testes: `test_socket_refs` do `posixtest`, **640**
   verificações (638 digitado no shell). Relatório: [`reports/e7.12-sockets.md`](reports/e7.12-sockets.md).
+- **E7.16 — memória**: o `alloc_run`, que acha sequências de páginas físicas, testava o bitmap bit a bit a
+  partir da página 0, com interrupções desligadas; agora começa de onde a última sequência terminou e dá a
+  volta uma vez (*next fit*), testando uma palavra inteira de 64 páginas de uma vez quando pode. O cache de
+  páginas de um arquivo (`memobj_page`) crescia o vetor de páginas até qualquer deslocamento que um mapeamento
+  pedisse (1 TiB depois do fim pedia 2 GiB); agora para no tamanho do arquivo, e uma página depois do fim é uma
+  página zerada só daquele mapeamento (o Linux manda `SIGBUS`). As páginas compartilhadas de um arquivo são
+  mapeadas só para leitura até a primeira escrita, que as marca como sujas (`PAGE_DIRTY`, o bit 0 da entrada do
+  vetor); o `msync` e o último `munmap` só gravam as sujas (gravavam todas), e o `msync` grava sem segurar o
+  `mm->lock`. As marcas só somem quando sai o último mapeamento compartilhado: sem mapa reverso, não há como
+  proteger de novo uma entrada gravável de outro espaço de endereçamento. As faixas de endereço das pilhas do
+  kernel liberadas vão para uma lista e são reusadas. O `kmalloc` devolve `NULL` para um tamanho cuja soma com
+  o cabeçalho daria a volta em 2^64. Objetos pequenos liberados esperam numa quarentena das últimas 64
+  liberações, ainda marcados como livres, e uma segunda liberação de um ponteiro velho é pega nesse intervalo
+  (blocos grandes não entram). Testes: seis verificações novas nos autotestes de boot (memória e espaço de
+  usuário; as do cache usam um arquivo próprio, na memória, que conta suas gravações); o `posixtest` fica em
+  **640**. Relatório: [`reports/e7.16-memory.md`](reports/e7.16-memory.md).
 
 ### 10.2 Geral
 
