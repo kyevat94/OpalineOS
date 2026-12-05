@@ -1,6 +1,6 @@
 # OpalineOS — E7 sub-stages
 
-As of 2026-12-04 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
+As of 2026-12-05 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
 
 One page about every sub-stage of E7: what it delivered, how it was verified, and what is left. The
 details are in each sub-stage's own report, and the dates and commits of every change in
@@ -31,7 +31,7 @@ above.
 | E7.13 | Shell | pending | | | |
 | E7.14 | VFS | pending | | | |
 | E7.15 | Processes and signals | pending | | | |
-| E7.16 | Memory | pending | | | |
+| E7.16 | Memory | done | 2026-12-05 | `bdc2fff` (branch `e7.16-memory`, local) | [`e7.16-memory.md`](e7.16-memory.md) |
 | E7.17 | Drivers and hardware | pending | | | |
 | E7.18 | Console and terminal | pending | | | |
 | E7.19 | Build and tests | pending | | | |
@@ -39,17 +39,17 @@ above.
 ## Progress
 
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
-- Fixing the review (E7.6 to E7.19, plus the fast boot): **8 of 15** done.
+- Fixing the review (E7.6 to E7.19, plus the fast boot): **9 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **27** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
-  7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, 5.3, 8.1 and 8.2), **91** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
+  missed). **33** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
+  7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, 5.3, 8.1, 8.2, 3.F4, 3.F7, 3.F9, 3.F13, 3.F5 and 3.F6), **85** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | 631 at boot, 629 typed in the shell | **640** at boot, 638 typed in the shell |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | 21 | **21** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | **owed** (joint run with E7.16 and E7.14) |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 | E7.16 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | 631 at boot, 629 typed in the shell | 640 at boot, 638 typed in the shell | **640** at boot (unchanged) |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | 21 | 21 | **21** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | owed (joint run with E7.16 and E7.14) | **owed** (joint run with E7.12 and E7.14) |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** |
 | Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
@@ -267,6 +267,26 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   interrupts off (no E8-like load was run); read in the code.
 - **Full suite:** owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together. Two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
 
+### E7.16 — memory: page runs, the page cache, stacks and the heap (2026-12-05)
+
+- **Findings:** 3.F4 and 3.F7, rated medium, 3.F9, 3.F13, 3.F5 and 3.F6, low.
+- **Problem:** runs of pages were searched bit by bit from page 0 with interrupts off; a file's page cache grew
+  its index to any offset a mapping touched (1 TiB past the end asked for 2 GiB); `msync` and the last shared
+  `munmap` wrote back every cached page, read or written, `msync` under `mm->lock`; freed kernel stack ranges
+  were never reused; a size near 2^64 wrapped to a one-page block; a freed object came back at the next
+  allocation of its class, so a stale double free freed a live object unseen.
+- **Fix:** next fit from where the last run ended, whole bitmap words at a time; the cache's index stops at the
+  file's size (a page past the end is a private zero page; Linux sends `SIGBUS`); a file's shared pages are
+  mapped read-only until written and only dirty pages are written back (the marks stay until the last shared
+  mapping goes: no reverse map), `msync` without `mm->lock`; freed stack ranges go on a list and are reused;
+  `kmalloc` gives `NULL` for a size that would wrap; freed small objects wait in a quarantine of 64.
+- **Negative gates (QEMU):** 6, each failing its own new boot self-test (memory: next fit, sizes, quarantine,
+  stacks; user space: the page cache's writes and its index). No new `posixtest` check (640).
+- **Not proven by a test:** how long a run search keeps interrupts off; several address spaces writing one shared
+  file; `msync` racing a fault in another thread; large blocks are not quarantined.
+- **Full suite:** owed: one run on `main` with E7.12, E7.16 and E7.14 merged. `qemu/boot` and `vbox/boot` pass on
+  the final code (one earlier QEMU run lost E7.10's getrandom timing check, as in E7.12; the next passed).
+
 ## Pending sub-stages
 
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
@@ -285,13 +305,15 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
 | **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race; name composition handles only a pair of adjacent code points; EFS3 copies user memory under its mutex (a fault there can panic) | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13, 6.5, and an open point of E7.10 | medium |
 | **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND; `setrlimit` ignored | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1, 5.6 | medium |
-| **E7.16** Memory | Bitmap scan from page 0; cache index not limited by the file size; sync does not track dirty pages; stack ranges never reused; heap sum can wrap; double-free detection is cleared on reuse | 3.F4, 3.F7, 3.F9, 3.F13, 3.F5, 3.F6 | medium |
 | **E7.17** Drivers and hardware | AHCI timeout and error recovery; unbounded keyboard drain; PCI; NMI; CR4 SSE bits; ACPI; APIC; bootloader; the boot page tables have no NX; GPT entry sizes | 8.3, M8.1, M8.2, 8.6, 8.7, 8.9, 8.10, 2.4, 2.6, 2.10, 2.7, 2.8, 2.12, 1.2, 1.10, M1.1, 1.11, 6.6 | medium (real hardware) |
 | **E7.18** Console and terminal | OSC titles; wide characters; overlong UTF-8; `int3` gives SIGSEGV; terminal; RTC; font | 2.1, 2.2, 2.5, 9.8, 9.9, 9.14, 2.3, 2.11, and part 2's note on UTF-8 decoding | low |
 | **E7.19** Build and tests | musl's completion marker and flag tracking; an FPU check that cannot fail; the cpython harness accepts a module that ran no test; harness; `uvm` self-test; `efs3.py` (indirect block rule, sparse files, directory checks); `put_number` of the old libc | 1.1, 1.4, 1.5, 1.6, 1.7, 1.9, 1.12, 10.1, 10.3, 10.4, 10.5, 10.7, 10.8, 10.10, 10.11, 10.12, M10.1, 3.F8, 7.4, 7.7, 7.8, M9.3 | medium |
 
 ## Open points
 
+- **Shared anonymous memory** still grows its page array to the highest page touched (a 1 TiB
+  `MAP_SHARED | MAP_ANONYMOUS` mapping touched at its end asks for 2 GiB with interrupts off): 3.F7's bound is the
+  file's size, and such memory has no file. Not in the review; found in E7.16. A sparse index would fix it.
 - **EFS3 touches user memory under its mutex** (`data_read`, `data_write`): a fault there that reads a file of
   the same file system takes the mutex again and panics, and `mm->lock` is taken after the file system's lock.
   Not in the review; found in E7.10 by reading only (a mutex, not interrupts off); **placed in E7.14**
