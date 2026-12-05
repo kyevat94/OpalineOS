@@ -1,6 +1,6 @@
 # OpalineOS — E7 sub-stages
 
-As of 2026-12-03 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
+As of 2026-12-04 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
 
 One page about every sub-stage of E7: what it delivered, how it was verified, and what is left. The
 details are in each sub-stage's own report, and the dates and commits of every change in
@@ -27,7 +27,7 @@ above.
 | E7.10 | Sleeping with interrupts off | done | 2026-12-02 | `bad35dd` | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
 | E7.11 | EFS3 journal and errors | done | 2026-12-03 | `3b00153` | [`e7.11-journal.md`](e7.11-journal.md) |
 | `posixtest` in the shell | Test fix: `posixtest` typed in the shell | done | 2026-12-03 | `3765ccf` | [`e7-posixtest-shell.md`](e7-posixtest-shell.md) |
-| E7.12 | Sockets | pending | | | |
+| E7.12 | Sockets | done | 2026-12-04 | this commit (local) | [`e7.12-sockets.md`](e7.12-sockets.md) |
 | E7.13 | Shell | pending | | | |
 | E7.14 | VFS | pending | | | |
 | E7.15 | Processes and signals | pending | | | |
@@ -39,18 +39,18 @@ above.
 ## Progress
 
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
-- Fixing the review (E7.6 to E7.19, plus the fast boot): **7 of 15** done.
+- Fixing the review (E7.6 to E7.19, plus the fast boot): **8 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **24** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
-  7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5 and 7.6), **94** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
+  missed). **27** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
+  7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, 5.3, 8.1 and 8.2), **91** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | **631** at boot, 629 typed in the shell |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | **21** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | **21 of 21, single run** | 21 of 21, single run |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | **41** | **41** |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | 631 at boot, 629 typed in the shell | **640** at boot, 638 typed in the shell |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | 21 | **21** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | **owed** (joint run with E7.16 and E7.14) |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
@@ -246,6 +246,27 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   with 17 failures, without the session-leader guard with 1.
 - **Full suite:** 21 of 21 in a single run on the final code (about 1 h 44 min, nothing else running; 41 CPython modules pass, `test_tarfile` 2203 s, `powercut` 1608 s, `shell` 96 s with `posixtest`); the `kernel/`, `tests/` and `tools/` diff was the same before and after.
 
+### E7.12 — sockets: address lengths and descriptors in flight (2026-12-04)
+
+- **Findings:** 5.3, rated medium (latent critical), 8.1, medium, and 8.2, low.
+- **Problem:** `get_sockaddr` checked the low 32 bits of an address length but checked and copied all 64 into a
+  133-byte stack buffer (a latent kernel stack overflow, stopped today by `user_ok`; `bind` with `2^32 + n`
+  failed with `EFAULT` where Linux binds). Sockets passed over themselves or in a cycle with `SCM_RIGHTS` were
+  never freed (no collector), with their queues and every file in them. Descriptors in flight were neither
+  counted nor limited, and each message held a 2 KiB array.
+- **Fix:** the length is an `int` for the check and the copy, and `sendto` with an `int` length 0 sends to the
+  peer. Descriptors in flight are counted per socket and per user; a non-root user over `RLIMIT_NOFILE` (256)
+  gets `ETOOMANYREFS`, as Linux's `too_many_unix_fds`; the array holds only what was sent. `unix_gc`, Linux's
+  collector algorithm (until 6.9), runs at the release of any socket while some are in flight and frees the
+  queues of sockets that only unreachable queues hold, a listener's pending connections included.
+- **Negative gates (QEMU and VirtualBox):** 8, each failing its own check in both: the 64-bit length
+  (`EFAULT`), `sendto` with an `int` 0, no collection, no marking from reachable sockets, no scan of pending
+  connections, every socket in flight a candidate, no limit, and a user count that never goes down. 9 new
+  `posixtest` checks (640).
+- **Not proven by a test:** the 16000-socket trigger, the smaller arrays, and a long collection's time with
+  interrupts off (no E8-like load was run); read in the code.
+- **Full suite:** owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together. Two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
+
 ## Pending sub-stages
 
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
@@ -261,7 +282,6 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
 
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
-| **E7.12** Sockets | `get_sockaddr` copies a 64-bit length to a stack buffer (latent overflow); `SCM_RIGHTS` cycles leak; descriptors in flight are not counted | 5.3, 8.1, 8.2 | medium (latent critical) |
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
 | **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race; name composition handles only a pair of adjacent code points; EFS3 copies user memory under its mutex (a fault there can panic) | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13, 6.5, and an open point of E7.10 | medium |
 | **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND; `setrlimit` ignored | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1, 5.6 | medium |
@@ -295,5 +315,8 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
   `CLONE_PARENT_SETTID`, return `EFAULT`; Linux ignores both. Noticed in E7.7; for E7.15.
 - **`libpython3.14.so` differs** between the clean and the incremental build, for a reason not established
   (E7.6). The clean image was tested and passes.
+- **`sendto` and `recvfrom` data lengths** are not cut to `INT_MAX` as Linux does (a length past the mapping is
+  `EFAULT` either way, but a big mapped buffer is pre-faulted page by page). Not in the review; noticed in E7.12;
+  for E7.15 or E7.19.
 - **Known since E7.5** and not from the review: see "Recorded for later" in
   [`e7-cpython.md`](e7-cpython.md).

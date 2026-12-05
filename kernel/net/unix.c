@@ -25,6 +25,15 @@
  * Everything below is changed with interrupts off (one CPU), and user memory is only touched with
  * them on: a message is filled before it is queued and emptied after it is taken off the queue
  * (or through a bounce buffer for a stream read or a peek), as a user access may fault and sleep.
+ *
+ * Descriptors in flight (SCM_RIGHTS, queued and not yet received) are counted, as Linux counts them:
+ * per socket whose file is in flight (s->inflight, and the sockets with any are on inflight_list),
+ * and per user that sent them (struct unix_ucount: more than RLIMIT_NOFILE, and a non-root sender
+ * gets ETOOMANYREFS). A socket whose file is held only by messages in flight can be reached only by
+ * receiving those messages; when they are all in queues of sockets like it (sockets passed over
+ * themselves, or in a cycle), nothing can ever receive them and nothing frees them. unix_gc, Linux's
+ * garbage collector for them (net/unix/garbage.c, the algorithm Linux had until 6.9), finds such
+ * sockets and frees their queues, which drops the last references to their files.
  */
 #include <opaline/cred.h>
 #include <opaline/errno.h>
@@ -61,6 +70,7 @@ struct umsg {
     struct sock_cred cred;       /* the sender's process and real ids (SCM_CREDENTIALS) */
     struct file **fds;           /* descriptors passed with it (SCM_RIGHTS: a record boundary) */
     u32 nfds;
+    u32 fd_uid;                  /* the sender's real uid: whose count of descriptors in flight they are */
     u8 data[];
 };
 
@@ -86,6 +96,12 @@ struct usock {
     u64 rcvtimeo, sndtimeo;      /* SO_RCVTIMEO, SO_SNDTIMEO in ns (0: none) */
     bool passcred, reuseaddr, keepalive, linger_on;
     int linger, rcvlowat;
+    u32 inflight;                /* entries of its file in queued messages (SCM_RIGHTS) */
+    struct file *inflight_file;  /* that file (while inflight > 0) */
+    struct usock *if_next, *if_prev;   /* inflight_list, while inflight > 0 */
+    u32 gc_count;                /* unix_gc: inflight less the entries in other candidates' queues */
+    bool gc_cand;                /* unix_gc: a candidate not (yet) found reachable */
+    struct usock *gc_next;       /* unix_gc: its list of reachable sockets to scan */
 };
 
 static struct usock *bound_list;   /* every bound socket */
@@ -95,6 +111,19 @@ static const struct vnode_ops unix_ops;
 static u16 family_of(const struct sock_addr *a) { return (u16)(a->data[0] | a->data[1] << 8); }
 
 static u64 live_sockets;
+
+/* Descriptors in flight (interrupts off): the sockets whose files are, and each user's count */
+struct unix_ucount {
+    struct unix_ucount *next;
+    u32 uid, n;
+};
+
+static struct usock *inflight_list;
+static u64 inflight_sockets;     /* on inflight_list */
+static struct unix_ucount *ucounts;
+static bool gc_running;
+
+#define UNIX_INFLIGHT_TRIGGER_GC 16000   /* Linux's: so many sockets in flight start a collection */
 
 u64 unix_socket_count(void) { return __atomic_load_n(&live_sockets, __ATOMIC_ACQUIRE); }
 
@@ -122,7 +151,65 @@ static struct umsg *msg_new(const struct usock *s, u64 len) {
     m->cred = (struct sock_cred){.pid = thread_current()->process->pid, .uid = cr->uid, .gid = cr->gid};
     m->fds = NULL;
     m->nfds = 0;
+    m->fd_uid = cr->uid;
     return m;
+}
+
+static struct usock *sock_of(struct file *f);
+
+static struct unix_ucount *ucount_of(u32 uid) {
+    struct unix_ucount *u = ucounts;
+    while (u && u->uid != uid) u = u->next;
+    return u;
+}
+
+/* m's descriptors are queued (interrupts off): counted for the sockets among them and for the
+   sender's user, whose count is *spare when it had none (made by unix_sendmsg) */
+static void inflight_add(const struct umsg *m, struct unix_ucount **spare) {
+    for (u32 i = 0; i < m->nfds; i++) {
+        struct usock *t = sock_of(m->fds[i]);
+        if (!t) continue;
+        if (!t->inflight++) {
+            t->if_prev = NULL;
+            t->if_next = inflight_list;
+            if (inflight_list) inflight_list->if_prev = t;
+            inflight_list = t;
+            inflight_sockets++;
+        }
+        t->inflight_file = m->fds[i];
+    }
+    struct unix_ucount *u = ucount_of(m->fd_uid);
+    if (!u) {
+        u = *spare;
+        *spare = NULL;
+        u->uid = m->fd_uid;
+        u->n = 0;
+        u->next = ucounts;
+        ucounts = u;
+    }
+    u->n += m->nfds;
+}
+
+/* A message's descriptors leave the queues: received, or freed with the message (interrupts off) */
+static void inflight_del(const struct umsg *m) {
+    for (u32 i = 0; i < m->nfds; i++) {
+        struct usock *t = sock_of(m->fds[i]);
+        if (!t || --t->inflight) continue;
+        if (t->if_prev) t->if_prev->if_next = t->if_next;
+        else inflight_list = t->if_next;
+        if (t->if_next) t->if_next->if_prev = t->if_prev;
+        t->if_next = t->if_prev = NULL;
+        t->inflight_file = NULL;
+        inflight_sockets--;
+    }
+    struct unix_ucount **pp = &ucounts;
+    while ((*pp)->uid != m->fd_uid) pp = &(*pp)->next;
+    struct unix_ucount *u = *pp;
+    u->n -= m->nfds;
+    if (!u->n) {
+        *pp = u->next;
+        kfree(u);
+    }
 }
 
 /* Frees a list of messages (interrupts on: passed descriptors will be put here) */
@@ -134,6 +221,11 @@ void unix_put_fds(struct file **fds, u32 n) {
 static void msg_free(struct umsg *m) {
     while (m) {
         struct umsg *n = m->next;
+        if (m->nfds) {   /* every message with descriptors was queued, so counted */
+            u64 f = irq_save();
+            inflight_del(m);
+            irq_restore(f);
+        }
         unix_put_fds(m->fds, m->nfds);
         kfree(m);
         m = n;
@@ -227,6 +319,7 @@ static void take_fds(struct umsg *m, struct unix_msg *um, struct file **pk) {
         um->fds = pk;
         return;
     }
+    inflight_del(m);
     um->fds = m->fds;
     m->fds = NULL;
     m->nfds = 0;
@@ -237,6 +330,100 @@ static bool cred_eq(const struct sock_cred *a, const struct sock_cred *b) {
 }
 
 static struct usock *sock_of(struct file *f) { return f->vn->ops == &unix_ops ? f->vn->priv : NULL; }
+
+/* ---- the garbage collector of sockets in flight (unix_gc) ---- */
+
+/* Calls fn for each socket among the descriptors queued in s's receive queue, and, for a listener,
+   in the queues of its connections not yet accepted (they come with it: only accept() reaches them) */
+static void gc_scan(struct usock *s, void (*fn)(struct usock *, struct usock **), struct usock **work) {
+    struct usock *e = s->state == US_LISTENING ? s->bl_head : NULL;
+    for (struct usock *q = s; q; q = q == s ? e : q->bl_next)
+        for (struct umsg *m = q->q_head; m; m = m->next)
+            for (u32 i = 0; i < m->nfds; i++) {
+                struct usock *t = sock_of(m->fds[i]);
+                if (t && t->gc_cand) fn(t, work);
+            }
+}
+
+static void gc_dec(struct usock *t, struct usock **work) {
+    (void)work;
+    t->gc_count--;
+}
+
+static void gc_reach(struct usock *t, struct usock **work) {
+    t->gc_cand = false;
+    t->gc_next = *work;
+    *work = t;
+}
+
+/* Moves s's queue to the end of the list *tail points at (interrupts off) */
+static void gc_take_queue(struct usock *s, struct umsg ***tail) {
+    if (!s->q_head) return;
+    **tail = s->q_head;
+    *tail = &s->q_tail->next;
+    s->q_head = s->q_tail = NULL;
+    s->q_len = s->q_bytes = 0;
+}
+
+/* With interrupts off, so nothing changes meanwhile: the candidates are the sockets in flight whose
+   file has no other reference (no descriptor, no call using it, no peek) and whose vnode has no other
+   file. Each entry of a candidate in another candidate's queue is subtracted from its count; one with
+   entries left is held by a queue that something can still read, so it is reachable, and so is every
+   candidate in the queue of a reachable one. The others are garbage: their queues (and those of their
+   connections not yet accepted) are taken, and freed with interrupts on, which puts their files and
+   releases them. Not run inside itself (the release of a socket starts one). */
+static void unix_gc(void) {
+    u64 f = irq_save();
+    if (gc_running || !inflight_list) {
+        irq_restore(f);
+        return;
+    }
+    gc_running = true;
+    for (struct usock *s = inflight_list; s; s = s->if_next) {
+        struct file *fl = s->inflight_file;
+        s->gc_cand = fl->refs == (int)s->inflight && fl->vn->refs == 1;
+        s->gc_count = s->inflight;
+    }
+    for (struct usock *s = inflight_list; s; s = s->if_next)
+        if (s->gc_cand) gc_scan(s, gc_dec, NULL);
+    struct usock *work = NULL;
+    for (struct usock *s = inflight_list; s; s = s->if_next)
+        if (s->gc_cand && s->gc_count) gc_reach(s, &work);
+    while (work) {
+        struct usock *s = work;
+        work = s->gc_next;
+        gc_scan(s, gc_reach, &work);
+    }
+    struct umsg *hit = NULL, **tail = &hit;
+    for (struct usock *s = inflight_list; s; s = s->if_next) {
+        if (!s->gc_cand) continue;
+        s->gc_cand = false;
+        gc_take_queue(s, &tail);
+        if (s->state == US_LISTENING)
+            for (struct usock *e = s->bl_head; e; e = e->bl_next) gc_take_queue(e, &tail);
+    }
+    irq_restore(f);
+    msg_free(hit);
+    f = irq_save();
+    gc_running = false;
+    irq_restore(f);
+}
+
+/* Before a send with descriptors: a collection when too many sockets are in flight, or when the
+   sender's user is over its limit (what it sent may be garbage); then -ETOOMANYREFS if it still is */
+static int inflight_check(void) {
+    const struct cred *c = cred_current();
+    for (int pass = 0;; pass++) {
+        u64 f = irq_save();
+        bool many = inflight_sockets > UNIX_INFLIGHT_TRIGGER_GC;
+        struct unix_ucount *u = ucount_of(c->uid);
+        bool over = c->euid != 0 && u && u->n > PROCESS_MAX_FDS;   /* RLIMIT_NOFILE */
+        irq_restore(f);
+        if (!over && (!many || pass)) return 0;
+        if (pass) return -ETOOMANYREFS;
+        unix_gc();
+    }
+}
 
 /* The socket's name as getsockname() reports it: unnamed is the family alone (length 2). */
 static void name_of(const struct usock *s, struct sock_addr *out) {
@@ -489,6 +676,7 @@ static i64 stream_send(struct usock *s, struct unix_msg *um, int flags) {
             m->nfds = um->nfds;
             um->fds = NULL;
             um->nfds = 0;
+            if (m->nfds) inflight_add(m, &um->uc_spare);
             q_push(o, m);
         }
         done += want;
@@ -579,6 +767,7 @@ static i64 dgram_send(struct usock *s, struct unix_msg *um, const struct sock_ad
         m->nfds = um->nfds;
         um->fds = NULL;
         um->nfds = 0;
+        if (m->nfds) inflight_add(m, &um->uc_spare);
         q_push(o, m);
         m = NULL;
     }
@@ -746,6 +935,7 @@ static void unix_vn_release(struct vnode *v) {
     usock_release(s, false);
     usock_put(s);
     kfree(v);
+    if (__atomic_load_n(&inflight_sockets, __ATOMIC_RELAXED)) unix_gc();   /* as Linux's unix_release_sock */
 }
 
 static const struct vnode_ops unix_ops = {
@@ -1080,11 +1270,18 @@ i64 unix_sendmsg(struct file *f, struct unix_msg *um, int flags, const struct so
     if (!s) return -ENOTSOCK;
     if (flags & MSG_OOB) return -EOPNOTSUPP;
     if (to && s->type == SOCK_STREAM) return s->state == US_CONNECTED ? -EISCONN : -EOPNOTSUPP;
+    if (um->nfds) {
+        int e = inflight_check();
+        if (e) return e;
+        if (!(um->uc_spare = kmalloc(sizeof *um->uc_spare))) return -ENOMEM;
+    }
     struct thread *t = thread_current();
     bool nb = t->io_nonblock;
     t->io_nonblock = (f->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT);
     i64 r = sock_send(s, um, flags, to);
     t->io_nonblock = nb;
+    kfree(um->uc_spare);
+    um->uc_spare = NULL;
     return r;
 }
 

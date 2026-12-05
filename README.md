@@ -16,7 +16,7 @@ system's GUI toolkit.
 > skipped test listed under its reason in
 > [`tests/python/cpython_tests.txt`](tests/python/cpython_tests.txt). A normal boot goes straight to
 > the shell (about 4 s in QEMU); with `selftest` on the boot command line, self-tests for memory,
-> scheduling, user space, files, EFS3 and POSIX (631 checks) run first, and every automated boot test
+> scheduling, user space, files, EFS3 and POSIX (640 checks) run first, and every automated boot test
 > passes it.
 
 ![Python REPL](docs/screenshots/e7-repl.png)

@@ -5274,6 +5274,168 @@ static void test_irq_sleep(void) {
     CHECK(decided && ran, "another thread runs during a long getrandom: interrupts stay on");
 }
 
+/* ---- E7.12: socket address lengths, descriptors in flight ---- */
+
+/* An abstract AF_UNIX name ("\0" + name); its length */
+static socklen_t abstract_name(struct sockaddr_un *a, const char *name) {
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    size_t n = strlen(name);
+    memcpy(a->sun_path + 1, name, n);
+    return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+}
+
+/* Closes a new socket: the release of a socket starts the kernel's collection of sockets in flight */
+static void release_a_socket(void) {
+    int t = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (t >= 0) close(t);
+}
+
+/* Sends four descriptors per message on a non-blocking socket until a send fails: the messages sent */
+static int send_until_refused(int s, const int *four, int *err) {
+    int n = 0;
+    while (n < 100 && send_fds(s, four, 4, "x") == 1) n++;
+    *err = errno;
+    return n;
+}
+
+/* As uid 1000: 65 messages of four descriptors are sent (the 65th makes 260 in flight, more than
+   RLIMIT_NOFILE's 256), the 66th is ETOOMANYREFS; receiving one message lets one more go; closing the
+   sockets frees the count. 0 if all of it held. */
+static int inflight_limit_child(void) {
+    if (setgid(1000) || setuid(1000)) return 1;
+    int pp[2], sv[2], err = 0, got[4], fl = 0;
+    if (pipe(pp) || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) || fcntl(sv[0], F_SETFL, O_NONBLOCK)) return 2;
+    int four[4] = {pp[0], pp[0], pp[0], pp[0]};
+    int n = send_until_refused(sv[0], four, &err);
+    if (n != 65 || err != ETOOMANYREFS) {
+        printf("  (uid 1000: %d messages sent, then errno %d)\n", n, err);
+        return 3;
+    }
+    if (recv_fds(sv[1], got, 4, 0, &fl) != 4) return 4;
+    for (int i = 0; i < 4; i++) close(got[i]);
+    if (send_fds(sv[0], four, 4, "x") != 1) return 5;
+    if (send_fds(sv[0], four, 4, "x") != -1 || errno != ETOOMANYREFS) return 6;
+    close(sv[0]);
+    close(sv[1]);
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) || fcntl(sv[0], F_SETFL, O_NONBLOCK)) return 7;
+    n = send_until_refused(sv[0], four, &err);
+    if (n != 65 || err != ETOOMANYREFS) {
+        printf("  (uid 1000, after closing the first pair: %d messages sent, then errno %d)\n", n, err);
+        return 8;
+    }
+    return 0;
+}
+
+static void test_socket_refs(void) {
+    puts("sockets: address lengths and descriptors in flight:");
+    /* An address length is an int (Linux's move_addr_to_kernel): the upper half of the 64-bit register
+       is not looked at, for the check nor for the copy. */
+    struct sockaddr_un a;
+    socklen_t alen = abstract_name(&a, "e712-len");
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0), c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    long r1 = syscall(SYS_bind, s, &a, (1UL << 32) + alen);
+    CHECK(s >= 0 && r1 == 0, "bind with an addrlen of 2^32 + n: n counts (the length is an int)");
+    long r2 = syscall(SYS_connect, c, &a, (1UL << 32) + alen);
+    long r3 = syscall(SYS_sendto, c, "p", 1, 0, &a, (1UL << 32) + alen);
+    long r4 = syscall(SYS_sendto, c, "q", 1, 0, &a, 1UL << 32);   /* an int 0: no address, the peer */
+    char buf[2] = {0, 0};
+    long r5 = recv(s, buf, 1, MSG_DONTWAIT), r6 = recv(s, buf + 1, 1, MSG_DONTWAIT);
+    CHECK(r2 == 0 && r3 == 1 && r4 == 1 && r5 == 1 && r6 == 1 && !memcmp(buf, "pq", 2),
+          "connect and sendto with an address length of 2^32 + n, and of 2^32 (no address)");
+    long r7 = syscall(SYS_bind, c, &a, (1UL << 32) + sizeof(struct sockaddr_storage) + 1);
+    CHECK(r7 == -1 && errno == EINVAL, "bind with an addrlen of 2^32 + 129: EINVAL");
+    close(s);
+    close(c);
+
+    /* Two sockets passed over themselves (each one's file is queued on the other): nothing can receive
+       them, so the collector frees them at the next release of a socket, with their name. */
+    int p[2], fl = 0, got[4];
+    struct sockaddr_un n;
+    socklen_t nlen = abstract_name(&n, "e712-cycle");
+    int ok = socketpair(AF_UNIX, SOCK_DGRAM, 0, p) == 0 && bind(p[0], (struct sockaddr *)&n, nlen) == 0 &&
+             send_fds(p[0], &p[0], 1, "a") == 1 && send_fds(p[1], &p[1], 1, "b") == 1;
+    close(p[0]);
+    close(p[1]);
+    release_a_socket();
+    int nb = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int rebound = bind(nb, (struct sockaddr *)&n, nlen) == 0;
+    CHECK(ok && rebound, "a cycle of sockets passed over themselves (SCM_RIGHTS) is freed: its name binds again");
+    close(nb);
+
+    /* Reachable ones are kept: d is queued on c, c on b, and b has a descriptor; d's queue holds a byte.
+       After a collection, b gives c, c gives d, d still has its byte, and d still sends to c. */
+    int ab[2], cd[2], c2 = -1, d2 = -1;
+    ok = socketpair(AF_UNIX, SOCK_DGRAM, 0, ab) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, cd) == 0 &&
+         send(cd[0], "w", 1, 0) == 1 && send_fds(cd[1], &cd[1], 1, "d") == 1 && send_fds(ab[0], &cd[0], 1, "c") == 1;
+    close(cd[0]);
+    close(cd[1]);
+    release_a_socket();
+    if (ok && recv_fds(ab[1], got, 1, MSG_DONTWAIT, &fl) == 1) c2 = got[0];
+    if (c2 >= 0 && recv_fds(c2, got, 1, MSG_DONTWAIT, &fl) == 1) d2 = got[0];
+    char z = 0, w = 0;
+    int works = d2 >= 0 && recv(d2, &w, 1, MSG_DONTWAIT) == 1 && w == 'w' && write(d2, "z", 1) == 1 &&
+                recv(c2, &z, 1, MSG_DONTWAIT) == 1 && z == 'z';
+    CHECK(ok && works, "sockets in flight that a descriptor still reaches are kept by the collection");
+    close(ab[0]);
+    close(ab[1]);
+    if (c2 >= 0) close(c2);
+    if (d2 >= 0) close(d2);
+
+    /* A cycle that one descriptor still holds is kept: x and y are queued on each other, x stays open */
+    int xy[2], y2 = -1, x2 = -1;
+    ok = socketpair(AF_UNIX, SOCK_DGRAM, 0, xy) == 0 && send_fds(xy[0], &xy[0], 1, "x") == 1 &&
+         send_fds(xy[1], &xy[1], 1, "y") == 1;
+    close(xy[1]);
+    release_a_socket();
+    if (ok && recv_fds(xy[0], got, 1, MSG_DONTWAIT, &fl) == 1) y2 = got[0];
+    if (y2 >= 0 && recv_fds(y2, got, 1, MSG_DONTWAIT, &fl) == 1) x2 = got[0];
+    CHECK(ok && y2 >= 0 && x2 >= 0, "a cycle that a descriptor still holds is kept by the collection");
+    close(xy[0]);
+    if (y2 >= 0) close(y2);
+    if (x2 >= 0) close(x2);
+
+    /* A listener whose file is queued only on a connection it has not accepted: only accept() could
+       reach that queue, so it is garbage too. Its client then finds the connection reset. */
+    struct sockaddr_un ln;
+    socklen_t lnlen = abstract_name(&ln, "e712-listener");
+    int l = socket(AF_UNIX, SOCK_STREAM, 0), cl = socket(AF_UNIX, SOCK_STREAM, 0);
+    ok = l >= 0 && cl >= 0 && bind(l, (struct sockaddr *)&ln, lnlen) == 0 && listen(l, 1) == 0 &&
+         connect(cl, (struct sockaddr *)&ln, lnlen) == 0 && send_fds(cl, &l, 1, "l") == 1;
+    close(l);
+    release_a_socket();
+    char y;
+    errno = 0;
+    long rr = recv(cl, &y, 1, MSG_DONTWAIT);
+    int reset = rr == -1 && errno == ECONNRESET;
+    nb = socket(AF_UNIX, SOCK_STREAM, 0);
+    rebound = bind(nb, (struct sockaddr *)&ln, lnlen) == 0;
+    CHECK(ok && reset && rebound,
+          "a listener queued only on a connection it never accepted is freed: the client gets ECONNRESET");
+    close(nb);
+    close(cl);
+
+    /* Descriptors in flight are limited per user, as Linux's too_many_unix_fds; root is not limited */
+    pid_t pid = fork();
+    if (pid == 0) _exit(inflight_limit_child());
+    int st = 0;
+    waitpid(pid, &st, 0);
+    CHECK(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "more than RLIMIT_NOFILE descriptors in flight: ETOOMANYREFS, freed when received or closed");
+    if (pid > 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) printf("  (child status %d)\n", st);
+    int pp[2], sv[2], err = 0;
+    ok = pipe(pp) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0 && fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0;
+    int four[4] = {pp[0], pp[0], pp[0], pp[0]}, sent = 0;
+    while (ok && sent < 70 && send_fds(sv[0], four, 4, "x") == 1) sent++;
+    err = errno;
+    CHECK(ok && sent == 70, "root is not limited (280 descriptors in flight)");
+    if (sent != 70) printf("  (root: %d messages sent, then errno %d)\n", sent, err);
+    close(sv[0]);
+    close(sv[1]);
+    close(pp[0]);
+    close(pp[1]);
+}
+
 /* The program's own path, for the checks that run it again. A shell that found it in $PATH passes only
    its name as argv[0] ("posixtest"); the path the kernel ran is in AT_EXECFN. A relative path is made
    absolute, since some checks change directory. */
@@ -5393,6 +5555,7 @@ int main(int argc, char **argv) {
     test_references();
     test_size_limits();
     test_irq_sleep();
+    test_socket_refs();
     printf("posixtest: %d checks, %d failures\n", checks, failures);
     if (!failures) printf("POSIXTEST_OK %s\n", argv[0]);
     return failures ? 1 : 0;

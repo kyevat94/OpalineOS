@@ -587,13 +587,15 @@ static int get_sock(u64 fd, struct file **out) {
     return 0;
 }
 
-/* A socket address from the user (move_addr_to_kernel): at most a sockaddr_storage, else -EINVAL */
+/* A socket address from the user (move_addr_to_kernel): at most a sockaddr_storage, else -EINVAL.
+   The length is an int in Linux: only its low 32 bits count, for the check and for the copy. */
 static int get_sockaddr(u64 addr, u64 len, struct sock_addr *out) {
-    if ((u32)len > SOCKADDR_MAX) return -EINVAL;
+    u32 n = (u32)len;
+    if (n > SOCKADDR_MAX) return -EINVAL;
     memset(out, 0, sizeof *out);
-    out->len = (u32)len;
-    if (len && !user_ok(addr, len, false)) return -EFAULT;
-    memcpy(out->data, (const void *)addr, len);
+    out->len = n;
+    if (n && !user_ok(addr, n, false)) return -EFAULT;
+    memcpy(out->data, (const void *)addr, n);
     return 0;
 }
 
@@ -721,7 +723,7 @@ static i64 sys_sendrecv(u64 fd, u64 buf, u64 len, u64 flags, u64 addr, u64 addrl
     bool want_addr = !send && addr && addrlen;
     if (want_addr && (e = check_addr_out(addr, addrlen, &alen))) return e;
     struct sock_addr from;
-    bool to = send && addr && addrlen;
+    bool to = send && addr && (u32)addrlen;   /* an int length 0 is no address (Linux: msg_namelen 0) */
     if (to && (e = get_sockaddr(addr, addrlen, &from))) return e;
     if (!user_ok(buf, len, !send)) return -EFAULT;
     if (send) return unix_send(f, (const void *)buf, len, (int)flags, to ? &from : NULL);
@@ -857,6 +859,14 @@ static i64 do_sendmsg(struct file *f, u64 addr, u64 flags) {
         else {
             memcpy(ctl, (const void *)mh.control, mh.controllen);
             e = scm_send(ctl, mh.controllen, &um);
+        }
+    }
+    if (!e && um.nfds && um.nfds < SCM_MAX_FD) {   /* the queued array holds only the descriptors sent */
+        struct file **fit = kmalloc(um.nfds * sizeof *fit);
+        if (fit) {
+            memcpy(fit, um.fds, um.nfds * sizeof *fit);
+            kfree(um.fds);
+            um.fds = fit;
         }
     }
     i64 r = e ? e : unix_sendmsg(f, &um, (int)flags, mh.namelen ? &to : NULL);

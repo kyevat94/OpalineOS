@@ -185,8 +185,9 @@ target: each `execve` reads and copies all 782 KB of `ld-musl` (`kernel/proc/elf
 - **`clone` flags:** `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` without `CLONE_THREAD` copy instead of
   sharing; `CLONE_SIGHAND` without `CLONE_VM` does not give EINVAL; the chosen exit signal is ignored
   (always SIGCHLD).
-- **Sockets:** no garbage collection for sockets passed over themselves (`SCM_RIGHTS` in a cycle) and no
-  limit on descriptors in flight (`ETOOMANYREFS`); `SOCK_RAW` is not mapped to datagram.
+- **Sockets:** `SOCK_RAW` is not mapped to datagram. (The garbage collection of sockets passed over
+  themselves and the limit on descriptors in flight, `ETOOMANYREFS`, came in E7.12:
+  [`e7.12-sockets.md`](e7.12-sockets.md).)
 - **Scheduler:** `nice` values are stored but the scheduler ignores them; `CLOCK_MONOTONIC` has 1 ms
   resolution.
 - **`ctypes` in the static Python:** does not work (static musl has no `dlopen`); dynamic only.

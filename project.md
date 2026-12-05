@@ -1223,6 +1223,20 @@ próprio commit.
   de outra tirar o terminal do shell; as duas só rodam num líder de sessão (como no boot). No shell: 629
   verificações, 0 falhas; no boot, 631, como antes. O teste `shell` da suíte agora digita `posixtest`. Nenhuma
   mudança no kernel. Relatório: [`reports/e7-posixtest-shell.md`](reports/e7-posixtest-shell.md).
+- **E7.12 — sockets**: o `get_sockaddr` conferia o comprimento do endereço cortado em 32 bits, mas usava os
+  64 bits no `user_ok` e na cópia para um buffer de 133 bytes na pilha do kernel (estouro latente; hoje o
+  `user_ok` barra). Agora o comprimento é um `int` em tudo, como no Linux: `bind` com `2^32 + n` liga o nome de
+  `n` bytes, e `sendto` com comprimento `int` 0 manda para o par. Descritores em trânsito (`SCM_RIGHTS`, na
+  fila e ainda não recebidos) passam a ser contados por socket e por usuário (o uid real de quem mandou): um
+  usuário que não é root com mais de `RLIMIT_NOFILE` (256) em trânsito recebe `ETOOMANYREFS`, como o
+  `too_many_unix_fds` do Linux, e o vetor de cada mensagem só tem lugar para os descritores enviados (eram
+  2 KiB sempre). Um socket mandado por cima de si mesmo, ou dois mandados um pelo outro, nunca eram liberados:
+  o `unix_gc`, o algoritmo do coletor do Linux (até o 6.9), acha os sockets cujos arquivos só são segurados por
+  mensagens em filas que ninguém mais consegue ler (contando as conexões ainda não aceitas de um socket que
+  escuta) e libera essas filas. Ele roda na liberação de qualquer socket enquanto houver algum em trânsito, e
+  antes de um envio acima do limite. Isso importa para a E8: o compositor provavelmente vai passar os buffers
+  das janelas por sockets unix com `SCM_RIGHTS`. Testes: `test_socket_refs` do `posixtest`, **640**
+  verificações (638 digitado no shell). Relatório: [`reports/e7.12-sockets.md`](reports/e7.12-sockets.md).
 
 ### 10.2 Geral
 

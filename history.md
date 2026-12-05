@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-04 | E7.12 | Sockets: an address length was checked as 32 bits but copied as 64 into a stack buffer (latent overflow, review 5.3); sockets passed over themselves with `SCM_RIGHTS` were never freed (8.1); descriptors in flight were neither counted nor limited (8.2); now the length is an `int` throughout, a collector (Linux's algorithm) frees unreachable sockets in flight at the next release of a socket, and a non-root user with more than `RLIMIT_NOFILE` descriptors in flight gets `ETOOMANYREFS`; `posixtest` 640 checks; full suite owed (one joint run with E7.16 and E7.14; two runs here failed only on host-load time limits) | (this commit) | |
 | 2026-12-03 | Test fix | `posixtest` typed in the shell had 18 failures, all from the test: it ran itself again through `argv[0]` (only `posixtest` under the shell) and took the terminal back without leading its session; fixed in the test (path from `AT_EXECFN`; terminal checks only in a session leader), and the suite's `shell` test now types `posixtest`; no kernel change; full suite green (21 tests, a single run) | `3765ccf` | 2026-12-04 |
 | 2026-12-03 | E7.11 | The EFS3 journal and errors: a commit or a replay that met a disk error still marked its transaction done (review 6.1, 7.10), a failed operation still committed what it had staged (7.2, 7.3, 7.11), a cut zeroed its last block on the disk before its transaction (7.5), and a block freed in a transaction could be freed at once when memory ran short (7.6); block numbers from the disk were used unchecked (a crafted image could overwrite the inode bitmap or panic the kernel), and creating a file answered `ENOSPC` after a read error; now a failed operation changes nothing, a commit error keeps the transaction for the next mount and makes the file system refuse changes until then, a replay error fails the mount, and bad block numbers give `EIO`; `posixtest` 631 (unchanged), new EFS3 self-tests; full suite 21 of 21 in a single run | `3b00153` | 2026-12-03 |
 | 2026-12-03 | Docs | Three open points of E7.9 and E7.10 placed: two in E7.11, one in E7.14; 3.F2 and 5.2 stay open until the end of E7 | `1db0431` | 2026-12-03 |
@@ -408,6 +409,27 @@ priorities: 2.9, 9.2 and M5.3.
 - Found by reading, not in the review: EFS3 copies user memory under its file-system mutex; a fault there that
   reads a file of the same file system would take the mutex again. An open point for the owner.
 - Full suite: 21 of 21 in a single run on the final code (1 h 41 min; `test_tarfile` 2148 s).
+
+## E7.12 — sockets — 2026-12-04
+
+Report: [`reports/e7.12-sockets.md`](reports/e7.12-sockets.md). Findings 5.3 (the sixth of the review's verified
+priorities), 8.1 (in the eleventh) and 8.2. E8's compositor will likely pass window buffers over unix sockets
+with `SCM_RIGHTS`, so this path had to be solid first.
+
+- `get_sockaddr` cut the address length to 32 bits for its check but used all 64 for `user_ok` and the copy
+  into a 133-byte stack buffer; `bind` with `2^32 + n` failed with `EFAULT` where Linux binds `n` bytes. The
+  length is now an `int` everywhere, and `sendto` with an `int` length 0 sends to the peer, as on Linux. The
+  other socket length paths were read and are right.
+- Descriptors in flight are counted per socket and per user (the sender's real uid). A non-root user with
+  more than `RLIMIT_NOFILE` (256) in flight gets `ETOOMANYREFS`, as Linux's `too_many_unix_fds`. A message's
+  array of descriptors has room for what was sent (it was 2 KiB each).
+- `unix_gc`, Linux's collector algorithm (until 6.9), finds the sockets whose files only messages in
+  unreachable queues hold (a listener's pending connections included) and frees those queues. It runs at the
+  release of any socket while some are in flight, and before a send over the limit.
+- 9 new checks in `posixtest` (640). Eight negative gates in QEMU and VirtualBox, one per part of the fixes;
+  the one for reachable sockets first passed (its check had nothing in the queue it would wrongly free) and the
+  check was made stronger.
+- Full suite: owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together. Two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
 
 ## E7.11 — the EFS3 journal and errors — 2026-12-03
 

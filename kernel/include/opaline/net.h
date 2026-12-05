@@ -110,7 +110,9 @@ struct uvec {
    array and its references when it queues them (fds then NULL, nfds 0); a recv hands back the
    descriptors received; either way the caller puts what is left with unix_put_fds. creds: on a send,
    cred is the SCM_CREDENTIALS to send (already checked); on a recv, the receiver has SO_PASSCRED
-   and cred is the message's. flags_out: MSG_TRUNC (a datagram was cut short). */
+   and cred is the message's. flags_out: MSG_TRUNC (a datagram was cut short). uc_spare: unix.c's
+   own (a sender's count of descriptors in flight, made before the send in case it has none). */
+struct unix_ucount;
 struct unix_msg {
     const struct uvec *iov;
     u32 iovcnt;
@@ -120,7 +122,11 @@ struct unix_msg {
     bool creds;
     struct sock_cred cred;
     int flags_out;
+    struct unix_ucount *uc_spare;
 };
+/* A send with descriptors: -ETOOMANYREFS when the sender's user (its real uid) already has more than
+   RLIMIT_NOFILE descriptors in flight (queued and not yet received), as Linux's too_many_unix_fds;
+   root is not limited. */
 i64 unix_sendmsg(struct file *f, struct unix_msg *m, int flags, const struct sock_addr *to);
 i64 unix_recvmsg(struct file *f, struct unix_msg *m, int flags, struct sock_addr *from);
 void unix_put_fds(struct file **fds, u32 n);   /* interrupts on */

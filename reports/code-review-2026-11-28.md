@@ -106,6 +106,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
 6. **`get_sockaddr` copies an untruncated 64-bit length into a stack buffer** (5.3). A latent kernel
    stack overflow, unreachable today only because pre-faulting 4 GiB runs out of memory first. Fix:
    use the 32-bit length.
+   **Fixed in E7.12**, with 8.1 and 8.2 (2026-12-04, [`e7.12-sockets.md`](e7.12-sockets.md)).
 7. **The EFS3 journal ignores I/O errors** (6.1, 7.10), **and a failed operation still commits**
    (7.2, 7.3, 7.11). Fix: check every write and flush result, and set `tx_error` on every error
    returned after staging.
@@ -120,7 +121,7 @@ This replaces the "Priorities for the deeper review" list below, which is kept a
     - The FPU check that cannot fail (10.1).
     - The cpython harness accepting modules that ran no tests (10.3).
     - `stop_wq` not woken at exit or de-thread (4.2, 4.4).
-    - The SCM_RIGHTS cycle leak (8.1).
+    - The SCM_RIGHTS cycle leak (8.1). **Fixed in E7.12** (2026-12-04).
 
 ## Haiku summary (original)
 

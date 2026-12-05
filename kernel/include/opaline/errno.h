@@ -54,6 +54,7 @@
 #define ECONNRESET  104
 #define EISCONN     106
 #define ENOTCONN    107
+#define ETOOMANYREFS 109
 #define ETIMEDOUT   110
 #define ECONNREFUSED 111
 
