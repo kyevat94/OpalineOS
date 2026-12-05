@@ -127,9 +127,9 @@ The project owner decided that **E8 starts now**, before the remaining E7 sub-st
 and 2.10 move from E7.17 into E8.1; the rest of E7.17 goes before E13 and E7.18 before E10
 ([`e7-substages.md`](e7-substages.md) updated).
 
-## Open for the project owner
+## 3.F2 and 5.2 (decided 2026-12-05)
 
-The new deadline of 3.F2 and 5.2, in `project.md` 3.2. Recommended: **before E11**, as a sub-stage of its own.
+New deadline: **before E11**, as a sub-stage of its own.
 The fix is a user-memory copy that can fail (an exception table, as Linux does) and file operations that are
 told when a buffer is user memory. E11 brings the TCP/IP stack, with many new copy paths that would otherwise
 be written the old way and converted later, and E12 tests musllinux binaries, which expect Linux's `EFAULT`.

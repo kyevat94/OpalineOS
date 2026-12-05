@@ -351,7 +351,8 @@ in E7.14 (all three fixed); 3.F2 and 5.2 stay open until the end of E7.
   Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six
   files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; the project
   owner kept it open **until the end of E7** (2026-12-03). E8 started on 2026-12-05 before the remaining
-  sub-stages; the new deadline is open in `project.md` 3.2 (recommended: before E11, as a sub-stage of its own).
+  sub-stages, and the owner set the new deadline: **before E11**, as a sub-stage of its own (2026-12-05,
+  `project.md` decision log).
 - **EFS3 after E7.11** (for E7.19, with `efs3.py`'s findings): `efs3.py` stops with a Python `struct.error` on
   an indirect block number past the image (read, not run); 7.4 is only partly gone (a write that fills the disk
   part-way still commits an indirect block for the block that failed); a corrupt bitmap that hands out a metadata

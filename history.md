@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-05 | 3.F2/5.2 | The project owner set the new deadline of findings 3.F2 and 5.2: before E11, as a sub-stage of its own (user-memory copies that can fail, as Linux's exception table); `project.md` 3.2 has no open question left; documents only | the commit after `772544f` | — |
 | 2026-12-05 | E8 order | The project owner decided that E8 starts now, before E7.13, E7.15, E7.17, E7.18 and E7.19; findings 8.6, 2.7, 2.8 and 2.10 move from E7.17 into E8.1, the rest of E7.17 goes before E13 and E7.18 before E10; the recommended new deadline of 3.F2/5.2 becomes "before E11" (still for the owner to confirm); documents only | the commit after `7f1ab4a` | — |
 | 2026-12-05 | E8 plan | Before any E8 code, what the stage requires and the owner's decisions: apps talk to the compositor over a unix socket with our own binary protocol and `memfd` buffers; our own font rasterizer (no FreeType); static Inter 400/600 with Noto Sans Symbols 2 and Noto Sans Math; evdev input; seven sub-stages; nine gaps between the documents and the code, each placed; two questions left in `project.md` 3.2 (order with E7.17/E7.18, new deadline of 3.F2/5.2); documents only | `7f1ab4a` | 2026-12-05 |
 | 2026-12-05 | Joint suite | E7.12, E7.16 and E7.14 merged on `main` (E7.16 fast-forward, E7.14 merge `22d24a9`; only `history.md`, `project.md` and `reports/e7-substages.md` conflicted, both sides kept) and run once through the full suite, as the project owner decided: 20 of 21; `powercut` lost E7.10's getrandom timing check on a host at 93% CPU and passed alone right after on an idle host; `cpython` 41 modules, `test_tarfile` 659 s; the timing check's sensitivity to load is a new open point | `22d24a9`, `04d5c8c`, docs `76f440f`, `14cf3f2` | 2026-12-05 |
@@ -516,7 +517,8 @@ merged into `main` yet.
 - Same day: the owner decided that **E8 starts now**, with those four findings in E8.1 (`project.md` 3.2 and
   decision log, [`reports/e7-substages.md`](reports/e7-substages.md)). The recommended deadline of 3.F2 and 5.2
   changed from "before E13" to "**before E11**": E11's TCP/IP stack adds many user-memory copies, and E12's
-  musllinux binaries expect Linux's `EFAULT`; real hardware has nothing to do with it. Still open.
+  musllinux binaries expect Linux's `EFAULT`; real hardware has nothing to do with it. The owner accepted it
+  the same day: 3.F2 and 5.2 go **before E11**, as a sub-stage of its own.
 
 ## E7.11 — the EFS3 journal and errors — 2026-12-03
 

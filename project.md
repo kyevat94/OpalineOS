@@ -102,7 +102,7 @@ aposentada**: no v3, o Python é o CPython oficial.
 
 | Pergunta | Opções | Recomendação | Até a etapa |
 |---|---|---|---|
-| Novo prazo dos achados 3.F2 e 5.2 (o prazo era o fim da E7): um programa que desmapeia o próprio buffer durante uma syscall morre com SIGSEGV, onde o Linux devolve `EFAULT` | antes da E8 × **antes da E11** × antes da E13 × só no polimento (E15) | **antes da E11**, numa sub-etapa própria: cópias de memória do usuário que podem falhar (tabela de exceções, como o Linux) e as operações de arquivo recebendo memória do usuário marcada como tal. A E11 traz a pilha TCP/IP, com muitos caminhos novos de cópia, e a E12 testa binários musllinux, que esperam o comportamento do Linux. Até lá, o código novo da E8 copia a memória do usuário logo na entrada da syscall, para a mudança ficar localizada | E8 |
+| (nenhuma no momento) | | | |
 
 ### 3.3 Hardware real e dual boot com Windows
 
@@ -1381,6 +1381,7 @@ próprio commit.
 | 2026-11-28 | **E7 concluída**: CPython 3.14.7 oficial, sem patches, compilado por script próprio; `python3` dinâmico + `python3-static` de reserva; biblioteca padrão como `.py` + `.pyc`; zlib 1.4, SQLite 3.54.1, libffi 3.8.2; REPL `_pyrepl` no console. Kernel com sockets AF_UNIX completos, pipes com nome, `/dev/shm`, scripts `#!` e dezenas de syscalls. Mapeamentos privados de arquivo compartilham o cache de páginas (Python inicia em 0,22 s em vez de 1,26 s). 41 módulos da suíte oficial passam, com cada teste ignorado sob um motivo registrado. `posixtest` com 555 verificações |
 | 2026-12-05 | **Decisões da E8**, antes de qualquer código (seção 5.1): apps e compositor falam por **socket unix com protocolo binário próprio**, buffers em **`memfd`** passados com `SCM_RIGHTS`; **rasterizador de fontes próprio** (sem FreeType); **Inter estática** 400/600 + **Noto Sans Symbols 2** e **Noto Sans Math** de reserva; entrada no formato **evdev** do Linux; layouts como arquivos de dados, também no terminal de texto; barra de título desenhada pelo app e arrastada pelo compositor; biblioteca de desenho LGPL em `system/render/`; compositor iniciado pelo shell na E8; mouse PS/2; SSE2; 60 fps medidos no VirtualBox. Plano em sete sub-etapas (seção 5.2). Duas perguntas ficam na seção 3.2: a ordem com a E7.17/E7.18 e o novo prazo de 3.F2/5.2 |
 | 2026-12-05 | **A E8 começa já**, antes das sub-etapas E7.13, E7.15, E7.17, E7.18 e E7.19. Os achados 8.6, 2.7, 2.8 e 2.10 da E7.17 passam para a E8.1 (mesmos arquivos); o resto da E7.17 fica para antes da E13 e a E7.18 para antes da E10. O novo prazo de 3.F2/5.2 continua na seção 3.2 |
+| 2026-12-05 | **Achados 3.F2 e 5.2 antes da E11**, numa sub-etapa própria (o prazo era o fim da E7). Um programa que desmapeia o próprio buffer durante uma syscall morre com SIGSEGV, onde o Linux devolve `EFAULT`. A correção: cópias de memória do usuário que podem falhar (tabela de exceções, como o Linux) e operações de arquivo que sabem quando um buffer é memória do usuário. Antes da E11 porque a pilha TCP/IP traz muitos caminhos novos de cópia e a E12 testa binários musllinux, que esperam o `EFAULT` do Linux. Até lá, as syscalls novas da E8 copiam a memória do usuário logo na entrada, para a mudança ficar num lugar só |
 ---
 
 ## Apêndice A — Candidatos a nome do sistema
