@@ -29,7 +29,7 @@ above.
 | `posixtest` in the shell | Test fix: `posixtest` typed in the shell | done | 2026-12-03 | `3765ccf` | [`e7-posixtest-shell.md`](e7-posixtest-shell.md) |
 | E7.12 | Sockets | done | 2026-12-04 | this commit (local) | [`e7.12-sockets.md`](e7.12-sockets.md) |
 | E7.13 | Shell | pending | | | |
-| E7.14 | VFS | done (branch `e7.14-vfs`, not merged) | 2026-12-05 | `188eb72`, `46b9404`, `8afbecf`, `31d7270`, `a4214da`, docs | [`e7.14-vfs.md`](e7.14-vfs.md) |
+| E7.14 | VFS | done | 2026-12-05 | `188eb72`, `46b9404`, `8afbecf`, `31d7270`, `a4214da`, docs | [`e7.14-vfs.md`](e7.14-vfs.md) |
 | E7.15 | Processes and signals | pending | | | |
 | E7.16 | Memory | done | 2026-12-05 | `bdc2fff` (branch `e7.16-memory`, local) | [`e7.16-memory.md`](e7.16-memory.md) |
 | E7.17 | Drivers and hardware | pending | | | |
@@ -45,13 +45,13 @@ above.
   7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, 5.3, 8.1, 8.2, 3.F4, 3.F7, 3.F9, 3.F13, 3.F5, 3.F6, 6.4, 6.2, 6.3, 6.5, 6.10, 6.11,
   6.12, 6.13 and M6.1), **79** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 | E7.16 |---|
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 | E7.16 | E7.14 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | 631 at boot, 629 typed in the shell | 640 at boot, 638 typed in the shell | **640** at boot (unchanged) | **655** at boot (0 failures typed in the shell) |
 | Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | 21 | 21 | **21** | **21** |
 | Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | owed (joint run with E7.16 and E7.14) | **owed** (joint run with E7.12 and E7.14) | **owed** (joint run with E7.12 and E7.16) |
 | CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** | **41** (the `python` test; `cpython` in the joint run) |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
