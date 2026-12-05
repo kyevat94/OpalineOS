@@ -4,6 +4,7 @@
 
     python tools/vm.py run [qemu|vbox] [--cmdline "..."]   # open a window (default: qemu)
     python tools/vm.py test [qemu|vbox|all]                # automated boot tests (default: all)
+    python tools/vm.py test qemu --only boot,shell         # only the named cases
     python tools/vm.py screenshot OUT.png [--cmdline "..."] # QEMU screenshot once the kernel is up
 
 Each test boots an image headless, reads the serial port (COM1) and checks
@@ -871,7 +872,7 @@ def vbox_prepare(serial_log, vmdk=VMDK):
     if not vbox_exists():
         print(f"Creating VirtualBox VM '{VM_NAME}'...")
         vbox("createvm", "--name", VM_NAME, "--ostype", "Other_64", "--register")
-        vbox("modifyvm", VM_NAME, "--firmware", "efi", "--memory", "512", "--cpus", "1",
+        vbox("modifyvm", VM_NAME, "--firmware", "efi", "--memory", "512", "--cpus", "1", "--ioapic", "on",
              "--graphicscontroller", "vmsvga", "--vram", "32", "--audio-enabled", "off",
              "--nic1", "none", "--boot1", "disk", "--boot2", "none", "--boot3", "none", "--boot4", "none")
         vbox("storagectl", VM_NAME, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci",
@@ -936,13 +937,14 @@ def vbox_test(cmdline):
 
 # ---- main ---------------------------------------------------------------
 
-def run_tests(target):
+def run_tests(target, only=None):
+    """only: a set of case names (the `name` field of TESTS and SESSION_TESTS); None runs all."""
     runners = {"qemu": qemu_test, "vbox": vbox_test}
     failed = 0
     # VirtualBox first: it is the more timing-sensitive emulator, so it runs before the QEMU
     # cases write their variant images
     for name, emu, cmdline, expect, forbid in sorted(TESTS, key=lambda t: t[1] != "vbox"):
-        if target not in ("all", emu):
+        if target not in ("all", emu) or (only and name not in only):
             continue
         start = time.time()
         text, log = runners[emu](cmdline)
@@ -960,7 +962,7 @@ def run_tests(target):
             shutil.copyfile(log, keep) if os.path.isfile(log) else None
             print(f"    serial log: {os.path.relpath(keep, ROOT)}")
     for name, emu, fn in SESSION_TESTS:
-        if target not in ("all", emu):
+        if target not in ("all", emu) or (only and name not in only):
             continue
         start = time.time()
         ok, text, problems = fn()
@@ -984,6 +986,7 @@ def main():
     r.add_argument("--cmdline")
     t = sub.add_parser("test")
     t.add_argument("target", nargs="?", default="all", choices=["qemu", "vbox", "all"])
+    t.add_argument("--only", metavar="NAME[,NAME...]", help="run only these cases (by name)")
     s = sub.add_parser("screenshot")
     s.add_argument("out")
     s.add_argument("--cmdline")
@@ -994,7 +997,8 @@ def main():
     elif args.action == "screenshot":
         screenshot(args.out, args.cmdline)
     else:
-        sys.exit(1 if run_tests(args.target) else 0)
+        only = {n.strip() for n in args.only.split(",") if n.strip()} if args.only else None
+        sys.exit(1 if run_tests(args.target, only) else 0)
 
 
 if __name__ == "__main__":
