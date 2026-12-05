@@ -5681,9 +5681,11 @@ static void test_vfs_e714(void) {
             close(fd);
             rename("/tmp/vf/st/a", "/tmp/vf/st/n");   /* the name is uid 1000's: it may go */
         }
+        sched_yield();   /* the unlinker looks at it now */
         fd = open("/tmp/vf/st/r", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         close(fd);
         if (rename("/tmp/vf/st/r", "/tmp/vf/st/n") != 0) continue;   /* now it is root's: it must stay */
+        sched_yield();   /* an unlink allowed by a look at the old file would remove it now */
         struct stat sn;
         if (lstat("/tmp/vf/st/n", &sn) != 0 || sn.st_uid != 0) lost++;
         rounds++;
