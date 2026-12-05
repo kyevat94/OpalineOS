@@ -1,6 +1,6 @@
 # OpalineOS — E7 sub-stages
 
-As of 2026-12-04 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
+As of 2026-12-05 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
 
 One page about every sub-stage of E7: what it delivered, how it was verified, and what is left. The
 details are in each sub-stage's own report, and the dates and commits of every change in
@@ -29,7 +29,7 @@ above.
 | `posixtest` in the shell | Test fix: `posixtest` typed in the shell | done | 2026-12-03 | `3765ccf` | [`e7-posixtest-shell.md`](e7-posixtest-shell.md) |
 | E7.12 | Sockets | done | 2026-12-04 | this commit (local) | [`e7.12-sockets.md`](e7.12-sockets.md) |
 | E7.13 | Shell | pending | | | |
-| E7.14 | VFS | pending | | | |
+| E7.14 | VFS | done (branch `e7.14-vfs`, not merged) | 2026-12-05 | `188eb72`, `46b9404`, `8afbecf`, `31d7270`, `a4214da`, docs | [`e7.14-vfs.md`](e7.14-vfs.md) |
 | E7.15 | Processes and signals | pending | | | |
 | E7.16 | Memory | pending | | | |
 | E7.17 | Drivers and hardware | pending | | | |
@@ -39,18 +39,19 @@ above.
 ## Progress
 
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
-- Fixing the review (E7.6 to E7.19, plus the fast boot): **8 of 15** done.
+- Fixing the review (E7.6 to E7.19, plus the fast boot): **9 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **27** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
-  7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, 5.3, 8.1 and 8.2), **91** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
+  missed). **36** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
+  7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, 5.3, 8.1, 8.2, 6.4, 6.2, 6.3, 6.5, 6.10, 6.11,
+  6.12, 6.13 and M6.1), **82** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
-| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | 631 at boot, 629 typed in the shell | **640** at boot, 638 typed in the shell |
-| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | 21 | **21** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | **owed** (joint run with E7.16 and E7.14) |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** |
-| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
+| | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 | E7.14 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | 631 at boot, 629 typed in the shell | 640 at boot, 638 typed in the shell | **655** at boot (0 failures typed in the shell) |
+| Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | 21 | 21 | **21** |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | owed (joint run with E7.16 and E7.14) | **owed** (joint run with E7.12 and E7.16) |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** (the `python` test; `cpython` in the joint run) |
+| Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
 tests check that a normal boot runs no self-tests.
@@ -267,6 +268,34 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   interrupts off (no E8-like load was run); read in the code.
 - **Full suite:** owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together. Two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
 
+### E7.14 — the VFS: offsets, appends, mount points, pipes, names (2026-12-05)
+
+- **Findings:** 6.4, rated medium, and 6.2, 6.3, 6.5, 6.10, 6.11, 6.12, 6.13 and M6.1, low; and the open point of
+  E7.10 placed here (EFS3's copies under its mutex).
+- **Problem:** a file's offset and `O_APPEND` were read, used and moved with no lock across them: threads writing
+  through one open file, and processes appending through their own opens, overwrote each other's data. `..` of
+  `/dev/shm` was `ENOENT`; `/dev` could be renamed; `O_TRUNC` with `O_RDONLY` did nothing; a pipe read held the
+  whole capacity (up to 1 MiB) while it waited; a pipe or FIFO open with no memory leaked an end or left a reader
+  or writer counted for ever; a directory's permission checks were not one step with its change; names were
+  composed a pair at a time (two files for one name); and EFS3 copied the program's memory under its mutex, so a
+  fault that read a file of the same file system panicked (`mutex_lock`: already held).
+- **Fix:** an offset lock per open file and an inode lock per vnode (Linux's `f_pos_lock` and `i_rwsem`); the
+  directory's inode lock from the checks to the change, `chmod`/`chown` under the lock of what they change; devfs
+  answers `..` of `shm`; a mount point or the root does not move (`EBUSY`); the truncate whatever the access mode; a
+  pipe read allocates what is there after waiting; both pipe ends or neither, and a failed FIFO open undoes its
+  counts; the whole of NFC (UAX #15) from tables `tools/gen_nfc.py` makes from Python's Unicode 16.0; EFS3 copies
+  through a kernel buffer with no lock held.
+- **Negative gates (QEMU):** 9, one per fix (6.10, 6.2 and 6.3 in one boot, each failing its own checks): shared
+  offsets (records overwritten, records read twice), `O_APPEND` through separate opens with a yield (half the
+  records lost), `/dev/shm` (3 checks), the rename of `/dev`, `O_TRUNC`, NFC (184 of 408 names wrong), the waiting
+  reader (1028 KiB held), the pipe ends (an end and 4 allocations left), the FIFO (`EAGAIN` instead of the end of
+  the file), the sticky bit with a yield (root's file removed in every round), and EFS3's copies (the panic). The
+  fixed code passes with the same yields. 15 new `posixtest` checks (655), 4 new EFS3 self-test steps.
+- **Not proven by a test:** the `O_APPEND` and sticky-bit races without a yield (their windows are a few
+  instructions); the lock-order inversion with `mm->lock` alone; every code point of the NFC tables.
+- **Full suite:** owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together.
+  `qemu/boot`, `vbox/boot` (402 s of its 600), `shell`, `persistence` and `python` pass on the final code.
+
 ## Pending sub-stages
 
 Numbers are the review's; "M5.1" is the first bug of part 5 that only the Opus reviewers found ("Missed").
@@ -278,12 +307,11 @@ M7.1 and M9.3.
 
 On 2026-12-03 the project owner placed three open points found in E7.9 and E7.10 (none in the review):
 the unchecked block numbers and `ENOSPC` after a read error in E7.11, and EFS3's user copies under its mutex
-in E7.14; 3.F2 and 5.2 stay open until the end of E7.
+in E7.14 (all three fixed); 3.F2 and 5.2 stay open until the end of E7.
 
 | Sub-stage | What it fixes | Findings | Severity |
 |---|---|---|---|
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
-| **E7.14** VFS | `O_APPEND` and offsets not atomic; `..` in `/dev/shm`; renaming a mount point; `O_TRUNC` with `O_RDONLY`; pipe and FIFO leaks; permission race; name composition handles only a pair of adjacent code points; EFS3 copies user memory under its mutex (a fault there can panic) | 6.4, 6.2, 6.3, 6.10, 6.11, 6.12, M6.1, 6.13, 6.5, and an open point of E7.10 | medium |
 | **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND; `setrlimit` ignored | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1, 5.6 | medium |
 | **E7.16** Memory | Bitmap scan from page 0; cache index not limited by the file size; sync does not track dirty pages; stack ranges never reused; heap sum can wrap; double-free detection is cleared on reuse | 3.F4, 3.F7, 3.F9, 3.F13, 3.F5, 3.F6 | medium |
 | **E7.17** Drivers and hardware | AHCI timeout and error recovery; unbounded keyboard drain; PCI; NMI; CR4 SSE bits; ACPI; APIC; bootloader; the boot page tables have no NX; GPT entry sizes | 8.3, M8.1, M8.2, 8.6, 8.7, 8.9, 8.10, 2.4, 2.6, 2.10, 2.7, 2.8, 2.12, 1.2, 1.10, M1.1, 1.11, 6.6 | medium (real hardware) |
@@ -292,10 +320,6 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
 
 ## Open points
 
-- **EFS3 touches user memory under its mutex** (`data_read`, `data_write`): a fault there that reads a file of
-  the same file system takes the mutex again and panics, and `mm->lock` is taken after the file system's lock.
-  Not in the review; found in E7.10 by reading only (a mutex, not interrupts off); **placed in E7.14**
-  (2026-12-03).
 - **3.F2 and 5.2** (low): a program that unmaps its own buffer during a call is killed with SIGSEGV, where
   Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six
   files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; the project
@@ -318,5 +342,9 @@ in E7.14; 3.F2 and 5.2 stay open until the end of E7.
 - **`sendto` and `recvfrom` data lengths** are not cut to `INT_MAX` as Linux does (a length past the mapping is
   `EFAULT` either way, but a big mapped buffer is pre-faulted page by page). Not in the review; noticed in E7.12;
   for E7.15 or E7.19.
+- **After E7.14** (not in the review): `getcwd` inside `/tmp/.shm` answers `/dev/shm` (a vnode does not know
+  the path it was reached by); `sendfile` and `copy_file_range` with a `NULL` offset move the file offset without
+  its lock (Linux does not lock there either); the kernel's mutex is not fair, so a thread that takes a lock again
+  at once can keep another from it (seen only with a gate's yield inside the directory lock).
 - **Known since E7.5** and not from the review: see "Recorded for later" in
   [`e7-cpython.md`](e7-cpython.md).
