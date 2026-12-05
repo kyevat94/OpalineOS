@@ -73,7 +73,7 @@ from opaline import relief as rl
      │
      ▼
  _relief (C)  ── draws components into the window buffer (text, surfaces, relief)
-     │  shared memory + command queue
+     │  unix socket (messages) + window buffers in shared memory (memfd)
      ▼
  Compositor (C)  ── composes windows on screen and RUNS animations at 60 fps
 ```
@@ -1075,8 +1075,9 @@ update when the language changes.
 
 - Every text API (`Label`, `TextField`, `Painter.text`, window titles, file names) accepts **any
   Unicode text**: `"Configurações"`, `"Über"`, `"Ñandú"`, `"Ελληνικά"`, `"Русский"`.
-- Fonts: **Inter** for Latin, Greek and Cyrillic, with **Noto** fallback fonts for other scripts.
-  Fallback happens per character, automatically.
+- Fonts: **Inter** for Latin, Greek and Cyrillic, with **Noto** fallback fonts: Noto Sans Symbols 2
+  and Noto Sans Math from stage E8, the other scripts in phase 2. Fallback happens per character,
+  automatically; a character no font has is drawn as a box with its hexadecimal code.
 - Phase 2 (stage E12): complex scripts (Arabic, Devanagari, Thai) through HarfBuzz, right-to-left
   text (Arabic, Hebrew) with automatic layout mirroring, CJK and color emoji.
 - Text measurement and cursor movement work on **grapheme clusters** (what the user sees as one
@@ -1323,6 +1324,8 @@ i18n.format_date() format_time() format_number() format_size() format_relative()
 | 3D transforms (perspective, flipping windows) | 2D only × 2D + simple perspective | E9 |
 | Custom shaders/filters written by apps | no × a simple filter language executed in C | after E10 |
 | Declarative UI (describe the screen as data, reactive) | imperative only (current) × optional declarative layer | E10 |
-| Dark theme in relief | the same relief with a dark surface and dim highlights × a flatter dark theme with borders | E9 |
 | Light direction | fixed per theme (current: top left) × follows a system setting | E9 |
 | Text theme file (`.toml`) for community themes | yes × no | E9 |
+
+Decided: the **dark theme** keeps the same relief on a graphite surface with dim highlights
+(2026-11-26; tokens in `project.md`, section 6.1).

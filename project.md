@@ -3,7 +3,7 @@
 > Antigo nome de trabalho: ErickOS 3.
 
 > Fonte única das decisões essenciais do projeto. Atualize este arquivo sempre que uma decisão
-> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-11-17 (GPLv3, sistema em inglês, idiomas e Unicode).
+> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-12-05 (decisões de projeto da E8).
 
 ---
 
@@ -86,10 +86,12 @@ aposentada**: no v3, o Python é o CPython oficial.
 | Ambiente de teste | **QEMU** (rápido, com depuração GDB) e **VirtualBox** | o v2 já usa VirtualBox |
 | Onde roda | **VM no início**. Rodar em **PC real** e em **dual boot com Windows** é meta obrigatória (ver 3.3) | uso diário de verdade |
 | Fonte da interface | **Inter** (licença OFL) | moderna, legível e pode ser distribuída |
+| Apps ↔ compositor | **socket unix + buffers em `memfd` passados com `SCM_RIGHTS` + protocolo binário próprio**, no formato do Wayland (decisão de 2026-12-05, seção 5.1) | tudo em espaço de usuário; o Python usa `socket`/`asyncio` sem extensão C; o kernel só ganha o `memfd_create` |
+| Rasterizador de fontes | **próprio**, em C (decisão de 2026-12-05, seção 5.1) | sem dependência externa; a Inter e a Noto em TrueType só precisam de contornos quadráticos |
 | Nome do sistema | **OpalineOS** | escolhido pelo usuário após a pesquisa do Apêndice A.2 |
 | Nomes dos módulos | pacote de distribuição **`opaline-relief`**; em Python: **`from opaline import relief`** (toolkit) e **`opaline.system`** (APIs do sistema). Documentação: [`opaline-relief.md`](opaline-relief.md) | nomes com hífen não podem ser importados em Python, e `relief` sozinho já existe no PyPI. Ficar dentro do pacote `opaline` evita qualquer conflito |
 | Tipo de kernel | **monolítico modular** | drivers dentro do kernel, mas cada um isolado atrás de uma interface bem definida (podem ir para o espaço de usuário no futuro). Compositor e shell já rodam em espaço de usuário. É o modelo mais prático para os muitos drivers de PC real |
-| ABI das syscalls | **mista** | as syscalls POSIX seguem o Linux x86-64: mesma numeração, mesmos registradores (`rax` = número; `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` = argumentos), mesmas estruturas, constantes e `errno`. As syscalls exclusivas do sistema (compositor, IPC, notificações) ficam numa faixa própria, **a partir de 1000**. Syscall não implementada → `-ENOSYS`. Permite usar a musl quase sem mudanças e testar pacotes musllinux do PyPI. Nenhum código do Linux é usado, só o mesmo contrato |
+| ABI das syscalls | **mista** | as syscalls POSIX seguem o Linux x86-64: mesma numeração, mesmos registradores (`rax` = número; `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` = argumentos), mesmas estruturas, constantes e `errno`. As syscalls exclusivas do sistema ficam numa faixa própria, **a partir de 1000**, só para o que precisa do kernel (o compositor fala com os apps por socket, sem syscalls próprias). Syscall não implementada → `-ENOSYS`. Permite usar a musl quase sem mudanças e testar pacotes musllinux do PyPI. Nenhum código do Linux é usado, só o mesmo contrato |
 | Licença do sistema | **GPL-3.0-or-later** (kernel, bootloader, compositor, shell, apps do sistema, ferramentas) | quem distribuir versões modificadas precisa publicar o código; "or later" permite usar versões futuras da GPL. Texto em `COPYING` |
 | Licença das bibliotecas | **LGPL-3.0-or-later** para o que os apps importam: pacote `opaline` (`opaline.relief`, `opaline.system`, `opaline.i18n`) e o núcleo C `_relief` | apps para o OpalineOS podem ter qualquer licença. Texto em `COPYING.LESSER`; resumo em `LICENSING.md`. Componentes de terceiros mantêm as próprias licenças (seção 10) |
 | Idioma do código | **inglês**: APIs, nomes de módulos/classes/funções, identificadores, comentários, mensagens de log, commits e documentação das bibliotecas | padrão de projetos open source; facilita contribuições |
@@ -100,7 +102,8 @@ aposentada**: no v3, o Python é o CPython oficial.
 
 | Pergunta | Opções | Recomendação | Até a etapa |
 |---|---|---|---|
-| (nenhuma no momento) | | | |
+| Ordem da E8 com as sub-etapas E7.17 (drivers) e E7.18 (console/terminal) | (a) começar a E8 já, resolvendo na E8.1 os achados da E7.17 que ficam nos mesmos arquivos (8.6, 2.7, 2.8, 2.10); (b) fazer a E7.17 e/ou a E7.18 antes | (a); o resto da E7.17 (AHCI, PCI, NMI, bootloader, GPT) antes da E13; a E7.18 antes da E10 | E8 |
+| Novo prazo dos achados 3.F2 e 5.2 (o prazo era o fim da E7) | registrar como limitação conhecida × corrigir antes da E8 | limitação conhecida, revista antes da E13; o compositor mapeia o `memfd` por conta própria e não depende deles | E8 |
 
 ### 3.3 Hardware real e dual boot com Windows
 
@@ -193,9 +196,10 @@ Requisitos, para que tudo seja projetado desde o início sem atrapalhar o Window
 
 ### 4.4 A biblioteca `opaline.relief`
 
-- **`_relief` (C)**: fala com o compositor por memória compartilhada e IPC, desenha os componentes
-  do design system (seção 6) com relevo (luz e sombra), texto TrueType e animações, e trata a
-  entrada.
+- **`_relief` (C)**: fala com o compositor por um socket unix (mensagens) e buffers em memória
+  compartilhada (`memfd`), desenha os componentes do design system (seção 6) com relevo (luz e
+  sombra), texto TrueType e animações, e trata a entrada. Usa a biblioteca de desenho da E8
+  (`system/render/`, seção 5.1).
 - **`opaline.relief` (Python)**: uma API simples e "pythônica" por cima, **em inglês**.
 - **`opaline.system` (Python)**: APIs do sistema (notificações, energia, rede, configurações, tema,
   arquivos recentes).
@@ -234,7 +238,8 @@ app.run()
 ## 5. Gráficos e o compositor
 
 Sem aceleração de GPU no início (a VM não oferece), **tudo é renderizado por software, em C com
-SIMD (SSE/AVX)**. O visual das referências é viável com estas técnicas:
+SIMD (SSE2; AVX só quando o kernel salvar esse estado com XSAVE — hoje ele salva só o do SSE, com
+`fxsave`)**. O visual das referências é viável com estas técnicas:
 
 | Efeito | Técnica | Custo / otimização |
 |---|---|---|
@@ -243,7 +248,7 @@ SIMD (SSE/AVX)**. O visual das referências é viável com estas técnicas:
 | Cantos arredondados | máscaras de SDF (campo de distância) com antialiasing | barato |
 | Brilho (glow) de foco | sombra colorida desfocada, como as do relevo | idem |
 | Vidro fosco (**opcional**) | blur aproximado (3 passes de box blur) em resolução reduzida (1/4) e ampliado | caro: refeito sempre que o que está atrás muda. Fica fora do tema do sistema; os apps podem usar em elementos pequenos e passageiros |
-| Texto nítido | rasterizador TrueType (próprio ou FreeType portado) com antialiasing e cache de glifos | cache por tamanho |
+| Texto nítido | rasterizador TrueType **próprio** (decisão de 2026-12-05): contornos quadráticos (`glyf`), antialiasing por área de cobertura, kerning lido da tabela GPOS, sem hinting | cache de glifos por tamanho |
 | Ícones | ícones vetoriais próprios rasterizados com AA e cacheados | — |
 | Animações | interpolação com *easing* a 60 fps, só na região que mudou (*damage tracking*) | redesenhar só o necessário |
 | Imagens | libpng/libjpeg portadas (ou decodificadores próprios) | — |
@@ -251,10 +256,45 @@ SIMD (SSE/AVX)**. O visual das referências é viável com estas técnicas:
 - Compositor em **espaço de usuário**. Cada janela desenha no próprio buffer (memória
   compartilhada) e o compositor só monta a cena. Assim, uma janela travada não congela a tela.
 - Metas de desempenho: 60 fps arrastando janelas em 1920×1080 na VM e menos de 16 ms por quadro.
+  **Onde medir** (decisão de 2026-12-05): no VirtualBox (virtualização por hardware), com
+  `video=1920x1080`, pelo tempo de quadro que o próprio compositor registra na serial. O QEMU desta
+  máquina roda sem aceleração (TCG) e fica com os testes funcionais (posições, pixels, texto).
 - Mais adiante: driver *virtio-gpu* (QEMU) e, só muito depois, aceleração de GPU real.
 - **Por que relevo e não vidro** (decisão de 2026-11-21): sem GPU, o desfoque do que está atrás de
   cada janela transparente é o efeito mais caro do compositor, e precisa ser refeito toda vez que o
   fundo muda. No relevo as superfícies são opacas e as sombras vêm prontas do cache.
+
+### 5.1 Decisões da E8 (2026-12-05)
+
+Tomadas antes de escrever código, a partir do levantamento em
+[`reports/e8-plan.md`](reports/e8-plan.md) (alternativas e motivos).
+
+| Item | Decisão |
+|---|---|
+| Apps ↔ compositor | **Socket unix** (por exemplo `/run/compositor`) com **protocolo binário próprio**, no formato do Wayland (objeto, operação, tamanho, argumentos), para que uma ponte seja possível no futuro. Os buffers das janelas são criados pelo app com **`memfd_create`** e passados com `SCM_RIGHTS`; o compositor os mapeia. Uma fila em memória compartilhada só entra como otimização, se o socket virar gargalo |
+| Memória dos buffers | **`memfd_create`** (syscall 319 do Linux), memória anônima compartilhada, fora do disco. `/dev/shm` hoje é uma pasta do EFS3 (`/tmp/.shm`); um tmpfs de verdade fica para depois |
+| Entrada no kernel | **evdev do Linux**: `/dev/input/eventN`, `struct input_event` e os códigos `KEY_*`/`BTN_*`/`REL_*`, com `poll`. Teclado e mouse **PS/2 por interrupção** pelo I/O APIC (tabela MADT do ACPI) |
+| Layouts de teclado | **Arquivos de dados** únicos para US, US-International e ABNT2. O compositor traduz as teclas em texto para as janelas (teclas mortas, Compose); o terminal de texto do kernel usa uma tabela gerada no build a partir dos mesmos arquivos |
+| Rasterizador de fontes | **Próprio**, em C: tabelas `cmap`, `glyf`/`loca` (contornos quadráticos e glifos compostos), `hmtx` e o kerning de pares da GPOS (a Inter guarda o kerning ali, não na tabela `kern`). Sem hinting e sem fontes variáveis. Fontes são dados de fora (apps, `pip`): toda leitura confere limites, e o parser é testado com arquivos corrompidos. Na E12 o HarfBuzz monta os glifos e este rasterizador continua desenhando (o HarfBuzz é C++ e vai precisar de um runtime de C++ portado) |
+| Fontes | **Inter estática**, Regular (400) e SemiBold (600), em TTF; reserva **Noto Sans Symbols 2** e **Noto Sans Math**; um caractere que nenhuma fonte tem vira uma **caixinha com o código hexadecimal**. Escritas complexas, CJK e emoji ficam para a E12 (seção 7.3) |
+| Biblioteca de desenho | **`system/render/`**, em C, **LGPL-3.0-or-later**: retângulos arredondados (SDF + AA), alfa pré-multiplicado, sombras do relevo em cache de 9 fatias, texto. Usada pelo compositor (GPL) e pelo `_relief` (E9) |
+| Barra de título | **Desenhada pelo app** (o toolkit permite barra personalizada, `opaline-relief.md` §8.6), mas **quem move a janela é o compositor**: no clique na barra o app só pede "mover", e o arrasto continua liso mesmo com o Python ocupado. O compositor desenha a sombra externa da janela e o cursor |
+| Início do compositor | Na E8, **por um comando no shell** (`compositor`); ao sair, o console de texto volta. O kernel deixa de desenhar o console enquanto o compositor tem a tela, e um pânico sempre aparece. O boot gráfico entra na E9, com a área de trabalho |
+| Mouse | **PS/2 relativo** (no VirtualBox exige capturar o mouse). Ponteiro absoluto depois (USB tablet na E13 ou o dispositivo de integração do VirtualBox) |
+| SIMD | **SSE2**. O kernel passa a ligar os bits de SSE do CR4 por conta própria (achado 2.10 da revisão) |
+| Animações | Na E8, só o arrasto e o necessário para a janela de teste. O motor de animações descritas (`rl.animate`, efeitos de janela) é da E9, com lugar reservado no protocolo |
+
+### 5.2 Plano da E8 (sub-etapas)
+
+| Sub-etapa | O quê | Pronto quando |
+|---|---|---|
+| **E8.1** | Entrada no kernel: MADT + I/O APIC, teclado e mouse PS/2 por interrupção, `/dev/input/eventN` (evdev); funções de mouse e de teclas pelo nome do QEMU no `tools/vm.py` | um programa de teste lê teclas e movimentos certos; teste novo no QEMU (`sendkey`, `mouse_move`, `mouse_button`) e no VirtualBox (`keyboardputscancode`) |
+| **E8.2** | Layouts US, US-International e ABNT2 e teclas mortas, também no terminal de texto | no shell, "ação, über, ñ" digitado nos três layouts chega certo em UTF-8 |
+| **E8.3** | `/dev/fb0` com `mmap` em write-combining, o console que solta e retoma a tela, `memfd_create` | um programa pinta a tela e sai, e o console volta inteiro (pixels no QEMU e screenshot no VirtualBox) |
+| **E8.4** | Biblioteca de desenho (`system/render/`): formas, alfa, sombras do relevo em cache, SSE2 | as elevações −2 a 5 batem com as imagens de referência (no Windows e dentro do sistema) |
+| **E8.5** | Rasterizador próprio, Inter, reserva Noto, cache de glifos, acentos combinantes | "ação, über, ñ, Ελληνικά, Русский" aparece nítido; o parser resiste a fontes corrompidas |
+| **E8.6** | Compositor: socket, protocolo, janelas em pilha, foco, cursor, sombra da janela, *damage tracking*, pular o que uma janela opaca cobre, laço de 60 Hz | duas janelas de teste se sobrepõem e se movem; matar um app não derruba o compositor |
+| **E8.7** | App de demonstração em C (janela em relevo com barra de título, botão e campo de texto) | o critério da E8: arrasto abaixo de 16 ms por quadro (VirtualBox, 1920×1080) e "ação, über, ñ" digitado no campo (QEMU) |
 
 ---
 
@@ -427,9 +467,11 @@ isso funcionando.
 | Interface | todo texto é Unicode. Renderização em duas fases (abaixo) |
 
 **Renderização de texto:**
-- **Fase 1 (E8)**: rasterizador de fontes + **Inter** (latim com acentos, grego, cirílico, vietnamita)
-  + fontes de reserva **Noto** para o que a Inter não cobre. Já atende inglês, português, espanhol,
-  francês, alemão, russo etc.
+- **Fase 1 (E8)**: rasterizador de fontes próprio + **Inter** estática, Regular e SemiBold (latim com
+  acentos, grego, cirílico, vietnamita) + reserva **Noto Sans Symbols 2** e **Noto Sans Math** para
+  símbolos e matemática que a Inter não cobre. Um caractere que nenhuma fonte tem aparece como uma
+  caixinha com o código hexadecimal. Já atende inglês, português, espanhol, francês, alemão, russo etc.
+  As outras fontes Noto (escritas complexas, CJK) chegam com a fase 2.
 - **Fase 2 (E12)**: **HarfBuzz** (montagem de glifos para escritas complexas: árabe, hindi, tailandês),
   algoritmo **bidi** (texto da direita para a esquerda: árabe, hebraico), CJK (chinês, japonês,
   coreano) e **emoji** coloridos (Noto Color Emoji).
@@ -437,7 +479,9 @@ isso funcionando.
 ### 7.4 Teclado e entrada de texto
 
 - Layouts: **US**, **US-International** (com teclas mortas: `´` + `e` → `é`, `~` + `a` → `ã`) e
-  **ABNT2** (Brasil, com `ç` direto). Mais layouts depois, como arquivos de dados.
+  **ABNT2** (Brasil, com `ç` direto). Os layouts são **arquivos de dados**, a mesma fonte para o
+  compositor (texto das janelas) e para o terminal de texto do kernel (tabela gerada no build), desde
+  a E8 (seção 5.1). Mais layouts depois, só com novos arquivos.
 - Troca de layout em **Settings → Keyboard** e por atalho (padrão `Super+Space`). O layout é
   independente do idioma da interface (dá para usar a interface em inglês com teclado ABNT2).
 - Tecla **Compose** opcional para caracteres especiais.
@@ -479,12 +523,14 @@ OpalineOS/
 ├── project.md            # este documento
 ├── opaline-relief.md     # documentação do toolkit
 ├── docs/references/      # imagens de referência visual
+├── assets/               # dados: fontes (console, Inter, Noto) e layouts de teclado
 ├── boot/                 # bootloader UEFI
 ├── kernel/               # kernel (C + ASM)
 │   ├── arch/x86_64/
 │   ├── mm/  sched/  fs/  net/  posix/  drivers/
 ├── system/
 │   ├── compositor/       # compositor (C)
+│   ├── render/           # biblioteca de desenho (C, LGPL): formas, relevo, texto; usada pelo compositor e pelo _relief
 │   ├── relief/           # _relief (C) + relief (Python)
 │   ├── opaline/          # pacote Python `opaline` (system/, i18n/; relief/ é instalado aqui)
 │   └── shell/            # área de trabalho (Python)
@@ -1284,7 +1330,7 @@ próprio commit.
   teste de regressão da camada POSIX.
 - **Licenças de terceiros** (todas compatíveis com a **GPLv3** do sistema): musl (MIT), CPython
   (PSF), OpenSSL 3 (Apache-2.0, compatível com GPLv3, mas não com GPLv2), zlib (zlib), libffi (MIT),
-  sqlite (domínio público), FreeType (FTL, compatível com GPLv3), HarfBuzz (MIT), Inter e Noto
+  sqlite (domínio público), HarfBuzz (MIT), Inter e Noto
   (OFL; fontes são distribuídas junto, sem mudar a licença do sistema). Patches nossos em código de
   terceiros seguem a licença original de cada projeto.
 - **Fronteira das syscalls**: como no Linux, programas que só usam o sistema via syscalls **não**
@@ -1334,6 +1380,7 @@ próprio commit.
 | 2026-11-27 | **SE4 concluída**: revisão independente da E6 e das SE1–SE3 por quatro revisores, cerca de 30 achados (6 de segurança: arquivo só de leitura reescrito, troca no `execve` setuid, quatro jeitos de derrubar o kernel) corrigidos com testes negativos, e uma segunda revisão das correções com mais 8. Barra final igual ao Linux; Esc sozinho ignorado no modo canônico; `TIOCSCTTY` com EPERM e sessão limpa ao fim. Novos `setitimer`/`alarm`. `posixtest` com 257 verificações |
 | 2026-11-28 | **Nomes de arquivo só em UTF-8 válido** (o kernel recusa outros com `EINVAL`, ao contrário do Linux); testes do CPython que criam nomes inválidos são ignorados com esse motivo |
 | 2026-11-28 | **E7 concluída**: CPython 3.14.7 oficial, sem patches, compilado por script próprio; `python3` dinâmico + `python3-static` de reserva; biblioteca padrão como `.py` + `.pyc`; zlib 1.4, SQLite 3.54.1, libffi 3.8.2; REPL `_pyrepl` no console. Kernel com sockets AF_UNIX completos, pipes com nome, `/dev/shm`, scripts `#!` e dezenas de syscalls. Mapeamentos privados de arquivo compartilham o cache de páginas (Python inicia em 0,22 s em vez de 1,26 s). 41 módulos da suíte oficial passam, com cada teste ignorado sob um motivo registrado. `posixtest` com 555 verificações |
+| 2026-12-05 | **Decisões da E8**, antes de qualquer código (seção 5.1): apps e compositor falam por **socket unix com protocolo binário próprio**, buffers em **`memfd`** passados com `SCM_RIGHTS`; **rasterizador de fontes próprio** (sem FreeType); **Inter estática** 400/600 + **Noto Sans Symbols 2** e **Noto Sans Math** de reserva; entrada no formato **evdev** do Linux; layouts como arquivos de dados, também no terminal de texto; barra de título desenhada pelo app e arrastada pelo compositor; biblioteca de desenho LGPL em `system/render/`; compositor iniciado pelo shell na E8; mouse PS/2; SSE2; 60 fps medidos no VirtualBox. Plano em sete sub-etapas (seção 5.2). Duas perguntas ficam na seção 3.2: a ordem com a E7.17/E7.18 e o novo prazo de 3.F2/5.2 |
 ---
 
 ## Apêndice A — Candidatos a nome do sistema

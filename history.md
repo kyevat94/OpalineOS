@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-05 | E8 plan | Before any E8 code, what the stage requires and the owner's decisions: apps talk to the compositor over a unix socket with our own binary protocol and `memfd` buffers; our own font rasterizer (no FreeType); static Inter 400/600 with Noto Sans Symbols 2 and Noto Sans Math; evdev input; seven sub-stages; nine gaps between the documents and the code, each placed; two questions left in `project.md` 3.2 (order with E7.17/E7.18, new deadline of 3.F2/5.2); documents only | the commit with [`reports/e8-plan.md`](reports/e8-plan.md) | — |
 | 2026-12-05 | Joint suite | E7.12, E7.16 and E7.14 merged on `main` (E7.16 fast-forward, E7.14 merge `22d24a9`; only `history.md`, `project.md` and `reports/e7-substages.md` conflicted, both sides kept) and run once through the full suite, as the project owner decided: 20 of 21; `powercut` lost E7.10's getrandom timing check on a host at 93% CPU and passed alone right after on an idle host; `cpython` 41 modules, `test_tarfile` 659 s; the timing check's sensitivity to load is a new open point | `22d24a9`, `04d5c8c`, docs `76f440f`, `14cf3f2` | 2026-12-05 |
 | 2026-12-05 | E7.14 | The VFS: a file's offset and `O_APPEND` were not atomic (review 6.4: two threads writing through one open file, or two processes appending through their own opens, overwrote each other); `..` and `getcwd` failed in `/dev/shm` (6.2); a mount point could be renamed (6.3); `O_TRUNC` with `O_RDONLY` did nothing (6.10); a pipe read allocated the whole capacity before it waited (6.11), and pipe and FIFO opens that ran out of memory leaked an end or a count (6.12, M6.1); a directory's permission checks were not one step with its change (6.13); names were composed a pair at a time (6.5); and EFS3 copied the program's memory under its mutex (the open point of E7.10: a panic if the fault read a file of the same file system); now an offset lock per open file and an inode lock per vnode (Linux's `f_pos_lock` and `i_rwsem`, also held by directory changes from their checks on), the whole of NFC from tables made from Python's Unicode 16.0, and EFS3 copies through a kernel buffer with no lock held; `posixtest` 655 checks, 4 new EFS3 self-test steps; 20 of 21 in the joint run (`powercut` lost E7.10's getrandom timing check on a loaded host; it passed alone right after) | `188eb72`, `46b9404`, `8afbecf`, `31d7270`, `a4214da`, docs `c402e50`; merged `22d24a9` | 2026-12-05 |
 | 2026-12-05 | E7.16 | Memory: runs of pages were searched from page 0 with interrupts off (review 3.F4); a file's page cache grew its index to any offset a mapping asked for (3.F7); a sync wrote back every cached page while holding `mm->lock` (3.F9); kernel stack ranges were never reused (3.F13); a size near 2^64 wrapped to a one-page block (3.F5); a freed object came back at the next allocation, so a stale double free went unseen (3.F6); now next fit over whole bitmap words, the index stops at the file's size, only pages a shared mapping wrote are written back (`msync` without `mm->lock`), freed stack ranges are reused, wrapping sizes get `NULL`, and freed small objects wait in a quarantine of 64; six new boot self-tests; `posixtest` 640 (unchanged); 20 of 21 in the joint run (`powercut` lost E7.10's getrandom timing check on a loaded host; it passed alone right after) | `bdc2fff` | 2026-12-05 |
@@ -493,6 +494,23 @@ merged into `main` yet.
   alone right after on an idle host, `powercut` passed (1651 s, `posixtest` 655 checks with 0 failures in each boot).
   `cpython` 1495 s, 41 modules, `test_tarfile` 659 s; `vbox/boot` 348 s.
 - New open point: that timing check fails on a loaded host (seen in E7.12, E7.16 and here); not a kernel bug.
+
+## E8 plan — 2026-12-05
+
+- The project owner asked to see what E8 requires before any code. Read `project.md`, `opaline-relief.md`,
+  the reports and the code; found nine gaps between the documents and the code (the client–compositor
+  transport described three ways, `/dev/shm` on disk and no `memfd_create`, no I/O APIC, a keyboard with no
+  event layer, AVX the kernel cannot save, how to measure 60 fps, the rasterizer left open, missing `vm.py`
+  helpers, the dark theme still listed as open).
+- Owner's decisions: unix socket + `memfd` + our own protocol (syscalls and real Wayland set aside); **our own
+  font rasterizer** (FreeType and stb_truetype set aside); static Inter 400/600 with Noto Sans Symbols 2 and
+  Noto Sans Math; the other proposals as recommended (evdev input, shared layout files, app-drawn title bar
+  moved by the compositor, a LGPL drawing library in `system/render/`, compositor started from the shell,
+  PS/2 mouse, SSE2, animations in E9).
+- Recorded in `project.md` (3.1, 3.2, 4.4, 5, new 5.1 and 5.2, 7.3, 7.4, 9, 10.2, decision log) and
+  `opaline-relief.md` (§1, §17.4, §22). Plan and alternatives in [`reports/e8-plan.md`](reports/e8-plan.md).
+- Left for the owner in `project.md` 3.2: whether E8 starts now with four E7.17 findings (8.6, 2.7, 2.8, 2.10)
+  folded into E8.1, and the new deadline of 3.F2 and 5.2. No code changed.
 
 ## E7.11 — the EFS3 journal and errors — 2026-12-03
 
