@@ -27,11 +27,11 @@ above.
 | E7.10 | Sleeping with interrupts off | done | 2026-12-02 | `bad35dd` | [`e7.10-irq-sleep.md`](e7.10-irq-sleep.md) |
 | E7.11 | EFS3 journal and errors | done | 2026-12-03 | `3b00153` | [`e7.11-journal.md`](e7.11-journal.md) |
 | `posixtest` in the shell | Test fix: `posixtest` typed in the shell | done | 2026-12-03 | `3765ccf` | [`e7-posixtest-shell.md`](e7-posixtest-shell.md) |
-| E7.12 | Sockets | done | 2026-12-04 | this commit (local) | [`e7.12-sockets.md`](e7.12-sockets.md) |
+| E7.12 | Sockets | done | 2026-12-04 | `a1dafba` | [`e7.12-sockets.md`](e7.12-sockets.md) |
 | E7.13 | Shell | pending | | | |
 | E7.14 | VFS | done | 2026-12-05 | `188eb72`, `46b9404`, `8afbecf`, `31d7270`, `a4214da`, docs | [`e7.14-vfs.md`](e7.14-vfs.md) |
 | E7.15 | Processes and signals | pending | | | |
-| E7.16 | Memory | done | 2026-12-05 | `bdc2fff` (branch `e7.16-memory`, local) | [`e7.16-memory.md`](e7.16-memory.md) |
+| E7.16 | Memory | done | 2026-12-05 | `bdc2fff` | [`e7.16-memory.md`](e7.16-memory.md) |
 | E7.17 | Drivers and hardware | pending | | | |
 | E7.18 | Console and terminal | pending | | | |
 | E7.19 | Build and tests | pending | | | |
@@ -49,8 +49,8 @@ above.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `posixtest` checks | 257 | 555 | 555 | 559 | 566 | 586 | 613 | 628 | 631 | 631 | 631 at boot, 629 typed in the shell | 640 at boot, 638 typed in the shell | **640** at boot (unchanged) | **655** at boot (0 failures typed in the shell) |
 | Tests in the full suite | 15 | 18 | 18, then 20 | 20 | 20 | 20 | 20 | 20 | 21 | 21 | 21 | 21 | **21** | **21** |
-| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | owed (joint run with E7.16 and E7.14) | **owed** (joint run with E7.12 and E7.14) | **owed** (joint run with E7.12 and E7.16) |
-| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** | **41** (the `python` test; `cpython` in the joint run) |
+| Last full suite | 15 of 15 | 18 of 18 | 18 of 18 | 17 of 20; the 3 that timed out passed when repeated | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run | 20 of 20, single run (the second; the first lost `test_tarfile` to its limit) | 21 of 21, single run | 21 of 21, single run | 21 of 21, single run | 20 of 21, joint run with E7.16 and E7.14; `powercut` passed alone | **20 of 21**, joint run | **20 of 21**, joint run |
+| CPython modules passing | — | 41 | 41 | 41, on the repeat | 41 | 41 | 41 | 41 | 41 | 41 | 41 | 41 | **41** | **41** |
 | Start of the shell (QEMU) | — | about 51 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s | about 4 s |
 
 The shell's start was measured when the fast boot was made; later columns assume it, and the `fast-boot`
@@ -266,7 +266,7 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   `posixtest` checks (640).
 - **Not proven by a test:** the 16000-socket trigger, the smaller arrays, and a long collection's time with
   interrupts off (no E8-like load was run); read in the code.
-- **Full suite:** owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together. Two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
+- **Full suite:** 20 of 21 in the joint run (`powercut` lost E7.10's getrandom timing check on a loaded host; it passed alone right after). Before that, two runs here failed only on time limits and timing checks on a host at 100% CPU (19 of 21, then 17 of 21; `test_tarfile` past 2700 s in both); no socket check failed.
 
 ### E7.16 — memory: page runs, the page cache, stacks and the heap (2026-12-05)
 
@@ -285,7 +285,7 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   stacks; user space: the page cache's writes and its index). No new `posixtest` check (640).
 - **Not proven by a test:** how long a run search keeps interrupts off; several address spaces writing one shared
   file; `msync` racing a fault in another thread; large blocks are not quarantined.
-- **Full suite:** owed: one run on `main` with E7.12, E7.16 and E7.14 merged. `qemu/boot` and `vbox/boot` pass on
+- **Full suite:** 20 of 21 in the joint run (`powercut` lost E7.10's getrandom timing check on a loaded host; it passed alone right after). `qemu/boot` and `vbox/boot` pass on
   the final code (one earlier QEMU run lost E7.10's getrandom timing check, as in E7.12; the next passed).
 
 ### E7.14 — the VFS: offsets, appends, mount points, pipes, names (2026-12-05)
@@ -313,7 +313,7 @@ conversation, each one chosen by the owner, each fix with a test that fails with
   fixed code passes with the same yields. 15 new `posixtest` checks (655), 4 new EFS3 self-test steps.
 - **Not proven by a test:** the `O_APPEND` and sticky-bit races without a yield (their windows are a few
   instructions); the lock-order inversion with `mm->lock` alone; every code point of the NFC tables.
-- **Full suite:** owed: the project owner moved it to one run on `main` with E7.12, E7.16 and E7.14 together.
+- **Full suite:** 20 of 21 in the joint run (`powercut` lost E7.10's getrandom timing check on a loaded host; it passed alone right after).
   `qemu/boot`, `vbox/boot` (402 s of its 600), `shell`, `persistence` and `python` pass on the final code.
 
 ## Pending sub-stages
@@ -342,6 +342,10 @@ in E7.14 (all three fixed); 3.F2 and 5.2 stay open until the end of E7.
 - **Shared anonymous memory** still grows its page array to the highest page touched (a 1 TiB
   `MAP_SHARED | MAP_ANONYMOUS` mapping touched at its end asks for 2 GiB with interrupts off): 3.F7's bound is the
   file's size, and such memory has no file. Not in the review; found in E7.16. A sparse index would fix it.
+- **E7.10's getrandom timing check** ("another thread runs during a long getrandom") fails on a loaded host:
+  in the E7.12 runs, in one E7.16 QEMU run and in the joint run's `powercut`, each time with the host near 100% CPU;
+  it passed on an idle host every time. A test robustness point, not a kernel bug; found in the joint run
+  (2026-12-05). For the project owner to place (E7.19, build and tests, would fit).
 - **3.F2 and 5.2** (low): a program that unmaps its own buffer during a call is killed with SIGSEGV, where
   Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six
   files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; the project
