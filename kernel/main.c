@@ -8,7 +8,7 @@
  *
  * A normal boot (no command line) goes straight to the shell. Command line options
  * (\OPALINE\CMDLINE.TXT, written by tools/vm.py) used by the automated tests:
- *   selftest         run the boot self-tests (memory, scheduler, user space, files, POSIX) and
+ *   selftest         run the boot self-tests (memory, scheduler, interrupts, user space, files, POSIX) and
  *                    print the detailed boot information; any failure panics
  *   test=pagefault   read an unmapped kernel address
  *   test=null        read address 0 (the identity map is gone after vmm_init)
@@ -28,6 +28,7 @@
 #include <opaline/arch/cpu.h>
 #include <opaline/arch/gdt.h>
 #include <opaline/arch/idt.h>
+#include <opaline/arch/ioapic.h>
 #include <opaline/arch/syscall.h>
 #include <opaline/block.h>
 #include <opaline/console.h>
@@ -232,6 +233,7 @@ void kmain(struct boot_info *bi) {
 
     gdt_init();
     idt_init();
+    cpu_enable_sse();   /* before the first fxsave (sched_init) */
     if (selftest) __asm__ volatile("int3");   /* the breakpoint handler must return here */
 
     pmm_init(bi);
@@ -254,6 +256,7 @@ void kmain(struct boot_info *bi) {
     pic_disable();
     lapic_init();
     acpi_init(bi->rsdp_phys);
+    ioapic_init(selftest);   /* every input masked; drivers route theirs */
     irq_set_handler(VECTOR_TIMER, timer_interrupt);
     sched_init();
     u64 timer_hz = lapic_timer_start(VECTOR_TIMER, TIMER_HZ);
@@ -267,6 +270,10 @@ void kmain(struct boot_info *bi) {
     if (selftest) {
         static const char sched_marker[] = "TEST_OK E3 scheduler\n";
         serial_write(sched_marker, sizeof sched_marker - 1);
+
+        if (!irq_selftest()) panic("interrupt self-test failed");
+        static const char irq_marker[] = "TEST_OK E8 interrupts\n";
+        serial_write(irq_marker, sizeof irq_marker - 1);
     }
 
     /* storage, files and the terminal */

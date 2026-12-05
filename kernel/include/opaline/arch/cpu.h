@@ -84,6 +84,17 @@ static inline void fxrstor(const void *area) { __asm__ volatile("fxrstor64 (%0)"
 #define EFER_SCE (1ULL << 0)
 #define EFER_NXE (1ULL << 11)
 #define CR4_PGE  (1ULL << 7)
+#define CR4_OSFXSR     (1ULL << 9)    /* fxsave/fxrstor save SSE state; SSE instructions allowed */
+#define CR4_OSXMMEXCPT (1ULL << 10)   /* unmasked SSE exceptions raise #XM, not #UD */
+#define CR0_MP   (1ULL << 1)          /* wait/fwait honours CR0.TS */
+#define CR0_EM   (1ULL << 2)          /* x87 emulation: set, x87 and SSE instructions fault */
 #define CR0_WP   (1ULL << 16)
+
+/* Enables the x87 FPU and SSE (fxsave, ldmxcsr, user programs' SSE code) instead of relying on
+   the UEFI hand-off having done it: CR0.EM clear, CR0.MP set, CR4.OSFXSR and OSXMMEXCPT set. */
+static inline void cpu_enable_sse(void) {
+    write_cr0((read_cr0() & ~CR0_EM) | CR0_MP);
+    write_cr4(read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT);
+}
 
 #endif

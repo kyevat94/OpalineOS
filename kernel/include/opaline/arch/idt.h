@@ -16,12 +16,17 @@ struct interrupt_frame {
 
 /* Interrupt vectors used by the kernel. */
 #define VECTOR_TIMER        0x20     /* LAPIC timer */
+#define VECTOR_KEYBOARD     0x21     /* ISA IRQ 1, through the I/O APIC (opaline/arch/ioapic.h) */
+#define VECTOR_MOUSE        0x2C     /* ISA IRQ 12, through the I/O APIC */
 #define VECTOR_PIC_BASE     0x30     /* legacy PIC, remapped here and fully masked */
+#define VECTOR_IRQ_TEST     0x50     /* the interrupt self-test (kernel/arch/x86_64/irq_selftest.c) */
 #define VECTOR_SPURIOUS     0xFF     /* LAPIC spurious interrupt */
 
 typedef void (*irq_handler)(struct interrupt_frame *f);
 
 void idt_init(void);
+/* The handler of a device interrupt sends the EOI itself (lapic_eoi()): interrupt_dispatch
+   does not. */
 void irq_set_handler(u8 vector, irq_handler handler);
 void interrupt_dispatch(struct interrupt_frame *f);
 
