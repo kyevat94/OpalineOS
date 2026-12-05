@@ -102,8 +102,7 @@ aposentada**: no v3, o Python é o CPython oficial.
 
 | Pergunta | Opções | Recomendação | Até a etapa |
 |---|---|---|---|
-| Ordem da E8 com as sub-etapas E7.17 (drivers) e E7.18 (console/terminal) | (a) começar a E8 já, resolvendo na E8.1 os achados da E7.17 que ficam nos mesmos arquivos (8.6, 2.7, 2.8, 2.10); (b) fazer a E7.17 e/ou a E7.18 antes | (a); o resto da E7.17 (AHCI, PCI, NMI, bootloader, GPT) antes da E13; a E7.18 antes da E10 | E8 |
-| Novo prazo dos achados 3.F2 e 5.2 (o prazo era o fim da E7) | registrar como limitação conhecida × corrigir antes da E8 | limitação conhecida, revista antes da E13; o compositor mapeia o `memfd` por conta própria e não depende deles | E8 |
+| Novo prazo dos achados 3.F2 e 5.2 (o prazo era o fim da E7): um programa que desmapeia o próprio buffer durante uma syscall morre com SIGSEGV, onde o Linux devolve `EFAULT` | antes da E8 × **antes da E11** × antes da E13 × só no polimento (E15) | **antes da E11**, numa sub-etapa própria: cópias de memória do usuário que podem falhar (tabela de exceções, como o Linux) e as operações de arquivo recebendo memória do usuário marcada como tal. A E11 traz a pilha TCP/IP, com muitos caminhos novos de cópia, e a E12 testa binários musllinux, que esperam o comportamento do Linux. Até lá, o código novo da E8 copia a memória do usuário logo na entrada da syscall, para a mudança ficar localizada | E8 |
 
 ### 3.3 Hardware real e dual boot com Windows
 
@@ -288,7 +287,7 @@ Tomadas antes de escrever código, a partir do levantamento em
 
 | Sub-etapa | O quê | Pronto quando |
 |---|---|---|
-| **E8.1** | Entrada no kernel: MADT + I/O APIC, teclado e mouse PS/2 por interrupção, `/dev/input/eventN` (evdev); funções de mouse e de teclas pelo nome do QEMU no `tools/vm.py` | um programa de teste lê teclas e movimentos certos; teste novo no QEMU (`sendkey`, `mouse_move`, `mouse_button`) e no VirtualBox (`keyboardputscancode`) |
+| **E8.1** | Entrada no kernel: MADT + I/O APIC, teclado e mouse PS/2 por interrupção, `/dev/input/eventN` (evdev); funções de mouse e de teclas pelo nome do QEMU no `tools/vm.py`. Também os achados da revisão que estão nesses arquivos, vindos da E7.17: 8.6 (esvaziamento do teclado sem limite), 2.7 e 2.8 (comprimentos das tabelas ACPI), 2.10 (bits de SSE do CR4), cada um com teste | um programa de teste lê teclas e movimentos certos; teste novo no QEMU (`sendkey`, `mouse_move`, `mouse_button`) e no VirtualBox (`keyboardputscancode`) |
 | **E8.2** | Layouts US, US-International e ABNT2 e teclas mortas, também no terminal de texto | no shell, "ação, über, ñ" digitado nos três layouts chega certo em UTF-8 |
 | **E8.3** | `/dev/fb0` com `mmap` em write-combining, o console que solta e retoma a tela, `memfd_create` | um programa pinta a tela e sai, e o console volta inteiro (pixels no QEMU e screenshot no VirtualBox) |
 | **E8.4** | Biblioteca de desenho (`system/render/`): formas, alfa, sombras do relevo em cache, SSE2 | as elevações −2 a 5 batem com as imagens de referência (no Windows e dentro do sistema) |
@@ -1381,6 +1380,7 @@ próprio commit.
 | 2026-11-28 | **Nomes de arquivo só em UTF-8 válido** (o kernel recusa outros com `EINVAL`, ao contrário do Linux); testes do CPython que criam nomes inválidos são ignorados com esse motivo |
 | 2026-11-28 | **E7 concluída**: CPython 3.14.7 oficial, sem patches, compilado por script próprio; `python3` dinâmico + `python3-static` de reserva; biblioteca padrão como `.py` + `.pyc`; zlib 1.4, SQLite 3.54.1, libffi 3.8.2; REPL `_pyrepl` no console. Kernel com sockets AF_UNIX completos, pipes com nome, `/dev/shm`, scripts `#!` e dezenas de syscalls. Mapeamentos privados de arquivo compartilham o cache de páginas (Python inicia em 0,22 s em vez de 1,26 s). 41 módulos da suíte oficial passam, com cada teste ignorado sob um motivo registrado. `posixtest` com 555 verificações |
 | 2026-12-05 | **Decisões da E8**, antes de qualquer código (seção 5.1): apps e compositor falam por **socket unix com protocolo binário próprio**, buffers em **`memfd`** passados com `SCM_RIGHTS`; **rasterizador de fontes próprio** (sem FreeType); **Inter estática** 400/600 + **Noto Sans Symbols 2** e **Noto Sans Math** de reserva; entrada no formato **evdev** do Linux; layouts como arquivos de dados, também no terminal de texto; barra de título desenhada pelo app e arrastada pelo compositor; biblioteca de desenho LGPL em `system/render/`; compositor iniciado pelo shell na E8; mouse PS/2; SSE2; 60 fps medidos no VirtualBox. Plano em sete sub-etapas (seção 5.2). Duas perguntas ficam na seção 3.2: a ordem com a E7.17/E7.18 e o novo prazo de 3.F2/5.2 |
+| 2026-12-05 | **A E8 começa já**, antes das sub-etapas E7.13, E7.15, E7.17, E7.18 e E7.19. Os achados 8.6, 2.7, 2.8 e 2.10 da E7.17 passam para a E8.1 (mesmos arquivos); o resto da E7.17 fica para antes da E13 e a E7.18 para antes da E10. O novo prazo de 3.F2/5.2 continua na seção 3.2 |
 ---
 
 ## Apêndice A — Candidatos a nome do sistema

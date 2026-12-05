@@ -1,6 +1,6 @@
 # OpalineOS — E8 plan (compositor, renderer and input)
 
-As of 2026-12-05 · before E8 · kernel 0.7.0-e7 · status: **plan agreed, no code written**
+As of 2026-12-05 · before E8 · kernel 0.7.0-e7 · status: **plan agreed, no code written**, pushed to GitHub on 2026-12-05 (`7f1ab4a`); E8 starts now
 
 ## Summary
 
@@ -121,8 +121,17 @@ Read against the Opus verdicts of [`code-review-2026-11-28.md`](code-review-2026
 - **3.F2 and 5.2** do not affect E8: the compositor maps the `memfd` itself and the kernel only copies small
   messages. Their deadline was the end of E7.
 
+## Order with E7 (decided 2026-12-05)
+
+The project owner decided that **E8 starts now**, before the remaining E7 sub-stages. Findings 8.6, 2.7, 2.8
+and 2.10 move from E7.17 into E8.1; the rest of E7.17 goes before E13 and E7.18 before E10
+([`e7-substages.md`](e7-substages.md) updated).
+
 ## Open for the project owner
 
-In `project.md` 3.2, both to settle by E8: whether E8 starts now with those four E7.17 findings folded into
-E8.1 (recommended; the rest of E7.17 before E13, E7.18 before E10), and the new deadline of 3.F2 and 5.2
-(recommended: a known limitation, revisited before E13).
+The new deadline of 3.F2 and 5.2, in `project.md` 3.2. Recommended: **before E11**, as a sub-stage of its own.
+The fix is a user-memory copy that can fail (an exception table, as Linux does) and file operations that are
+told when a buffer is user memory. E11 brings the TCP/IP stack, with many new copy paths that would otherwise
+be written the old way and converted later, and E12 tests musllinux binaries, which expect Linux's `EFAULT`.
+Until then, E8's new system calls copy user memory at their entry, so the later change stays local. This
+replaces the first recommendation (before E13): real hardware has nothing to do with this finding.

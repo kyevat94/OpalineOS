@@ -1,6 +1,6 @@
 # OpalineOS — E7 sub-stages
 
-As of 2026-12-05 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review
+As of 2026-12-05 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review · E8 started on 2026-12-05, before E7.13, E7.15, E7.17, E7.18 and E7.19 (four E7.17 findings moved into E8.1)
 
 One page about every sub-stage of E7: what it delivered, how it was verified, and what is left. The
 details are in each sub-stage's own report, and the dates and commits of every change in
@@ -333,8 +333,9 @@ in E7.14 (all three fixed); 3.F2 and 5.2 stay open until the end of E7.
 |---|---|---|---|
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
 | **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND; `setrlimit` ignored | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1, 5.6 | medium |
-| **E7.17** Drivers and hardware | AHCI timeout and error recovery; unbounded keyboard drain; PCI; NMI; CR4 SSE bits; ACPI; APIC; bootloader; the boot page tables have no NX; GPT entry sizes | 8.3, M8.1, M8.2, 8.6, 8.7, 8.9, 8.10, 2.4, 2.6, 2.10, 2.7, 2.8, 2.12, 1.2, 1.10, M1.1, 1.11, 6.6 | medium (real hardware) |
-| **E7.18** Console and terminal | OSC titles; wide characters; overlong UTF-8; `int3` gives SIGSEGV; terminal; RTC; font | 2.1, 2.2, 2.5, 9.8, 9.9, 9.14, 2.3, 2.11, and part 2's note on UTF-8 decoding | low |
+| **E7.17** Drivers and hardware (before E13) | AHCI timeout and error recovery; PCI; NMI; APIC; bootloader; the boot page tables have no NX; GPT entry sizes | 8.3, M8.1, M8.2, 8.7, 8.9, 8.10, 2.4, 2.6, 2.12, 1.2, 1.10, M1.1, 1.11, 6.6 | medium (real hardware) |
+| **E8.1** (moved from E7.17 on 2026-12-05) | Unbounded keyboard drain; ACPI table lengths; CR4 SSE bits: the files E8.1 rewrites | 8.6, 2.7, 2.8, 2.10 | medium |
+| **E7.18** Console and terminal (before E10) | OSC titles; wide characters; overlong UTF-8; `int3` gives SIGSEGV; terminal; RTC; font | 2.1, 2.2, 2.5, 9.8, 9.9, 9.14, 2.3, 2.11, and part 2's note on UTF-8 decoding | low |
 | **E7.19** Build and tests | musl's completion marker and flag tracking; an FPU check that cannot fail; the cpython harness accepts a module that ran no test; harness; `uvm` self-test; `efs3.py` (indirect block rule, sparse files, directory checks); `put_number` of the old libc | 1.1, 1.4, 1.5, 1.6, 1.7, 1.9, 1.12, 10.1, 10.3, 10.4, 10.5, 10.7, 10.8, 10.10, 10.11, 10.12, M10.1, 3.F8, 7.4, 7.7, 7.8, M9.3 | medium |
 
 ## Open points
@@ -349,7 +350,8 @@ in E7.14 (all three fixed); 3.F2 and 5.2 stay open until the end of E7.
 - **3.F2 and 5.2** (low): a program that unmaps its own buffer during a call is killed with SIGSEGV, where
   Linux answers `EFAULT`. Doing it well is a redesign of every access to user memory (106 checks in six
   files, and the file systems, pipes, sockets and the terminal). Weighed in E7.8 and not started; the project
-  owner keeps it open **until the end of E7** (2026-12-03).
+  owner kept it open **until the end of E7** (2026-12-03). E8 started on 2026-12-05 before the remaining
+  sub-stages; the new deadline is open in `project.md` 3.2 (recommended: before E11, as a sub-stage of its own).
 - **EFS3 after E7.11** (for E7.19, with `efs3.py`'s findings): `efs3.py` stops with a Python `struct.error` on
   an indirect block number past the image (read, not run); 7.4 is only partly gone (a write that fills the disk
   part-way still commits an indirect block for the block that failed); a corrupt bitmap that hands out a metadata
