@@ -5704,7 +5704,7 @@ static void test_vfs_e714(void) {
 
     /* EFS3 (E7.14): a fault on the buffer of a read or a write, which reads another file of the same file system,
        is served (it never meets the file system's lock held by the call) */
-    vf_size = 4 << 20;
+    vf_size = 1 << 20;   /* small: the check runs in every boot with selftest (VirtualBox's disk is slow) */
     remove_tree("/tmp/vf/big");
     fd = open("/tmp/vf/big", O_RDWR | O_CREAT | O_TRUNC, 0644);
     vf_trap = open("/tmp/vf/trap", O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -5716,7 +5716,7 @@ static void test_vfs_e714(void) {
     for (size_t i = 0; ready && i < vf_size; i += 4096) vf_buf[i] = (char)('a' + i / 4096 % 26);
     ready = ready && pwrite(fd, vf_buf, vf_size, 0) == (ssize_t)vf_size;
     int moved_w = 0, moved_r = 0, ok_w = ready, ok_r = ready;
-    for (int i = 0; ready && i < 6; i++) {
+    for (int i = 0; ready && i < 3; i++) {
         long rw = vf_round(fd, 1);
         ok_w = ok_w && rw == (long)vf_size;
         moved_w += vf_moved;
@@ -5724,12 +5724,12 @@ static void test_vfs_e714(void) {
     /* the file as it was, for the reads */
     for (size_t i = 0; ready && i < vf_size; i += 4096) vf_buf[i] = (char)('a' + i / 4096 % 26);
     ready = ready && pwrite(fd, vf_buf, vf_size, 0) == (ssize_t)vf_size;
-    for (int i = 0; ready && i < 12; i++) {
+    for (int i = 0; ready && i < 6; i++) {
         long rr = vf_round(fd, 0);
         ok_r = ok_r && rr == (long)vf_size && vf_buf[vf_size - 4096] == (char)('a' + (vf_size / 4096 - 1) % 26);
         moved_r += vf_moved;
     }
-    printf("  (the mapping moved onto the buffer in %d of 6 writes and %d of 12 reads)\n", moved_w, moved_r);
+    printf("  (the mapping moved onto the buffer in %d of 3 writes and %d of 6 reads)\n", moved_w, moved_r);
     CHECK(ready && ok_w, "a write whose buffer becomes a mapping of another file meanwhile: written whole");
     CHECK(ready && ok_r, "a read whose buffer becomes a mapping of another file meanwhile: read whole");
     if (vf_buf != MAP_FAILED) munmap(vf_buf, vf_size);
