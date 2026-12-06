@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-05 | E8.1 | Input in the kernel, the first sub-stage of E8: the MADT and the I/O APIC (ISA interrupts with their overrides; the PIC stays masked), the PS/2 keyboard and an IntelliMouse by interrupt (IRQ 1 and 12 drain the i8042 into rings, a kernel thread decodes, a 10 ms poll as fallback), `/dev/input/event0` and `event1` in Linux's evdev format (mode 0600 root, the ioctls libevdev asks for, `EVIOCGRAB`), and four E7.17 findings in these files: 8.6 (unbounded keyboard drain), 2.7 and 2.8 (ACPI table lengths), 2.10 (CR4 SSE bits); the text terminal: Caps Lock toggles only on a press, the two Shifts count apart, and no key reaches it while a program holds the keyboard grab, as on Linux; new tests `qemu/input`, `vbox/input`, `qemu/no-i8042` and an interrupt self-test; two fresh reviews, two fix rounds; full suite 24 of 24 in a single run | `6bf7686` to `701bc89`, docs: the commit after `a6c092b` | — |
 | 2026-12-05 | 3.F2/5.2 | The project owner set the new deadline of findings 3.F2 and 5.2: before E11, as a sub-stage of its own (user-memory copies that can fail, as Linux's exception table); `project.md` 3.2 has no open question left; documents only | `c0977a0` | 2026-12-05 |
 | 2026-12-05 | E8 order | The project owner decided that E8 starts now, before E7.13, E7.15, E7.17, E7.18 and E7.19; findings 8.6, 2.7, 2.8 and 2.10 move from E7.17 into E8.1, the rest of E7.17 goes before E13 and E7.18 before E10; the recommended new deadline of 3.F2/5.2 becomes "before E11" (still for the owner to confirm); documents only | `772544f` | 2026-12-05 |
 | 2026-12-05 | E8 plan | Before any E8 code, what the stage requires and the owner's decisions: apps talk to the compositor over a unix socket with our own binary protocol and `memfd` buffers; our own font rasterizer (no FreeType); static Inter 400/600 with Noto Sans Symbols 2 and Noto Sans Math; evdev input; seven sub-stages; nine gaps between the documents and the code, each placed; two questions left in `project.md` 3.2 (order with E7.17/E7.18, new deadline of 3.F2/5.2); documents only | `7f1ab4a` | 2026-12-05 |
@@ -519,6 +520,35 @@ merged into `main` yet.
   changed from "before E13" to "**before E11**": E11's TCP/IP stack adds many user-memory copies, and E12's
   musllinux binaries expect Linux's `EFAULT`; real hardware has nothing to do with it. The owner accepted it
   the same day: 3.F2 and 5.2 go **before E11**, as a sub-stage of its own.
+
+## E8.1 — input in the kernel — 2026-12-05
+
+Report: [`reports/e8.1-input.md`](reports/e8.1-input.md). The first sub-stage of E8 ([`reports/e8-plan.md`](reports/e8-plan.md)),
+with findings 8.6, 2.7, 2.8 and 2.10 moved in from E7.17. Done in a worktree of its own (branch `e8.1-input`); the
+test program and the QEMU input test were written first, on a branch of their own (`e8.1-test`), and merged in.
+
+- ACPI: the RSDP and every table are checked before use (signature, length, checksum); a bad table is ignored
+  with one serial line, and a length below the header no longer underflows the entry count (2.7, 2.8). The MADT
+  gives the I/O APIC and the ISA overrides.
+- The I/O APIC routes IRQ 1 (keyboard) and IRQ 12 (mouse) to vectors 0x21 and 0x2C; the legacy PIC stays masked.
+  A boot self-test, `TEST_OK E8 interrupts`, sends itself an interrupt through the I/O APIC.
+- `cpu_enable_sse` sets the CR0 and CR4 bits for SSE itself instead of trusting the firmware (2.10). No emulator
+  here pins it: OVMF and VirtualBox's firmware already set them.
+- PS/2: one handler drains the i8042 into rings, with every wait bounded (50 ms) and the drain bounded (8.6); a
+  kernel thread `ps2` decodes, and also polls every 10 ms. A machine without an i8042 boots (`qemu/no-i8042`).
+  The mouse is an IntelliMouse (wheel) when it answers the knock.
+- evdev: `/dev/input/event0` and `event1`, Linux's `struct input_event`, a queue per open, events seen only after
+  their `SYN_REPORT`, the ioctls libevdev asks for, `EVIOCGRAB`, mode 0600 root.
+- The text terminal, changes the project owner accepted: Caps Lock toggles only on a press (not on repeat), the two
+  Shifts count apart, and while a program holds `EVIOCGRAB` no key reaches the terminal, as on Linux.
+- Tests: `inputtest` and the `input` session tests in QEMU (keys, mouse moves, buttons, wheel) and VirtualBox
+  (keys), `qemu/no-i8042`, new ACPI cases in the boot self-test; `vm.py test --only` runs some tests of a group.
+  Negative gates for each fix, among them the grab (without it, `inputtest: tty received keys during the grab`).
+- Two fresh reviews, both "pass with minor items"; two fix rounds. Open: the mouse name and wheel are reported
+  for a mouse without a wheel, `lseek` on evdev is not `ESPIPE`, a missed `ps2` wakeup on several CPUs (E13) costs
+  the 10 ms poll, and the VirtualBox test has no mouse row.
+- Full suite: **24 of 24** in a single run (`701bc89`, 2026-12-06), about 78 min of tests: `powercut` 1593 s,
+  `cpython` 1353 s (41 modules, `test_tarfile` 614 s), `qemu/input` 21 s, `vbox/input` 17 s.
 
 ## E7.11 — the EFS3 journal and errors — 2026-12-03
 

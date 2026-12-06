@@ -3,7 +3,7 @@
 > Antigo nome de trabalho: ErickOS 3.
 
 > Fonte única das decisões essenciais do projeto. Atualize este arquivo sempre que uma decisão
-> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-12-05 (decisões de projeto da E8).
+> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-12-05 (E8.1 concluída: entrada no kernel).
 
 ---
 
@@ -287,7 +287,7 @@ Tomadas antes de escrever código, a partir do levantamento em
 
 | Sub-etapa | O quê | Pronto quando |
 |---|---|---|
-| **E8.1** | Entrada no kernel: MADT + I/O APIC, teclado e mouse PS/2 por interrupção, `/dev/input/eventN` (evdev); funções de mouse e de teclas pelo nome do QEMU no `tools/vm.py`. Também os achados da revisão que estão nesses arquivos, vindos da E7.17: 8.6 (esvaziamento do teclado sem limite), 2.7 e 2.8 (comprimentos das tabelas ACPI), 2.10 (bits de SSE do CR4), cada um com teste | um programa de teste lê teclas e movimentos certos; teste novo no QEMU (`sendkey`, `mouse_move`, `mouse_button`) e no VirtualBox (`keyboardputscancode`) |
+| **E8.1** ✅ | Entrada no kernel: MADT + I/O APIC, teclado e mouse PS/2 por interrupção, `/dev/input/eventN` (evdev); funções de mouse e de teclas pelo nome do QEMU no `tools/vm.py`. Também os achados da revisão que estão nesses arquivos, vindos da E7.17: 8.6 (esvaziamento do teclado sem limite), 2.7 e 2.8 (comprimentos das tabelas ACPI), 2.10 (bits de SSE do CR4), cada um com teste | um programa de teste lê teclas e movimentos certos; teste novo no QEMU (`sendkey`, `mouse_move`, `mouse_button`) e no VirtualBox (`keyboardputscancode`). **Concluída em 2026-12-05** ([`reports/e8.1-input.md`](reports/e8.1-input.md)) |
 | **E8.2** | Layouts US, US-International e ABNT2 e teclas mortas, também no terminal de texto | no shell, "ação, über, ñ" digitado nos três layouts chega certo em UTF-8 |
 | **E8.3** | `/dev/fb0` com `mmap` em write-combining, o console que solta e retoma a tela, `memfd_create` | um programa pinta a tela e sai, e o console volta inteiro (pixels no QEMU e screenshot no VirtualBox) |
 | **E8.4** | Biblioteca de desenho (`system/render/`): formas, alfa, sombras do relevo em cache, SSE2 | as elevações −2 a 5 batem com as imagens de referência (no Windows e dentro do sistema) |
@@ -1382,6 +1382,7 @@ próprio commit.
 | 2026-12-05 | **Decisões da E8**, antes de qualquer código (seção 5.1): apps e compositor falam por **socket unix com protocolo binário próprio**, buffers em **`memfd`** passados com `SCM_RIGHTS`; **rasterizador de fontes próprio** (sem FreeType); **Inter estática** 400/600 + **Noto Sans Symbols 2** e **Noto Sans Math** de reserva; entrada no formato **evdev** do Linux; layouts como arquivos de dados, também no terminal de texto; barra de título desenhada pelo app e arrastada pelo compositor; biblioteca de desenho LGPL em `system/render/`; compositor iniciado pelo shell na E8; mouse PS/2; SSE2; 60 fps medidos no VirtualBox. Plano em sete sub-etapas (seção 5.2). Duas perguntas ficam na seção 3.2: a ordem com a E7.17/E7.18 e o novo prazo de 3.F2/5.2 |
 | 2026-12-05 | **A E8 começa já**, antes das sub-etapas E7.13, E7.15, E7.17, E7.18 e E7.19. Os achados 8.6, 2.7, 2.8 e 2.10 da E7.17 passam para a E8.1 (mesmos arquivos); o resto da E7.17 fica para antes da E13 e a E7.18 para antes da E10. O novo prazo de 3.F2/5.2 continua na seção 3.2 |
 | 2026-12-05 | **Achados 3.F2 e 5.2 antes da E11**, numa sub-etapa própria (o prazo era o fim da E7). Um programa que desmapeia o próprio buffer durante uma syscall morre com SIGSEGV, onde o Linux devolve `EFAULT`. A correção: cópias de memória do usuário que podem falhar (tabela de exceções, como o Linux) e operações de arquivo que sabem quando um buffer é memória do usuário. Antes da E11 porque a pilha TCP/IP traz muitos caminhos novos de cópia e a E12 testa binários musllinux, que esperam o `EFAULT` do Linux. Até lá, as syscalls novas da E8 copiam a memória do usuário logo na entrada, para a mudança ficar num lugar só |
+| 2026-12-05 | **E8.1 concluída**: I/O APIC (MADT), teclado e mouse PS/2 por interrupção, `/dev/input/event0` e `event1` no formato evdev do Linux, e os achados 8.6, 2.7, 2.8 e 2.10. Três mudanças no terminal de texto, aceitas: Caps Lock só alterna ao apertar (não na repetição); os dois Shifts contam separado; e **enquanto um programa segura o teclado (`EVIOCGRAB`), nenhuma tecla chega ao terminal**, como no Linux, para o que se digita no compositor (uma senha, por exemplo) não virar comando do shell quando ele sair |
 ---
 
 ## Apêndice A — Candidatos a nome do sistema

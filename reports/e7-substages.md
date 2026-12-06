@@ -1,6 +1,6 @@
 # OpalineOS — E7 sub-stages
 
-As of 2026-12-05 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review · E8 started on 2026-12-05, before E7.13, E7.15, E7.17, E7.18 and E7.19 (four E7.17 findings moved into E8.1)
+As of 2026-12-05 · kernel 0.7.0-e7 · E7 closed on 2026-11-28; its sub-stages continue with the fixes of the code review · E8 started on 2026-12-05, before E7.13, E7.15, E7.17, E7.18 and E7.19 (four E7.17 findings moved into E8.1, fixed there on 2026-12-05: [`e8.1-input.md`](e8.1-input.md))
 
 One page about every sub-stage of E7: what it delivered, how it was verified, and what is left. The
 details are in each sub-stage's own report, and the dates and commits of every change in
@@ -41,9 +41,9 @@ above.
 - Building CPython (E7.1 to E7.5): **5 of 5** done.
 - Fixing the review (E7.6 to E7.19, plus the fast boot): **10 of 15** done.
 - Review bugs: the Opus verification left **120** (75 confirmed, 30 partly right, 15 the first review
-  missed). **39** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
+  missed). **43** are fixed (5.8, 5 Missed 2, 3.F12, 3.F10, M5.1, 5.4, 3.F15, 4.6, M4.2, 7.1, M7.2, 7.9,
   7.12, M7.1, 2.9, 9.2, M5.3, 6.1, 7.10, 7.2, 7.3, 7.11, 7.5, 7.6, 5.3, 8.1, 8.2, 3.F4, 3.F7, 3.F9, 3.F13, 3.F5, 3.F6, 6.4, 6.2, 6.3, 6.5, 6.10, 6.11,
-  6.12, 6.13 and M6.1), **79** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
+  6.12, 6.13 and M6.1, and in E8.1 8.6, 2.7, 2.8 and 2.10), **75** are in a pending sub-stage, and **2** are open, for the project owner to decide (3.F2 and 5.2).
 
 | | SE4 (before E7) | E7.5 | Fast boot | E7.6 | E7.6 follow-up | E7.7 | E7.8 | E7.9 | E7.10 | E7.11 | `posixtest` in the shell | E7.12 | E7.16 | E7.14 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -334,7 +334,6 @@ in E7.14 (all three fixed); 3.F2 and 5.2 stay open until the end of E7.
 | **E7.13** Shell | A failed `exec` powers the machine off; `mv a b dir` overwrites `b`; built-in `env` ignores its arguments; `exec` with redirection; `$VAR` is not split into fields | 9.1, 9.5, M9.1, M9.2, 9.3, 9.4, 9.6, 9.7, 9.10, 9.12, 9.13, 9.11 | high |
 | **E7.15** Processes and signals | `stop_wq` not woken; vfork's parent cannot be killed; timeout overflows; `access()`; futex clock; `renameat2`; `getrandom` without RDRAND; `setrlimit` ignored | 4.2, 4.4, 4.3, 4.5, 5.10, 4.10, M4.1, 4.7, 5.5, 5.7, 5.9, 5.11, 5.13, 5.14, 5.1, 5.6 | medium |
 | **E7.17** Drivers and hardware (before E13) | AHCI timeout and error recovery; PCI; NMI; APIC; bootloader; the boot page tables have no NX; GPT entry sizes | 8.3, M8.1, M8.2, 8.7, 8.9, 8.10, 2.4, 2.6, 2.12, 1.2, 1.10, M1.1, 1.11, 6.6 | medium (real hardware) |
-| **E8.1** (moved from E7.17 on 2026-12-05) | Unbounded keyboard drain; ACPI table lengths; CR4 SSE bits: the files E8.1 rewrites | 8.6, 2.7, 2.8, 2.10 | medium |
 | **E7.18** Console and terminal (before E10) | OSC titles; wide characters; overlong UTF-8; `int3` gives SIGSEGV; terminal; RTC; font | 2.1, 2.2, 2.5, 9.8, 9.9, 9.14, 2.3, 2.11, and part 2's note on UTF-8 decoding | low |
 | **E7.19** Build and tests | musl's completion marker and flag tracking; an FPU check that cannot fail; the cpython harness accepts a module that ran no test; harness; `uvm` self-test; `efs3.py` (indirect block rule, sparse files, directory checks); `put_number` of the old libc | 1.1, 1.4, 1.5, 1.6, 1.7, 1.9, 1.12, 10.1, 10.3, 10.4, 10.5, 10.7, 10.8, 10.10, 10.11, 10.12, M10.1, 3.F8, 7.4, 7.7, 7.8, M9.3 | medium |
 
