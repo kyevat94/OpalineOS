@@ -96,6 +96,9 @@ static bool acpi_checks(void) {
     build_rsdp(t, 2, 0x2000, 0x1000);
     t[10] ^= 0x5A;   /* the OEM id: inside the first 20 bytes */
     if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: an RSDP with a bad 20-byte checksum was accepted");
+    build_rsdp(t, 1, 0x2000, 0);
+    t[10] ^= 0x5A;   /* revision 1: only the 20-byte checksum (the extended one is not looked at) */
+    if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: a revision 1 RSDP with a bad 20-byte checksum was accepted");
     build_rsdp(t, 2, 0x2000, 0x1000);
     t[30] ^= 0x5A;   /* the XSDT address: only the extended checksum covers it */
     if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: an RSDP with a bad extended checksum was accepted");
