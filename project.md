@@ -3,7 +3,7 @@
 > Antigo nome de trabalho: ErickOS 3.
 
 > Fonte única das decisões essenciais do projeto. Atualize este arquivo sempre que uma decisão
-> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-12-05 (E8.1 concluída: entrada no kernel).
+> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-12-06 (E8.2 concluída: layouts de teclado).
 
 ---
 
@@ -288,7 +288,7 @@ Tomadas antes de escrever código, a partir do levantamento em
 | Sub-etapa | O quê | Pronto quando |
 |---|---|---|
 | **E8.1** ✅ | Entrada no kernel: MADT + I/O APIC, teclado e mouse PS/2 por interrupção, `/dev/input/eventN` (evdev); funções de mouse e de teclas pelo nome do QEMU no `tools/vm.py`. Também os achados da revisão que estão nesses arquivos, vindos da E7.17: 8.6 (esvaziamento do teclado sem limite), 2.7 e 2.8 (comprimentos das tabelas ACPI), 2.10 (bits de SSE do CR4), cada um com teste | um programa de teste lê teclas e movimentos certos; teste novo no QEMU (`sendkey`, `mouse_move`, `mouse_button`) e no VirtualBox (`keyboardputscancode`). **Concluída em 2026-12-05** ([`reports/e8.1-input.md`](reports/e8.1-input.md)) |
-| **E8.2** | Layouts US, US-International e ABNT2 e teclas mortas, também no terminal de texto | no shell, "ação, über, ñ" digitado nos três layouts chega certo em UTF-8 |
+| **E8.2** ✅ | Layouts US, US-International e ABNT2 e teclas mortas, também no terminal de texto. Os layouts são arquivos de dados em `assets/keymaps` (formato no `README.md` de lá); o terminal usa uma tabela gerada no build (`tools/gen_keymaps.py`). Escolha antes do Settings: `keymap=NOME` na linha de comando do kernel (padrão `us`) e o programa `loadkeys` (ioctls do terminal). O editor de linha do terminal passou a inserir um caractere de vários bytes inteiro | no shell, "ação, über, ñ" digitado nos três layouts chega certo em UTF-8 (nos três só se o layout tem como digitá-lo: no US as teclas dão ASCII simples). **Concluída em 2026-12-06** ([`reports/e8.2-layouts.md`](reports/e8.2-layouts.md)) |
 | **E8.3** | `/dev/fb0` com `mmap` em write-combining, o console que solta e retoma a tela, `memfd_create` | um programa pinta a tela e sai, e o console volta inteiro (pixels no QEMU e screenshot no VirtualBox) |
 | **E8.4** | Biblioteca de desenho (`system/render/`): formas, alfa, sombras do relevo em cache, SSE2 | as elevações −2 a 5 batem com as imagens de referência (no Windows e dentro do sistema) |
 | **E8.5** | Rasterizador próprio, Inter, reserva Noto, cache de glifos, acentos combinantes | "ação, über, ñ, Ελληνικά, Русский" aparece nítido; o parser resiste a fontes corrompidas |
@@ -481,6 +481,8 @@ isso funcionando.
   **ABNT2** (Brasil, com `ç` direto). Os layouts são **arquivos de dados**, a mesma fonte para o
   compositor (texto das janelas) e para o terminal de texto do kernel (tabela gerada no build), desde
   a E8 (seção 5.1). Mais layouts depois, só com novos arquivos.
+- Antes do Settings (E8.2): o layout do terminal de texto vem de `keymap=NOME` na linha de comando
+  do kernel (padrão `us`) e muda com `loadkeys NOME`.
 - Troca de layout em **Settings → Keyboard** e por atalho (padrão `Super+Space`). O layout é
   independente do idioma da interface (dá para usar a interface em inglês com teclado ABNT2).
 - Tecla **Compose** opcional para caracteres especiais.
@@ -554,6 +556,7 @@ OpalineOS/
 | `python tools/vm.py run vbox` | abre a VM **OpalineOS** no VirtualBox (criada na primeira vez: EFI, 512 MB, SATA, COM1 em arquivo) |
 | `python tools/vm.py test` | roda a lista `TESTS` de `tools/vm.py`: cada caso boota sem janela (QEMU ou VirtualBox), lê a COM1 e confere textos esperados e proibidos. Saída `TEST_OK`/`TEST_FAILED` por caso e código ≠ 0 se algum falhar. Os casos que dependem dos autotestes de boot passam `selftest` na linha de comando (ver 10.1.13) |
 | `python tools/vm.py screenshot OUT.png [--cmdline "..."]` | screenshot do QEMU quando o kernel termina ou entra em pânico |
+| `python tools/gen_keymaps.py [SAIDA.c]` | gera a tabela de layouts do kernel (`build/gen/keymaps.c`) a partir de `assets/keymaps`; o `tools/build.py` já faz isso |
 | `python tools/gen_font.py FONTE.ttf` | regenera `assets/fonts/console.fnt` (precisa de Pillow e fontTools; o arquivo gerado é versionado) |
 | `python tools/mkimage.py IMG --verify` | relê uma imagem e confere GPT (CRCs, cópia de reserva) e FAT32 |
 
@@ -713,8 +716,8 @@ OpalineOS/
   escritores), escrita espera espaço (`-EPIPE` sem leitores).
 - **Terminal (TTY)**: modo canônico (eco, Backspace sabendo UTF-8, Enter entrega a linha, Ctrl+D =
   fim de arquivo, Ctrl+C descarta a linha), `TIOCGWINSZ` com o tamanho do console.
-- **Teclado PS/2** (layout US), lido por uma thread a cada 10 ms. Interrupções pelo I/O APIC e os
-  layouts US-International/ABNT2 ficam para a E8; USB para a E13.
+- **Teclado PS/2** por interrupção (E8.1), com os layouts US, US-International e ABNT2 e teclas
+  mortas (E8.2); USB fica para a E13.
 - **Escalonador**: filas de espera (`waitqueue`) e `mutex` que bloqueia a thread (pode ser mantido
   durante acesso a disco).
 - **Processos**: descritores de arquivo (0-2 = terminal), diretório atual, `argv` na pilha (ABI System
@@ -1383,6 +1386,7 @@ próprio commit.
 | 2026-12-05 | **A E8 começa já**, antes das sub-etapas E7.13, E7.15, E7.17, E7.18 e E7.19. Os achados 8.6, 2.7, 2.8 e 2.10 da E7.17 passam para a E8.1 (mesmos arquivos); o resto da E7.17 fica para antes da E13 e a E7.18 para antes da E10. O novo prazo de 3.F2/5.2 continua na seção 3.2 |
 | 2026-12-05 | **Achados 3.F2 e 5.2 antes da E11**, numa sub-etapa própria (o prazo era o fim da E7). Um programa que desmapeia o próprio buffer durante uma syscall morre com SIGSEGV, onde o Linux devolve `EFAULT`. A correção: cópias de memória do usuário que podem falhar (tabela de exceções, como o Linux) e operações de arquivo que sabem quando um buffer é memória do usuário. Antes da E11 porque a pilha TCP/IP traz muitos caminhos novos de cópia e a E12 testa binários musllinux, que esperam o `EFAULT` do Linux. Até lá, as syscalls novas da E8 copiam a memória do usuário logo na entrada, para a mudança ficar num lugar só |
 | 2026-12-05 | **E8.1 concluída**: I/O APIC (MADT), teclado e mouse PS/2 por interrupção, `/dev/input/event0` e `event1` no formato evdev do Linux, e os achados 8.6, 2.7, 2.8 e 2.10. Três mudanças no terminal de texto, aceitas: Caps Lock só alterna ao apertar (não na repetição); os dois Shifts contam separado; e **enquanto um programa segura o teclado (`EVIOCGRAB`), nenhuma tecla chega ao terminal**, como no Linux, para o que se digita no compositor (uma senha, por exemplo) não virar comando do shell quando ele sair |
+| 2026-12-06 | **E8.2: como o terminal de texto escolhe o layout, antes de existir o Settings**: `keymap=NOME` na linha de comando do kernel (padrão **US**, para nenhum teste atual mudar) e, em execução, um ioctl do terminal usado pelo programa `loadkeys`. O kernel traz as tabelas dos três layouts (geradas no build), então trocar não lê arquivo nenhum; o compositor (E8.6) e o Settings reaproveitam o mesmo ioctl. Descartados: só a linha de comando (o teste precisaria de uma imagem por layout e a troca exigiria reiniciar) e um arquivo lido no boot (o sistema de arquivos teria de estar montado antes do teclado) |
 ---
 
 ## Apêndice A — Candidatos a nome do sistema

@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-06 | E8.2 | Keyboard layouts, the second sub-stage of E8: US, US-International and ABNT2 as data files in `assets/keymaps` (levels, AltGr, dead keys, shared combinations), turned into the text terminal's table at build time by `tools/gen_keymaps.py`; chosen by `keymap=NAME` on the command line (default US) or by `loadkeys NAME` (new terminal ioctls; `sys_ioctl` now takes the request as an unsigned int, as Linux does); the line editor inserts a multibyte character whole; "ação, über, ñ" arrives as the right UTF-8 in ABNT2 and US-International; new boot self-test `TEST_OK E8 layouts`, `qemu/layouts` and `vbox/layouts`, negative gates for the three fixes | `694fd17`, docs below | not pushed |
 | 2026-12-06 | VM fix | The VirtualBox VM would not start after E8.1: the suite had run from a worktree, every VirtualBox test left the shared VM on the disk and serial log of the checkout that ran it, and that worktree was removed; the VM was repaired, and the VirtualBox tests now put back the disk and log the VM had before them (not one that no longer exists); `tools/vm.py` only; the VirtualBox tests pass from a worktree and from the main checkout, with a negative gate | `87791e0`, docs `98147c3` | 2026-12-06 |
 | 2026-12-05 | E8.1 | Input in the kernel, the first sub-stage of E8: the MADT and the I/O APIC (ISA interrupts with their overrides; the PIC stays masked), the PS/2 keyboard and an IntelliMouse by interrupt (IRQ 1 and 12 drain the i8042 into rings, a kernel thread decodes, a 10 ms poll as fallback), `/dev/input/event0` and `event1` in Linux's evdev format (mode 0600 root, the ioctls libevdev asks for, `EVIOCGRAB`), and four E7.17 findings in these files: 8.6 (unbounded keyboard drain), 2.7 and 2.8 (ACPI table lengths), 2.10 (CR4 SSE bits); the text terminal: Caps Lock toggles only on a press, the two Shifts count apart, and no key reaches it while a program holds the keyboard grab, as on Linux; new tests `qemu/input`, `vbox/input`, `qemu/no-i8042` and an interrupt self-test; two fresh reviews, two fix rounds; full suite 24 of 24 in a single run | `6bf7686` to `701bc89`, docs `3fe43c0` | 2026-12-06 |
 | 2026-12-05 | 3.F2/5.2 | The project owner set the new deadline of findings 3.F2 and 5.2: before E11, as a sub-stage of its own (user-memory copies that can fail, as Linux's exception table); `project.md` 3.2 has no open question left; documents only | `c0977a0` | 2026-12-05 |
@@ -521,6 +522,27 @@ merged into `main` yet.
   changed from "before E13" to "**before E11**": E11's TCP/IP stack adds many user-memory copies, and E12's
   musllinux binaries expect Linux's `EFAULT`; real hardware has nothing to do with it. The owner accepted it
   the same day: 3.F2 and 5.2 go **before E11**, as a sub-stage of its own.
+
+## E8.2 — keyboard layouts — 2026-12-06
+
+Report: [`reports/e8.2-layouts.md`](reports/e8.2-layouts.md). The second sub-stage of E8. Done in a worktree of its own
+(branch `claude/e8-2-layouts-3f17c3`), from the session that did E8.1.
+
+- Data: `assets/keymaps/{us,us-intl,abnt2}.keymap` and `dead-keys.txt`, format in its `README.md`; four levels per key
+  (plain, Shift, AltGr, AltGr+Shift), a `caps` flag, dead keys with the layout's own spacing character (`'` in
+  US-International, `´` in ABNT2) and shared combinations (112, from Unicode composition, plus acute `c` = `ç`).
+- Build: `tools/gen_keymaps.py` checks the files and writes `build/gen/keymaps.c`, which `tools/build.py` compiles
+  into the kernel; changing a data file rebuilds it (a removed combination makes the boot self-test panic).
+- Kernel: `kernel/dev/keymap.c` (key + modifiers to UTF-8, dead key state, `keymap=` on the command line, a boot
+  self-test of 22 cases), `keyboard.c` uses it, terminal ioctls `TIOC_KEYMAP_SET/GET/LIST` and `/apps/loadkeys`.
+  The project owner chose this way of picking the layout (and US as the default) when asked.
+- Found on the way: musl passes `_IOR` requests sign-extended and `sys_ioctl` compared them as 64 bits (now an
+  unsigned int, as Linux); the line editor inserted a multibyte character a byte at a time, redrawing the rest of the
+  line after half of it (now whole; serial-only echo counts a character as one cell).
+- Tests: `kbdtest` prints the bytes it receives; `qemu/layouts` (edits of lines with `ç` compared pixel by pixel,
+  then ABNT2, US-International and US typed into `kbdtest`, switching with `loadkeys`) and `vbox/layouts` (scan
+  codes). Negative gates: byte-wise insertion back (the screen compare failed), the ioctl truncation removed (`loadkeys`
+  failed), a combination removed from the data (the boot self-test panicked).
 
 ## The VirtualBox VM after a worktree run — 2026-12-06
 
