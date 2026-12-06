@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-06 | VM fix | The VirtualBox VM would not start after E8.1: the suite had run from a worktree, every VirtualBox test left the shared VM on the disk and serial log of the checkout that ran it, and that worktree was removed; the VM was repaired, and the VirtualBox tests now put back the disk and log the VM had before them (not one that no longer exists); `tools/vm.py` only; the VirtualBox tests pass from a worktree and from the main checkout, with a negative gate | `87791e0`, docs: the commit after it | — |
 | 2026-12-05 | E8.1 | Input in the kernel, the first sub-stage of E8: the MADT and the I/O APIC (ISA interrupts with their overrides; the PIC stays masked), the PS/2 keyboard and an IntelliMouse by interrupt (IRQ 1 and 12 drain the i8042 into rings, a kernel thread decodes, a 10 ms poll as fallback), `/dev/input/event0` and `event1` in Linux's evdev format (mode 0600 root, the ioctls libevdev asks for, `EVIOCGRAB`), and four E7.17 findings in these files: 8.6 (unbounded keyboard drain), 2.7 and 2.8 (ACPI table lengths), 2.10 (CR4 SSE bits); the text terminal: Caps Lock toggles only on a press, the two Shifts count apart, and no key reaches it while a program holds the keyboard grab, as on Linux; new tests `qemu/input`, `vbox/input`, `qemu/no-i8042` and an interrupt self-test; two fresh reviews, two fix rounds; full suite 24 of 24 in a single run | `6bf7686` to `701bc89`, docs `3fe43c0` | 2026-12-06 |
 | 2026-12-05 | 3.F2/5.2 | The project owner set the new deadline of findings 3.F2 and 5.2: before E11, as a sub-stage of its own (user-memory copies that can fail, as Linux's exception table); `project.md` 3.2 has no open question left; documents only | `c0977a0` | 2026-12-05 |
 | 2026-12-05 | E8 order | The project owner decided that E8 starts now, before E7.13, E7.15, E7.17, E7.18 and E7.19; findings 8.6, 2.7, 2.8 and 2.10 move from E7.17 into E8.1, the rest of E7.17 goes before E13 and E7.18 before E10; the recommended new deadline of 3.F2/5.2 becomes "before E11" (still for the owner to confirm); documents only | `772544f` | 2026-12-05 |
@@ -520,6 +521,20 @@ merged into `main` yet.
   changed from "before E13" to "**before E11**": E11's TCP/IP stack adds many user-memory copies, and E12's
   musllinux binaries expect Linux's `EFAULT`; real hardware has nothing to do with it. The owner accepted it
   the same day: 3.F2 and 5.2 go **before E11**, as a sub-stage of its own.
+
+## The VirtualBox VM after a worktree run — 2026-12-06
+
+Report: [`reports/vbox-shared-vm.md`](reports/vbox-shared-vm.md).
+
+- The project owner could not start the VirtualBox VM after E8.1: `VERR_PATH_NOT_FOUND` on the `opaline.vmdk` of
+  E8.1's worktree. The full suite had run there, every VirtualBox test leaves the VM on the disk and serial log
+  of the checkout that runs it, and the worktree had been removed after the merge.
+- Repaired by hand (`main` rebuilt, `vbox/fast-boot` from it, the stale disk unregistered). Then `vbox_test` and
+  `vbox_input_test` save the VM's disk and serial log before a test and put them back after it, unless they no
+  longer exist; `vm.py run vbox` still points the VM at its own checkout.
+- From a scratch worktree, `vbox/fast-boot` and `vbox/input` passed and left the VM on the main checkout; with the
+  fix set aside, the VM stayed on the worktree. With the worktree removed, a run from `main` left the VM on
+  `main`. `vbox/boot` from `main` (its own test disk) passed and left the VM on `main`.
 
 ## E8.1 — input in the kernel — 2026-12-05
 
