@@ -37,6 +37,7 @@
 #define CMD_DISABLE_AUX   0xA7
 #define CMD_ENABLE_AUX    0xA8
 #define CMD_DISABLE_KBD   0xAD
+#define CMD_ENABLE_KBD    0xAE
 #define CMD_WRITE_AUX     0xD4   /* the next data byte goes to the mouse */
 #define CONFIG_KBD_IRQ       0x01
 #define CONFIG_AUX_IRQ       0x02
@@ -254,15 +255,14 @@ static bool after_e0;
 
 static void decode(u8 b) {
     if (pause_pos) {
-        if (b != pause_rest[pause_pos - 1]) {   /* not Pause after all: drop the sequence */
+        if (b == pause_rest[pause_pos - 1]) {
+            if (++pause_pos <= sizeof pause_rest) return;
             pause_pos = 0;
+            key_event(KEY_PAUSE, true);
+            key_event(KEY_PAUSE, false);
             return;
         }
-        if (++pause_pos <= sizeof pause_rest) return;
-        pause_pos = 0;
-        key_event(KEY_PAUSE, true);
-        key_event(KEY_PAUSE, false);
-        return;
+        pause_pos = 0;   /* not Pause after all: this byte is decoded as any other */
     }
     if (b == 0xE1) {
         pause_pos = 1;
@@ -313,8 +313,14 @@ static void mouse_packet(void) {
     if (reported || dx || dy || dz) input_report(&input_mouse, EV_SYN, SYN_REPORT, 0);
 }
 
+#define PACKET_GAP_MS 50   /* a packet's bytes come within a millisecond or two; a longer gap lost one */
+
 static void mouse_byte(u8 b) {
+    static u64 last_ms;
     if (!packet_size) return;                      /* no mouse set up: stray bytes */
+    u64 now = time_ms();   /* taken from the ring by the thread: up to POLL_MS late, far below the gap */
+    if (packet_len && now - last_ms > PACKET_GAP_MS) packet_len = 0;   /* a byte of this packet was lost */
+    last_ms = now;
     if (packet_len == 0 && !(b & 0x08)) return;    /* byte 0 always has bit 3: resynchronise */
     packet[packet_len++] = b;
     if (packet_len < packet_size) return;
@@ -360,12 +366,11 @@ static bool mouse_init(void) {
     return false;
 }
 
-/* Finds the controller and sets it up: keyboard enabled, its interrupt on, scan codes translated
+/* Sets up the controller (keyboard already disabled by the caller): keyboard enabled, its interrupt on, scan codes translated
    to set 1; the mouse, if one answers, set up and its interrupt on, else the aux port off. False
-   when there is no controller. */
-static bool controller_init(bool *mouse) {
-    if (inb(PS2_STATUS) == 0xFF) return false;   /* nothing on the port */
-    if (!send_command(CMD_DISABLE_KBD) || !send_command(CMD_DISABLE_AUX)) return false;
+   when a step timed out. */
+static bool controller_setup(bool *mouse) {
+    if (!send_command(CMD_DISABLE_AUX)) return false;
     for (int i = 0; i < DRAIN_MAX && (inb(PS2_STATUS) & STATUS_OUTPUT_FULL); i++)
         (void)inb(PS2_DATA);                     /* stale bytes */
     u8 config;
@@ -376,6 +381,24 @@ static bool controller_init(bool *mouse) {
     if (*mouse) config = (u8)((config | CONFIG_AUX_IRQ) & ~CONFIG_AUX_DISABLED);
     else config = (u8)((config | CONFIG_AUX_DISABLED) & ~CONFIG_AUX_IRQ);
     return send_command(CMD_WRITE_CONFIG) && send_data(config);   /* this enables the keyboard again */
+}
+
+enum { CONTROLLER_NONE, CONTROLLER_FAILED, CONTROLLER_OK };
+
+/* Finds the controller and sets it up. When a step after the keyboard was disabled fails, one
+   best-effort try (bounded waits) gives the keyboard back: enabled, its interrupt on, translated. */
+static int controller_init(bool *mouse) {
+    if (inb(PS2_STATUS) == 0xFF) return CONTROLLER_NONE;   /* nothing on the port */
+    if (!send_command(CMD_DISABLE_KBD)) return CONTROLLER_NONE;   /* no answer at all */
+    if (controller_setup(mouse)) return CONTROLLER_OK;
+    *mouse = false;
+    packet_size = 0;
+    u8 config;
+    if (send_command(CMD_ENABLE_KBD) && send_command(CMD_READ_CONFIG) && read_answer(&config)) {
+        config = (u8)((config | CONFIG_KBD_IRQ | CONFIG_TRANSLATE) & ~CONFIG_KBD_DISABLED);
+        if (send_command(CMD_WRITE_CONFIG)) (void)send_data(config);
+    }
+    return CONTROLLER_FAILED;
 }
 
 /* Routes the device's IRQ to the shared handler; without an I/O APIC input for it, the poll alone serves it. */

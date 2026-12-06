@@ -28,6 +28,8 @@
 
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
+#define CLOCK_BOOTTIME  7   /* no suspend: the same as monotonic */
+#define POLLWRNORM      0x100
 
 /* ioctl numbers: direction (bits 30-31), size (16-29), type (8-15), number (0-7) */
 #define IOC_READ  2u
@@ -39,6 +41,12 @@
 #define EVIOCSCLOCKID EVIOC(IOC_WRITE, 0xa0, 4)
 #define EVIOCGKEY_NR  0x18        /* EVIOCGKEY(len) */
 #define EVIOCGNAME_NR 0x06        /* EVIOCGNAME(len) */
+#define EVIOCGPHYS_NR 0x07        /* EVIOCGPHYS(len), EVIOCGUNIQ(len) 0x08: none here */
+#define EVIOCGUNIQ_NR 0x08
+#define EVIOCGPROP_NR 0x09        /* EVIOCGPROP(len): INPUT_PROP_CNT bits */
+#define EVIOCGLED_NR  0x19        /* EVIOCGLED(len): LED_CNT bits */
+#define EVIOCGSND_NR  0x1a        /* EVIOCGSND(len): SND_CNT bits */
+#define EVIOCGSW_NR   0x1b        /* EVIOCGSW(len): SW_CNT bits */
 #define EVIOCGBIT_NR  0x20        /* EVIOCGBIT(ev, len): 0x20 + ev */
 
 struct input_event {              /* Linux's, on x86-64 */
@@ -157,7 +165,9 @@ static i64 evdev_write(struct vnode *v, u64 off, const void *in, u64 len) {
 static u32 evdev_poll(struct vnode *v, u32 flags) {
     (void)flags;
     struct evdev_client *c = v->priv;
-    return __atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) ? POLLIN | POLLRDNORM : 0;
+    u32 ev = POLLOUT | POLLWRNORM;   /* always writable, as Linux's evdev */
+    if (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE)) ev |= POLLIN | POLLRDNORM;
+    return ev;
 }
 
 /* Copies len bytes to the caller's memory at arg (interrupts on, no lock held): len, or -EFAULT. */
@@ -217,7 +227,8 @@ static int evdev_ioctl(struct vnode *v, u64 request, u64 arg) {
         if (!mm_user_access(thread_current()->process->mm, arg, 4, false)) return -EFAULT;
         int id;
         memcpy(&id, (const void *)arg, sizeof id);
-        if (id != CLOCK_REALTIME && id != CLOCK_MONOTONIC) return -EINVAL;
+        if (id != CLOCK_REALTIME && id != CLOCK_MONOTONIC && id != CLOCK_BOOTTIME) return -EINVAL;
+        if (id == CLOCK_BOOTTIME) id = CLOCK_MONOTONIC;
         u64 ns = id == CLOCK_REALTIME ? time_realtime_ns() : time_monotonic_ns();
         u64 f = irq_save();
         bool flushed = c->clock != (u32)id && c->len;
@@ -246,6 +257,13 @@ static int evdev_ioctl(struct vnode *v, u64 request, u64 arg) {
         irq_restore(f);
         return copy_out(arg, key, MIN((u64)size, sizeof key));
     }
+    if (nr == EVIOCGPHYS_NR || nr == EVIOCGUNIQ_NR) return -ENOENT;   /* no such string */
+    /* bitmaps of state this device has none of: zeros, Linux's length (CNT bits in whole bytes) */
+    static const u8 zeros[4];
+    if (nr == EVIOCGPROP_NR) return copy_out(arg, zeros, MIN((u64)size, 4));   /* 0x20 bits */
+    if (nr == EVIOCGLED_NR) return copy_out(arg, zeros, MIN((u64)size, 2));    /* 0x10 */
+    if (nr == EVIOCGSND_NR) return copy_out(arg, zeros, MIN((u64)size, 1));    /* 0x08 */
+    if (nr == EVIOCGSW_NR) return copy_out(arg, zeros, MIN((u64)size, 3));     /* 0x11 */
     if ((nr & ~(u32)EV_MAX) == EVIOCGBIT_NR) return get_bits(dev, nr & EV_MAX, size, arg);
     return -ENOTTY;
 }
