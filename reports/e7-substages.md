@@ -342,6 +342,8 @@ in E7.14 (all three fixed); 3.F2 and 5.2 stay open until the end of E7.
 - **Shared anonymous memory** still grows its page array to the highest page touched (a 1 TiB
   `MAP_SHARED | MAP_ANONYMOUS` mapping touched at its end asks for 2 GiB with interrupts off): 3.F7's bound is the
   file's size, and such memory has no file. Not in the review; found in E7.16. A sparse index would fix it.
+  **Settled for `memfd_create` in E8.3** ([`e8.3-framebuffer.md`](e8.3-framebuffer.md)): a memfd has a size, capped at
+  1 GiB, and its page array never grows past it; plain `MAP_SHARED | MAP_ANONYMOUS` memory is still open.
 - **E7.10's getrandom timing check** ("another thread runs during a long getrandom") fails on a loaded host:
   in the E7.12 runs, in one E7.16 QEMU run and in the joint run's `powercut`, each time with the host near 100% CPU;
   it passed on an idle host every time. A test robustness point, not a kernel bug; found in the joint run

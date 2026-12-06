@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-06 | E8.3 | The screen and shared memory for user space, the third sub-stage of E8: `/dev/fb0` (Linux's fbdev ioctls, a write-combining `MAP_SHARED` mapping of the screen as device memory with no reference counts, root's, mode 0600); `KDSETMODE` `KD_GRAPHICS`/`KD_TEXT` on the terminal, the console drawing into a copy of the screen meanwhile and putting it back (also when the owner process ends or is killed, and on a panic); `memfd_create` (Linux 319), anonymous shared memory whose size, 1 GiB at most, bounds its page array (settles E7.16's open point for this use); new `fbtest`, 30 `posixtest` checks, `qemu/framebuffer` and `vbox/framebuffer` (every pixel of the screen), four negative gates | `42ee7a0`, docs | not pushed |
 | 2026-12-06 | E8.2 | Keyboard layouts, the second sub-stage of E8: US, US-International and ABNT2 as data files in `assets/keymaps` (levels, AltGr, dead keys, shared combinations), turned into the text terminal's table at build time by `tools/gen_keymaps.py`; chosen by `keymap=NAME` on the command line (default US) or by `loadkeys NAME` (new terminal ioctls; `sys_ioctl` now takes the request as an unsigned int, as Linux does); the line editor inserts a multibyte character whole; "ação, über, ñ" arrives as the right UTF-8 in ABNT2 and US-International; new boot self-test `TEST_OK E8 layouts`, `qemu/layouts` and `vbox/layouts`, negative gates for the three fixes | `694fd17`, `fe19f69` | pushed on 2026-12-06 (branch `claude/e8-2-layouts-3f17c3`, not merged) |
 | 2026-12-06 | VM fix | The VirtualBox VM would not start after E8.1: the suite had run from a worktree, every VirtualBox test left the shared VM on the disk and serial log of the checkout that ran it, and that worktree was removed; the VM was repaired, and the VirtualBox tests now put back the disk and log the VM had before them (not one that no longer exists); `tools/vm.py` only; the VirtualBox tests pass from a worktree and from the main checkout, with a negative gate | `87791e0`, docs `98147c3` | 2026-12-06 |
 | 2026-12-05 | E8.1 | Input in the kernel, the first sub-stage of E8: the MADT and the I/O APIC (ISA interrupts with their overrides; the PIC stays masked), the PS/2 keyboard and an IntelliMouse by interrupt (IRQ 1 and 12 drain the i8042 into rings, a kernel thread decodes, a 10 ms poll as fallback), `/dev/input/event0` and `event1` in Linux's evdev format (mode 0600 root, the ioctls libevdev asks for, `EVIOCGRAB`), and four E7.17 findings in these files: 8.6 (unbounded keyboard drain), 2.7 and 2.8 (ACPI table lengths), 2.10 (CR4 SSE bits); the text terminal: Caps Lock toggles only on a press, the two Shifts count apart, and no key reaches it while a program holds the keyboard grab, as on Linux; new tests `qemu/input`, `vbox/input`, `qemu/no-i8042` and an interrupt self-test; two fresh reviews, two fix rounds; full suite 24 of 24 in a single run | `6bf7686` to `701bc89`, docs `3fe43c0` | 2026-12-06 |
@@ -522,6 +523,28 @@ merged into `main` yet.
   changed from "before E13" to "**before E11**": E11's TCP/IP stack adds many user-memory copies, and E12's
   musllinux binaries expect Linux's `EFAULT`; real hardware has nothing to do with it. The owner accepted it
   the same day: 3.F2 and 5.2 go **before E11**, as a sub-stage of its own.
+
+## E8.3 — `/dev/fb0`, the console giving the screen up and back, `memfd_create` — 2026-12-06
+
+Report: [`reports/e8.3-framebuffer.md`](reports/e8.3-framebuffer.md). The third sub-stage of E8. Done in a worktree of its own
+(branch `claude/e8-3-framebuffer-9bc7ee`), from a session started by the E8 plan session.
+
+- Memory: `struct memobj` gained a size (`bounded`, `size`) and a device kind (`devphys`); the vnode op `mmap` gives
+  the object a mapping shows (memory files, devices). `memfd_create` (`kernel/fs/memfd.c`) is a `VN_FILE` over an
+  anonymous object; its pages are read, written, resized and mapped through the same object; a size over 1 GiB is
+  `EFBIG`; a shrink frees what nobody maps and zeroes what a mapping holds. Device pages (`VMM_DEVICE`, a software
+  page-table bit) have no reference count: `vmm_unmap_in` and `vmm_destroy_address_space` skip them.
+- `/dev/fb0` (`kernel/dev/fbdev.c`): `FBIOGET_VSCREENINFO`/`FSCREENINFO`, mode 0600, `MAP_SHARED` write-combining;
+  `MAP_PRIVATE` is `ENODEV`, a mapping past `smem_len` `EINVAL`; no `read`/`write`.
+- Console: `KD_GRAPHICS` makes the console draw into a buffer the size of the screen (`fb_shadow_enter`), so what it writes
+  meanwhile is kept; `KD_TEXT` puts it on the screen. The process that took the screen gives it back when it ends
+  (`process_finish`), however it ends; a panic takes it back first. Both were the project owner's choice when asked.
+- Tests: `fbtest paint|leak|hold` and `qemu/framebuffer` / `vbox/framebuffer` (the screen is exactly the picture, twice;
+  the console's rows are the same pixels after; the line written while the screen was taken is on it); `test_memfd` in
+  `posixtest` (`fork`, `SCM_RIGHTS`, the size bound, `/dev/fb0`). Negative gates: no copy for the console, no hand-back
+  when the owner ends, no size bound, a device page given back to the allocator.
+- Found on the way: a `pread` of 4096 bytes into a 64-byte buffer in the new test smashed `main`'s saved registers (the
+  crash showed only after the last line, at the final `printf`); fixed in the test.
 
 ## E8.2 — keyboard layouts — 2026-12-06
 
