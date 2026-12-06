@@ -46,6 +46,13 @@ static void ioapic_write(struct ioapic *a, u32 reg, u32 value) {
     a->regs[IOWIN / 4] = value;
 }
 
+/* One serial line for an MADT I/O APIC that cannot be one. */
+static void skip_ioapic(u32 id, u32 address, const char *why) {
+    char line[120];
+    int n = ksnprintf(line, sizeof line, "I/O APIC: id %u at %#x skipped (%s)\n", id, address, why);
+    serial_write(line, (size_t)MIN(n, (int)sizeof line - 1));
+}
+
 bool ioapic_init(bool on_screen) {
     const struct madt_info *m = acpi_madt();
     boot_cpu = lapic_id();
@@ -53,10 +60,20 @@ bool ioapic_init(bool on_screen) {
     int n = ksnprintf(line, sizeof line, "I/O APIC: none (no MADT entry); no device interrupts\n");
     for (u32 i = 0; m && i < m->ioapic_count; i++) {
         struct ioapic *a = &ioapics[ioapic_count];
+        if (!m->ioapics[i].address) {
+            skip_ioapic(m->ioapics[i].id, 0, "address 0");
+            continue;
+        }
         a->regs = vmm_map_mmio(m->ioapics[i].address, 0x20);
         a->gsi_base = m->ioapics[i].gsi_base;
         u64 f = spin_lock(&a->lock);
-        a->inputs = ((ioapic_read(a, IOAPIC_VERSION) >> 16) & 0xFF) + 1;
+        u32 version = ioapic_read(a, IOAPIC_VERSION);
+        if (version == 0xFFFFFFFF) {   /* nothing answers at that address */
+            spin_unlock(&a->lock, f);
+            skip_ioapic(m->ioapics[i].id, m->ioapics[i].address, "version register reads 0xFFFFFFFF");
+            continue;
+        }
+        a->inputs = ((version >> 16) & 0xFF) + 1;
         for (u32 in = 0; in < a->inputs; in++) {
             ioapic_write(a, IOAPIC_REDTBL(in) + 1, 0);
             ioapic_write(a, IOAPIC_REDTBL(in), RTE_MASKED);

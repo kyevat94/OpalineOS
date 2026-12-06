@@ -814,16 +814,23 @@ def cpython_test(only=None, sessions=CPYTHON_SESSIONS):
     return not problems, "\n".join(f"==== vm{i} ====\n{t}" for i, t in enumerate(texts)), problems
 
 
+def line_end(text, want, start=0):
+    """The position just past the first line at or after `start` that is exactly `want` (a trailing
+    \\r is ignored), or -1: `value=1` must not match `value=10`."""
+    m = re.compile(rf"^{re.escape(want)}\r?$", re.M).search(text, start)
+    return m.end() if m else -1
+
+
 def input_test():
     """Stage E8.1: the evdev devices /dev/input/event0 (keyboard) and event1 (mouse). Runs
     /apps/inputtest in the shell, then sends one key or mouse action at a time through the QEMU
     monitor and waits for the events it must print before the next action. The table below is the
     one place with the expectations (event lines are "event <N> type=<t> code=<c> value=<v>"; type
-    1 = EV_KEY, 2 = EV_REL). No expected string occurs in the line typed for it."""
+    1 = EV_KEY, 2 = EV_REL); each expected line must match a whole serial-log line."""
     ev = lambda n, t, c, v: f"event {n} type={t} code={c} value={v}"
     key = lambda code: [ev(0, 1, code, 1), ev(0, 1, code, 0)]       # every key: press, then release
     # (what, actions, expected): an expected entry is a string that must appear, in this order,
-    # after the previous one; ("sum", code, total) = the REL values of that code on event1 add up to total
+    # after the previous one (whole lines); ("sum", code, total) = the REL values of that code on event1 add up to total
     table = [
         ("plain key", [("key", "a")], key(30)),                                     # KEY_A
         ("shift first", [("key", "shift-a")], [ev(0, 1, 42, 1), ev(0, 1, 30, 1)]),  # KEY_LEFTSHIFT before KEY_A
@@ -836,16 +843,16 @@ def input_test():
         ("delete", [("key", "delete")], key(111)),                                  # KEY_DELETE (E0 53)
         ("keypad enter", [("key", "kp_enter")], key(96)),                           # KEY_KPENTER (E0 1C)
         ("F1", [("key", "f1")], key(59)),                                           # KEY_F1
-        # assumption to verify: QEMU's dy is in screen direction (positive = down) like evdev REL_Y
+        # QEMU: dy positive = down = REL_Y positive
         ("mouse move", [("move", 10, -5, 0)], [("sum", 0, 10), ("sum", 1, -5)]),    # REL_X = 0, REL_Y = 1
         ("left button", [("button", 1), ("button", 0)],                             # BTN_LEFT = 272
          [ev(1, 1, 272, 1), ev(1, 1, 272, 0)]),
-        # assumption to verify: QEMU mask 2 = right, 4 = middle
+        # QEMU button masks: 1 = left, 2 = right, 4 = middle
         ("right button", [("button", 2), ("button", 0)],                            # BTN_RIGHT = 273
          [ev(1, 1, 273, 1), ev(1, 1, 273, 0)]),
         ("middle button", [("button", 4), ("button", 0)],                           # BTN_MIDDLE = 274
          [ev(1, 1, 274, 1), ev(1, 1, 274, 0)]),
-        # assumption to verify: QEMU dz > 0 = wheel up, and REL_WHEEL (code 8) positive = up
+        # QEMU: dz > 0 = wheel up = REL_WHEEL (code 8) +1
         ("wheel up", [("move", 0, 0, 1)], [ev(1, 2, 8, 1)]),
         ("escape ends the program", [("key", "esc")], ["INPUTTEST_DONE"]),
     ]
@@ -871,7 +878,7 @@ def input_test():
 
         def rel_sum(since, code):
             return sum(int(m.group(1)) for m in
-                       re.finditer(rf"event 1 type=2 code={code} value=(-?\d+)", s.text()[since:]))
+                       re.finditer(rf"^event 1 type=2 code={code} value=(-?\d+)\r?$", s.text()[since:], re.M))
 
         for what, actions, expected in table:
             mark = len(s.text())
@@ -884,18 +891,20 @@ def input_test():
                     deadline = time.time() + 10
                     while rel_sum(mark, code) != total and time.time() < deadline:
                         time.sleep(0.2)
+                    if rel_sum(mark, code) == total:
+                        time.sleep(0.5)   # a late extra event would show as a different sum
                     if rel_sum(mark, code) != total:
                         failed = f"REL code {code} sums to {rel_sum(mark, code)}, expected {total}"
                         break
                     continue
                 deadline = time.time() + 10
-                while s.text().find(want, pos) < 0 and time.time() < deadline and s.proc.poll() is None:
+                while line_end(s.text(), want, pos) < 0 and time.time() < deadline and s.proc.poll() is None:
                     time.sleep(0.2)
-                found = s.text().find(want, pos)
+                found = line_end(s.text(), want, pos)
                 if found < 0:
                     failed = f"{want!r} not printed"
                     break
-                pos = found + len(want)
+                pos = found
             if failed:
                 problems.append(f"{what}: {failed}")
                 break
@@ -989,13 +998,14 @@ def vbox_prepare(serial_log, vmdk=VMDK):
     if not vbox_exists():
         print(f"Creating VirtualBox VM '{VM_NAME}'...")
         vbox("createvm", "--name", VM_NAME, "--ostype", "Other_64", "--register")
-        vbox("modifyvm", VM_NAME, "--firmware", "efi", "--memory", "512", "--cpus", "1", "--ioapic", "on",
+        vbox("modifyvm", VM_NAME, "--firmware", "efi", "--memory", "512", "--cpus", "1",
              "--graphicscontroller", "vmsvga", "--vram", "32", "--audio-enabled", "off",
              "--nic1", "none", "--boot1", "disk", "--boot2", "none", "--boot3", "none", "--boot4", "none")
         vbox("storagectl", VM_NAME, "--name", "SATA", "--add", "sata", "--controller", "IntelAhci",
              "--portcount", "1")
     vbox_attach(vmdk)
-    vbox("modifyvm", VM_NAME, "--uart1", "0x3F8", "4", "--uart-mode1", "file", serial_log,
+    vbox("modifyvm", VM_NAME, "--ioapic", "on",   # the kernel takes keyboard interrupts from the I/O APIC
+         "--uart1", "0x3F8", "4", "--uart-mode1", "file", serial_log,
          "--rtc-use-utc", "on")   # the RTC holds UTC, as the kernel expects
 
 
@@ -1060,7 +1070,7 @@ def vbox_input_test():
     does), so the mouse rows run in QEMU alone (input_test)."""
     ev = lambda n, t, c, v: f"event {n} type={t} code={c} value={v}"
     key = lambda code: [ev(0, 1, code, 1), ev(0, 1, code, 0)]       # every key: press, then release
-    # (what, scan codes, expected): each expected string must appear, in this order, after the previous one
+    # (what, scan codes, expected): each expected line must appear whole, in this order, after the previous one
     table = [
         ("plain key", ["1e", "9e"], key(30)),                       # KEY_A
         ("AltGr", ["e0", "38", "e0", "b8"], key(100)),              # KEY_RIGHTALT
@@ -1071,13 +1081,19 @@ def vbox_input_test():
     if vbox_running():
         sys.exit(f"ERROR: the '{VM_NAME}' VM is already running. Close it and run the test again.")
 
-    def wait_log(needle, start, timeout):
-        """The position just past `needle` in the serial output after `start`, or -1."""
+    def wait_log(needle, start, timeout, whole=False):
+        """The position just past `needle` in the serial output after `start`, or -1; `whole`: only a
+        line that is exactly `needle` counts."""
         deadline = time.time() + timeout
         while True:
-            found = read_log(log).find(needle, start)
-            if found >= 0:
-                return found + len(needle)
+            if whole:
+                found = line_end(read_log(log), needle, start)
+                if found >= 0:
+                    return found
+            else:
+                found = read_log(log).find(needle, start)
+                if found >= 0:
+                    return found + len(needle)
             if time.time() >= deadline or not vbox_running():
                 return -1
             time.sleep(0.25)
@@ -1105,7 +1121,7 @@ def vbox_input_test():
             pos = len(read_log(log))
             vbox("controlvm", VM_NAME, "keyboardputscancode", *codes, check=False)
             for want in expected:
-                pos = wait_log(want, pos, 10)
+                pos = wait_log(want, pos, 10, whole=True)
                 if pos < 0:
                     problems.append(f"{what}: {want!r} not printed")
                     break
@@ -1140,11 +1156,13 @@ def run_tests(target, only=None):
     """only: a set of case names (the `name` field of TESTS and SESSION_TESTS); None runs all."""
     runners = {"qemu": qemu_test, "vbox": vbox_test}
     failed = 0
+    ran = 0
     # VirtualBox first: it is the more timing-sensitive emulator, so it runs before the QEMU
     # cases write their variant images
     for name, emu, cmdline, expect, forbid, *extra in sorted(TESTS, key=lambda t: t[1] != "vbox"):
         if target not in ("all", emu) or (only and name not in only):
             continue
+        ran += 1
         start = time.time()
         text, log = runners[emu](cmdline, *extra)
         missing = [e for e in expect if e not in text]
@@ -1163,6 +1181,7 @@ def run_tests(target, only=None):
     for name, emu, fn in SESSION_TESTS:
         if target not in ("all", emu) or (only and name not in only):
             continue
+        ran += 1
         start = time.time()
         ok, text, problems = fn()
         failed += not ok
@@ -1174,6 +1193,9 @@ def run_tests(target, only=None):
             with open(keep, "w", encoding="utf-8") as f:
                 f.write(text)
             print(f"    serial log: {os.path.relpath(keep, ROOT)}")
+    if not ran:
+        print("ERROR: no test case ran")
+        return 1
     return failed
 
 
@@ -1197,6 +1219,10 @@ def main():
         screenshot(args.out, args.cmdline)
     else:
         only = {n.strip() for n in args.only.split(",") if n.strip()} if args.only else None
+        known = {t[0] for t in TESTS} | {t[0] for t in SESSION_TESTS}
+        if only and only - known:
+            sys.exit(f"ERROR: unknown test name(s) in --only: {', '.join(sorted(only - known))} "
+                     f"(known: {', '.join(sorted(known))})")
         sys.exit(1 if run_tests(args.target, only) else 0)
 
 

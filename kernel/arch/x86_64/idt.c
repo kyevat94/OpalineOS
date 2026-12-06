@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 The OpalineOS authors */
+#include <opaline/arch/apic.h>
 #include <opaline/arch/gdt.h>
 #include <opaline/arch/idt.h>
 #include <opaline/console.h>
@@ -135,4 +136,7 @@ void interrupt_dispatch(struct interrupt_frame *f) {
     /* spurious interrupts (LAPIC 0xFF, PIC IRQ 7/15) need no acknowledgement */
     if (f->vector == VECTOR_SPURIOUS || (f->vector >= VECTOR_PIC_BASE && f->vector < VECTOR_PIC_BASE + 16)) return;
     kprintf("Warning: unexpected interrupt, vector %lu\n", f->vector);
+    /* every other vector arrives through the LAPIC (I/O APIC, timer) and stays in service until
+       acknowledged, which would block all later interrupts; the PIC range and 0xFF returned above */
+    lapic_eoi();
 }

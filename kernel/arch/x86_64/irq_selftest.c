@@ -5,7 +5,7 @@
  *   1. the ACPI checks (opaline/acpi.h) on synthetic tables, broken and whole;
  *   2. a real interrupt through the I/O APIC: PIT channel 0 in one-shot mode on ISA IRQ 0,
  *      which QEMU and VirtualBox override to GSI 2, so the override is applied or nothing comes;
- *   3. cpu_enable_sse() sets the CR0/CR4 bits again after they are cleared.
+ *   3. the CR0/CR4 bits cpu_enable_sse() set in kmain (checked without calling it).
  */
 #include <opaline/acpi.h>
 #include <opaline/arch/apic.h>
@@ -60,8 +60,80 @@ static void build_madt(u8 *t) {
     seal(t, "APIC", MADT_LEN);
 }
 
+/* An RSDP of `rev` in t (BUF_SIZE bytes): both checksums valid, extended length 36, the RSDT at `rsdt`
+   and the XSDT at `xsdt`. */
+static void build_rsdp(u8 *t, u8 rev, u32 rsdt, u64 xsdt) {
+    memset(t, 0, BUF_SIZE);
+    memcpy(t, "RSD PTR ", 8);
+    t[15] = rev;
+    put32(t + 16, rsdt);
+    put32(t + 20, 36);
+    memcpy(t + 24, &xsdt, 8);
+    u8 sum = 0;
+    for (u32 i = 0; i < 20; i++) sum = (u8)(sum + t[i]);
+    t[8] = (u8)-sum;
+    sum = 0;
+    for (u32 i = 0; i < 36; i++) sum = (u8)(sum + t[i]);
+    t[32] = (u8)-sum;
+}
+
+/* a lookup for acpi_pick_root: only the table at 0x2000 (the "RSDT") passes its checks */
+static const u8 *fake_table;
+static const u8 *fake_lookup(u64 phys, const char *sig) {
+    (void)sig;
+    return phys == 0x2000 ? fake_table : NULL;
+}
+
 static bool acpi_checks(void) {
     static u8 t[BUF_SIZE];
+    u32 es;
+
+    /* RSDP: signature, both checksums, the extended length */
+    build_rsdp(t, 2, 0x2000, 0x1000);
+    if (!acpi_rsdp_valid(t, 36)) FAIL("ACPI: the synthetic RSDP was rejected");
+    t[0] = 'X';
+    if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: an RSDP with a bad signature was accepted");
+    build_rsdp(t, 2, 0x2000, 0x1000);
+    t[10] ^= 0x5A;   /* the OEM id: inside the first 20 bytes */
+    if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: an RSDP with a bad 20-byte checksum was accepted");
+    build_rsdp(t, 2, 0x2000, 0x1000);
+    t[30] ^= 0x5A;   /* the XSDT address: only the extended checksum covers it */
+    if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: an RSDP with a bad extended checksum was accepted");
+    build_rsdp(t, 1, 0x2000, 0);
+    t[30] ^= 0x5A;   /* revision 1 has no extended part */
+    if (!acpi_rsdp_valid(t, 36)) FAIL("ACPI: a revision 1 RSDP was judged by its extended checksum");
+    build_rsdp(t, 2, 0x2000, 0x1000);
+    put32(t + 20, 35);   /* length below 36 (checksum redone) */
+    t[32] = 0;
+    {
+        u8 sum = 0;
+        for (u32 i = 0; i < 35; i++) sum = (u8)(sum + t[i]);
+        t[32] = (u8)-sum;
+    }
+    if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: an RSDP with extended length 35 (< 36) was accepted");
+    build_rsdp(t, 2, 0x2000, 0x1000);
+    put32(t + 20, 40);   /* length above what is available */
+    {
+        u8 sum = 0;
+        t[32] = 0;
+        for (u32 i = 0; i < 40; i++) sum = (u8)(sum + t[i]);
+        t[32] = (u8)-sum;
+    }
+    if (acpi_rsdp_valid(t, 36)) FAIL("ACPI: an RSDP with extended length 40 in 36 bytes was accepted");
+    if (!acpi_rsdp_valid(t, 40)) FAIL("ACPI: an RSDP with extended length 40 in 40 bytes was rejected");
+
+    /* root choice: a bad XSDT falls back to the RSDT; no usable table gives NULL */
+    static u8 rsdt[ACPI_HEADER_SIZE];
+    fake_table = rsdt;
+    build_rsdp(t, 2, 0x2000, 0x1000);
+    if (acpi_pick_root(t, fake_lookup, &es) != rsdt || es != 4) FAIL("ACPI: a bad XSDT did not fall back to the RSDT");
+    fake_table = NULL;
+    if (acpi_pick_root(t, fake_lookup, &es)) FAIL("ACPI: a root was chosen with neither table usable");
+    fake_table = rsdt;
+    build_rsdp(t, 2, 0x2000, 0x2000);
+    if (acpi_pick_root(t, fake_lookup, &es) != rsdt || es != 8) FAIL("ACPI: a good XSDT was not preferred");
+    build_rsdp(t, 1, 0x2000, 0x2000);
+    if (acpi_pick_root(t, fake_lookup, &es) != rsdt || es != 4) FAIL("ACPI: an ACPI 1.0 RSDP did not use the RSDT");
 
     /* the common header: length and checksum */
     memset(t, 0, sizeof t);
@@ -155,18 +227,11 @@ static bool pit_through_ioapic(u64 *waited_ms) {
 /* ---- 3. SSE enabled by the kernel --------------------------------------- */
 
 static bool sse_enabled_by_kernel(void) {
-    u64 flags = irq_save();   /* nothing may use the FPU meanwhile (the kernel itself never does) */
+    /* the state kmain left: cpu_enable_sse() is not called here, so dropping that call from kmain fails this */
     u64 cr0 = read_cr0(), cr4 = read_cr4();
-    write_cr4(cr4 & ~(CR4_OSFXSR | CR4_OSXMMEXCPT));
-    write_cr0((cr0 | CR0_EM) & ~CR0_MP);
-    cpu_enable_sse();
-    u64 cr0_after = read_cr0(), cr4_after = read_cr4();
-    write_cr0(cr0);
-    write_cr4(cr4);
-    irq_restore(flags);
-    if ((cr4_after & (CR4_OSFXSR | CR4_OSXMMEXCPT)) != (CR4_OSFXSR | CR4_OSXMMEXCPT) || (cr0_after & CR0_EM) ||
-        !(cr0_after & CR0_MP))
-        FAIL("cpu_enable_sse: CR0=%#lx CR4=%#lx", cr0_after, cr4_after);
+    if ((cr4 & (CR4_OSFXSR | CR4_OSXMMEXCPT)) != (CR4_OSFXSR | CR4_OSXMMEXCPT) || (cr0 & (CR0_EM | CR0_TS)) ||
+        (cr0 & (CR0_MP | CR0_NE)) != (CR0_MP | CR0_NE))
+        FAIL("cpu_enable_sse: CR0=%#lx CR4=%#lx", cr0, cr4);
     return true;
 }
 

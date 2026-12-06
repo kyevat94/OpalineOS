@@ -7,7 +7,7 @@
  * It opens both devices non-blocking, prints their ioctl identity, checks that an unprivileged
  * process (uid/gid 1000) cannot open event0, then prints every event it reads as
  * "event <N> type=<t> code=<c> value=<v>" until KEY_ESC is released on event0.
- * Exit codes: 0 done, 1 open failed, 2 timeout (30 s without finishing).
+ * Exit codes: 0 done, 1 open failed, 2 timeout (30 s without finishing), 3 poll failed.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -129,8 +129,14 @@ int main(void)
             return 2;
         }
         struct pollfd pfd[2] = {{fd[0], POLLIN, 0}, {fd[1], POLLIN, 0}};
-        if (poll(pfd, 2, (int)left) < 0 && errno != EINTR)
-            break;
+        if (poll(pfd, 2, (int)left) < 0 && errno != EINTR) {
+            int err = errno;
+            if (have_termios)
+                tcsetattr(0, TCSANOW, &saved);
+            printf("inputtest: poll: %s\n", strerror(err));
+            fflush(stdout);
+            return 3;
+        }
         for (int i = 0; i < 2 && !done; i++) {
             if (!(pfd[i].revents & POLLIN))
                 continue;

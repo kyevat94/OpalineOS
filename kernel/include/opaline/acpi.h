@@ -61,6 +61,13 @@ const struct madt_info *acpi_madt(void);
    (at least 36, at most `avail`) and checksum. */
 bool acpi_rsdp_valid(const u8 *rsdp, u32 avail);
 
+/* Maps and checks the table at `phys` with signature `sig`; NULL when it fails. */
+typedef const u8 *(*acpi_table_lookup)(u64 phys, const char *sig);
+
+/* Picks the root table of a valid RSDP: the XSDT (revision >= 2, non-zero address) if `lookup`
+   accepts it, otherwise the RSDT. *entry_size is 8 for the XSDT, 4 for the RSDT. */
+const u8 *acpi_pick_root(const u8 *rsdp, acpi_table_lookup lookup, u32 *entry_size);
+
 /* A table with the common header: at least 36 bytes, its length within `avail`, a zero byte
    sum over that length, and signature `sig` (4 characters; NULL accepts any). */
 bool acpi_table_valid(const u8 *table, u32 avail, const char *sig);

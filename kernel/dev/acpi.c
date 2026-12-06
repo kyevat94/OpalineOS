@@ -208,6 +208,21 @@ static const u8 *load_table(u64 phys, const char *sig) {
     return t;
 }
 
+/* The XSDT when the RSDP (valid) has one and it passes `lookup`, else the RSDT at rsdp+16; NULL when
+   neither does. *entry_size is 8 (XSDT) or 4 (RSDT). */
+const u8 *acpi_pick_root(const u8 *rsdp, acpi_table_lookup lookup, u32 *entry_size) {
+    u64 xsdt_phys = rsdp[15] >= 2 ? rd64(rsdp + 24) : 0;
+    if (xsdt_phys) {
+        const u8 *t = lookup(xsdt_phys, "XSDT");
+        if (t) {
+            *entry_size = 8;
+            return t;
+        }
+    }
+    *entry_size = 4;
+    return lookup(rd32(rsdp + 16), "RSDT");
+}
+
 static const u8 *root;       /* the XSDT (or RSDT), checked */
 static u32 root_entry_size;  /* 8 (XSDT) or 4 (RSDT) */
 
@@ -223,9 +238,7 @@ static bool load_root(u64 rsdp_phys) {
         log_ignored("structure", "RSDP", rsdp_phys);
         return false;
     }
-    bool xsdt = rsdp[15] >= 2 && rd64(rsdp + 24);
-    root = load_table(xsdt ? rd64(rsdp + 24) : rd32(rsdp + 16), xsdt ? "XSDT" : "RSDT");
-    root_entry_size = xsdt ? 8 : 4;
+    root = acpi_pick_root(rsdp, load_table, &root_entry_size);
     return root != NULL;
 }
 
