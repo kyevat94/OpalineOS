@@ -7,12 +7,12 @@
  * The IRQ 1 and IRQ 12 handlers only move the controller's bytes into two rings (the controller
  * marks the mouse's) and wake the PS/2 thread. The thread decodes the keyboard's into Linux key
  * codes, reports them on /dev/input/event0 (evdev) and turns them into UTF-8 text for the terminal
- * (US layout); it assembles the mouse's into packets and reports them on /dev/input/event1. The
- * thread also drains the controller itself every 10 ms, so a lost interrupt, or a machine where an
- * IRQ cannot be routed, still has a keyboard and a mouse. Every wait on the controller is bounded:
- * without an i8042 (port 0x64 reads 0xFF) the boot goes on without a keyboard, without a mouse
- * on the aux port it goes on with the keyboard alone. More layouts come later in E8, USB keyboards
- * and mice in E13.
+ * (through the layout of keymap.c: US, US-International, ABNT2); it assembles the mouse's into packets
+ * and reports them on /dev/input/event1. The thread also drains the controller itself every 10 ms, so a
+ * lost interrupt, or a machine where an IRQ cannot be routed, still has a keyboard and a mouse. Every
+ * wait on the controller is bounded: without an i8042 (port 0x64 reads 0xFF) the boot goes on without a
+ * keyboard, without a mouse on the aux port it goes on with the keyboard alone. USB keyboards and mice
+ * come in E13.
  */
 #include <opaline/arch/apic.h>
 #include <opaline/arch/cpu.h>
@@ -20,6 +20,7 @@
 #include <opaline/arch/ioapic.h>
 #include <opaline/console.h>
 #include <opaline/input.h>
+#include <opaline/keymap.h>
 #include <opaline/sched.h>
 #include <opaline/serial.h>
 #include <opaline/spinlock.h>
@@ -163,24 +164,26 @@ static void controller_interrupt(struct interrupt_frame *f) {
 
 /* ---- the terminal: key codes -> UTF-8 text ------------------------------------------------- */
 
-/* key code -> character, without and with Shift (0 = no character) */
-static const char normal[128] = {
-    0, 0x1B, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 0x08, '\t',
-    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\r', 0, 'a', 's',
-    'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\', 'z', 'x', 'c', 'v',
-    'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' ',
-};
-static const char shifted[128] = {
-    0, 0x1B, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 0x08, '\t',
-    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\r', 0, 'A', 'S',
-    'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0, '|', 'Z', 'X', 'C', 'V',
-    'B', 'N', 'M', '<', '>', '?', 0, '*', 0, ' ',
-};
+/* The text comes from the layout (kernel/dev/keymap.c: US, US-International, ABNT2, dead keys); the
+   keys that are not text (Enter, Tab, Esc, Backspace, the gray keys) and the Ctrl combinations are
+   the same in every layout. */
 
 static u64 down[2];   /* the keys down now (codes 0-127) */
 static bool caps;
 
 static bool is_down(u16 code) { return down[code / 64] & (1ull << (code % 64)); }
+
+/* A key that is not text arrives while a dead key waits: the dead key's own character goes first. */
+static void flush_dead(void) {
+    char text[KEYMAP_TEXT_MAX];
+    u32 n = keymap_flush(text);
+    if (n) tty_input(text, n);
+}
+
+static void send_key(const char *bytes, u32 n) {
+    flush_dead();
+    tty_input(bytes, n);
+}
 
 /* value: 1 pressed, 2 repeated (the key was already down), 0 released */
 static void terminal_key(u16 code, i32 value) {
@@ -189,25 +192,39 @@ static void terminal_key(u16 code, i32 value) {
         if (value == 1) caps = !caps;
         return;
     }
-    switch (code) {   /* the gray keys: the ANSI escape sequences terminals use */
-    case KEY_KPENTER: tty_input("\r", 1); return;
-    case KEY_UP: tty_input("\x1b[A", 3); return;
-    case KEY_DOWN: tty_input("\x1b[B", 3); return;
-    case KEY_RIGHT: tty_input("\x1b[C", 3); return;
-    case KEY_LEFT: tty_input("\x1b[D", 3); return;
-    case KEY_HOME: tty_input("\x1b[1~", 4); return;   /* as the Linux console (TERM=linux) */
-    case KEY_END: tty_input("\x1b[4~", 4); return;
-    case KEY_DELETE: tty_input("\x1b[3~", 4); return;
+    switch (code) {
+    case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT: case KEY_LEFTCTRL: case KEY_RIGHTCTRL: case KEY_LEFTALT:
+    case KEY_RIGHTALT: case KEY_LEFTMETA: case KEY_RIGHTMETA: case KEY_COMPOSE:
+        return;   /* modifiers: they change what the next key gives, and do nothing alone */
+    case KEY_BACKSPACE:   /* with a dead key waiting, it only drops that */
+        if (!keymap_cancel()) tty_input("\b", 1);
+        return;
+    case KEY_ESC: send_key("\x1b", 1); return;
+    case KEY_TAB: send_key("\t", 1); return;
+    case KEY_ENTER: case KEY_KPENTER: send_key("\r", 1); return;
+    case KEY_UP: send_key("\x1b[A", 3); return;   /* the gray keys: the ANSI escape sequences terminals use */
+    case KEY_DOWN: send_key("\x1b[B", 3); return;
+    case KEY_RIGHT: send_key("\x1b[C", 3); return;
+    case KEY_LEFT: send_key("\x1b[D", 3); return;
+    case KEY_HOME: send_key("\x1b[1~", 4); return;   /* as the Linux console (TERM=linux) */
+    case KEY_END: send_key("\x1b[4~", 4); return;
+    case KEY_DELETE: send_key("\x1b[3~", 4); return;
     default: break;
     }
-    bool shift = is_down(KEY_LEFTSHIFT) || is_down(KEY_RIGHTSHIFT);
-    bool ctrl = is_down(KEY_LEFTCTRL) || is_down(KEY_RIGHTCTRL);
-    char c = (shift ? shifted : normal)[code];
-    if (!c) return;
-    if (caps && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c ^= 0x20;
-    if (ctrl && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) c = (char)((c & 0x1F));   /* Ctrl+letter */
-    else if (ctrl && c == '\\') c = 0x1C;   /* Ctrl+\ */
-    tty_input(&c, 1);
+    u32 mods = ((is_down(KEY_LEFTSHIFT) || is_down(KEY_RIGHTSHIFT)) ? KM_SHIFT : 0) | (caps ? KM_CAPS : 0)
+             | (is_down(KEY_RIGHTALT) ? KM_ALTGR : 0);
+    if (is_down(KEY_LEFTCTRL) || is_down(KEY_RIGHTCTRL)) {   /* Ctrl: the ASCII character of the key, as a control code */
+        u32 ch = keymap_char(code, mods);
+        if (!ch || ch >= 0x80) return;
+        char c = (char)ch;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) c = (char)(c & 0x1F);   /* Ctrl+letter */
+        else if (c == '\\') c = 0x1C;   /* Ctrl+backslash */
+        send_key(&c, 1);
+        return;
+    }
+    char text[KEYMAP_TEXT_MAX];
+    u32 n = keymap_text(code, mods, text);
+    if (n) tty_input(text, n);
 }
 
 /* ---- the decoder: set-1 scan codes -> Linux key codes ------------------------------------- */

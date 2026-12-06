@@ -66,7 +66,7 @@ TESTS = [
      ["Hello, OpalineOS!", "Olá, mundo! Ação", "Breakpoint (#BP)", "no-execute on",
       "Memory self-test passed", "TEST_OK E2 memory",
       "Timer: local APIC", "Threads A and B alternating without yielding: ABAB",
-      "Scheduler self-test passed", "TEST_OK E3 scheduler", "TEST_OK E8 interrupts",
+      "Scheduler self-test passed", "TEST_OK E3 scheduler", "TEST_OK E8 interrupts", "TEST_OK E8 layouts",
       "usertest: write() from ring 3 works", "usertest: all checks passed",
       "Olá do espaço de usuário! Hello from user space (3/3)",
       'Process "crashnull"', "crashed: Page fault (#PF)", "address 0x0000000000000000",
@@ -120,7 +120,7 @@ TESTS = [
     ("boot", "vbox", SELFTEST,
      ["Hello, OpalineOS!", "Olá, mundo! Ação", "Memory self-test passed", "TEST_OK E2 memory",
       "Threads A and B alternating without yielding: ABAB", "Scheduler self-test passed",
-      "TEST_OK E3 scheduler", "TEST_OK E8 interrupts", "usertest: all checks passed",
+      "TEST_OK E3 scheduler", "TEST_OK E8 interrupts", "TEST_OK E8 layouts", "usertest: all checks passed",
       "User-space self-test passed",
       "TEST_OK E4 userspace", "Disk sata0:", "EFS3 self-test passed", "fstest: all checks passed", "TEST_OK E5 files",
       "POSIXTEST_OK /apps/posixtest-static", "POSIX self-test passed", "TEST_OK E6 posix", SELFTEST_OK, BOOT_OK,
@@ -925,6 +925,155 @@ def input_test():
         os.remove(path)
 
 
+# ---- keyboard layouts (E8.2) ---------------------------------------------
+
+# What each layout must make of the keys. A key is a QEMU key name, "shift-" or "alt_r-" in front
+# for a modifier; the same list is typed through the QEMU monitor (sendkey) and, as set-1 scan
+# codes, through VirtualBox (keyboardputscancode). The text is what /apps/kbdtest must report for the
+# line (as UTF-8 bytes). The dead keys (a key that waits for the next one) are in the US-International
+# and ABNT2 rows; "ação, über, ñ" is the stage's criterion. US has no way to type those letters, so
+# its rows check that the dead-key keys of the other layouts are plain characters there.
+LAYOUT_CASES = {
+    "abnt2": [
+        ("ação, über, ñ", "a semicolon apostrophe a o comma spc shift-6 u b e r comma spc apostrophe n",
+         "ação, über, ñ"),
+        ("the quote key, the ABNT2 keys and AltGr", "grave_accent shift-grave_accent ro shift-ro alt_r-ro",
+         "'\"/?°"),
+        ("dead keys then space give the accent", "bracket_left spc shift-bracket_left spc apostrophe spc "
+         "shift-apostrophe spc shift-6 spc", "´`~^¨"),
+        ("a dead key then a letter it cannot accent", "bracket_left x", "´x"),
+        ("acute and c make ç, the capital with Shift", "bracket_left c bracket_left shift-c", "çÇ"),
+        ("Backspace erases a whole ç", "a semicolon backspace b", "ab"),
+        ("Backspace drops a waiting dead key", "apostrophe backspace a", "a"),
+    ],
+    "us-intl": [
+        ("ação, über, ñ", "a apostrophe c shift-grave_accent a o comma spc shift-apostrophe u b e r comma spc "
+         "shift-grave_accent n", "ação, über, ñ"),
+        ("AltGr: ç, ñ and the apostrophe", "alt_r-comma alt_r-n alt_r-apostrophe", "çñ'"),
+        ("dead keys then space give the character itself", "apostrophe spc shift-apostrophe spc grave_accent spc "
+         "shift-grave_accent spc shift-6 spc", "'\"`~^"),
+        ("a dead key then a letter it cannot accent, and twice", "apostrophe x apostrophe apostrophe", "'x'"),
+        ("accented capitals", "apostrophe shift-e shift-6 shift-e", "ÉÊ"),
+    ],
+    "us": [
+        ("the dead-key keys are plain characters", "a apostrophe c shift-grave_accent shift-6 shift-apostrophe "
+         "grave_accent", "a'c~^\"`"),
+        ("AltGr gives nothing", "x alt_r-e y", "xy"),
+    ],
+}
+# the order the layouts run in: ABNT2 first, from `keymap=abnt2` on the command line
+LAYOUT_ORDER = ["abnt2", "us-intl", "us"]
+
+
+def kbdtest_line(text):
+    data = text.encode("utf-8")
+    return f"kbdtest: {len(data)} bytes: " + " ".join(f"{b:02x}" for b in data)
+
+
+def last_text_row(screen):
+    """The last console row with anything on it (the line being edited, on a screen that has not
+    scrolled yet)."""
+    w, h, px = screen
+    bg = px[:3]
+    for row in range((h - 2 * CONSOLE_MARGIN) // CELL_H - 1, -1, -1):
+        for dy in range(CELL_H):
+            y = CONSOLE_MARGIN + row * CELL_H + dy
+            line = px[(y * w + CONSOLE_MARGIN) * 3:(y * w + w - CONSOLE_MARGIN) * 3]
+            if any(line[i:i + 3] != bg for i in range(0, len(line), 3)):
+                return row
+    return 0
+
+
+def layouts_test():
+    """Stage E8.2: the keyboard layouts of the text terminal. Boots with `keymap=abnt2`, then
+    (1) edits a line holding ç in the shell (insert, Backspace and Delete in the middle of a line, and
+    arrows over a character of two bytes) and compares the screen with the same line typed plainly;
+    (2) types each case of LAYOUT_CASES into /apps/kbdtest, which prints the bytes it received,
+    switching with /apps/loadkeys between layouts."""
+    path = os.path.join(BUILD, "layouts.img")
+    build.make_image(path, "keymap=abnt2")
+    s = QemuSession(path, log_name="serial-layouts.log")
+    try:
+        if not s.wait_for("opaline:/home$ ", timeout=QEMU_TIMEOUT):
+            return False, s.text(), ["the shell prompt never appeared"]
+        problems = []
+        if "Keyboard layout: abnt2" not in s.text():
+            problems.append("keymap=abnt2 on the command line did not select ABNT2")
+
+        # (1) line editing with a two-byte character; ç is the ABNT2 key where US has `;`
+        mark = len(s.text())
+        s.type("echo a<semicolon>b\n")
+        if not s.wait_for("\r\naçb\r\n", timeout=30, start=mark):
+            return False, s.text(), problems + ["typing ç in the shell: \"açb\" not printed by echo"]
+        s.wait_for("opaline:/home$ ", timeout=10, start=mark)
+        typed = len("opaline:/home$ echo açb")
+        edits = [
+            ("a character inserted in the middle of a line", "echo ab<left><semicolon><end>"),
+            ("Backspace erases a whole ç", "echo a<semicolon><semicolon>b<left>\b<end>"),
+            ("Delete erases a whole ç", "echo a<semicolon><semicolon>b<left><left><delete><end>"),
+            ("Left and Right over a ç", "echo a<semicolon>b<left><left><right><right><end>"),
+        ]
+        for what, keys in edits:
+            s.type(keys)
+            time.sleep(0.8)
+            screen = s.pixels()
+            row = last_text_row(screen)
+            if not same_cells(screen, row, row - 2, typed + 5, cursor=typed):
+                problems.append(f"{what}: the edited line differs on screen from \"echo açb\"")
+            mark = len(s.text())
+            s.type("\n")
+            if not s.wait_for("\r\naçb\r\n", timeout=30, start=mark):
+                problems.append(f"{what}: the edited line did not run \"echo açb\"")
+            s.wait_for("opaline:/home$ ", timeout=10, start=mark)
+
+        # (2) what a program receives, per layout
+        for i, layout in enumerate(LAYOUT_ORDER):
+            mark = len(s.text())
+            s.type("loadkeys\n" if i == 0 else f"loadkeys {layout}\n")
+            want = f"current: {layout}" if i == 0 else f"loadkeys: {layout}"
+            if not s.wait_for(want, timeout=30, start=mark):
+                problems.append(f"loadkeys: {want!r} not printed")
+                break
+            s.wait_for("opaline:/home$ ", timeout=10, start=mark)
+            mark = len(s.text())
+            s.type("kbdtest\n")
+            if not s.wait_for("kbdtest: ready", timeout=30, start=mark):
+                problems.append(f"{layout}: kbdtest did not start")
+                break
+            for what, keys, text in LAYOUT_CASES[layout]:
+                mark = len(s.text())
+                for key in keys.split():
+                    s.key(key)
+                s.key("ret")
+                want = kbdtest_line(text)
+                deadline = time.time() + 10
+                while line_end(s.text(), want, mark) < 0 and time.time() < deadline and s.proc.poll() is None:
+                    time.sleep(0.2)
+                if line_end(s.text(), want, mark) < 0:
+                    got = re.search(r"^kbdtest: \d+ bytes:.*$", s.text()[mark:], re.M)
+                    problems.append(f"{layout}, {what}: {want!r} not printed"
+                                    + (f" (got {got.group(0)!r})" if got else ""))
+            mark = len(s.text())
+            s.type("q\n")
+            s.wait_for("kbdtest: done", timeout=10, start=mark)
+            s.wait_for("opaline:/home$ ", timeout=10, start=mark)
+        mark = len(s.text())
+        s.type("loadkeys nosuch\n")
+        if not s.wait_for("no such layout", timeout=20, start=mark):
+            problems.append("loadkeys with an unknown name did not say \"no such layout\"")
+        if not problems:
+            s.type("exit\n")
+            deadline = time.time() + 20
+            while s.proc.poll() is None and time.time() < deadline:
+                time.sleep(0.2)
+            if s.proc.poll() is None:
+                problems.append("\"exit\" did not power the machine off (QEMU still running)")
+        return not problems, s.text(), problems
+    finally:
+        s.close()
+        os.remove(path)
+
+
 # ---- VirtualBox ---------------------------------------------------------
 
 def vbox(*args, check=True):
@@ -1178,10 +1327,108 @@ def vbox_input_test():
         vbox_restore_setup(saved)
 
 
+# set-1 scan codes of the keys LAYOUT_CASES uses (the keys of a US keyboard, which every layout shares)
+SET1 = {"a": "1e", "b": "30", "c": "2e", "e": "12", "n": "31", "o": "18", "r": "13", "u": "16", "x": "2d",
+        "y": "15", "6": "07", "comma": "33", "spc": "39", "apostrophe": "28", "semicolon": "27",
+        "grave_accent": "29", "bracket_left": "1a", "ro": "73", "backspace": "0e", "ret": "1c"}
+SET1_MODIFIERS = {"shift": ["2a"], "alt_r": ["e0", "38"]}
+
+
+def set1_codes(key):
+    """The scan codes that press and release a key given as "a", "shift-6" or "alt_r-comma"."""
+    *mods, name = key.split("-")
+    code = SET1[name]
+    down = [c for m in mods for c in SET1_MODIFIERS[m]]
+    up = []
+    for m in reversed(mods):
+        c = SET1_MODIFIERS[m]
+        up += c[:-1] + [f"{int(c[-1], 16) | 0x80:02x}"]
+    return down + [code, f"{int(code, 16) | 0x80:02x}"] + up
+
+
+def vbox_layouts_test():
+    """Stage E8.2 in VirtualBox: the same cases as layouts_test for ABNT2 and US-International, the keys
+    sent as set-1 scan codes (`VBoxManage controlvm ... keyboardputscancode`), the shell commands as text
+    (`keyboardputstring`; the layout in force is switched with loadkeys, so they stay US ASCII)."""
+    log = os.path.join(BUILD, "serial-vbox-layouts.log")
+    if vbox_running():
+        sys.exit(f"ERROR: the '{VM_NAME}' VM is already running. Close it and run the test again.")
+
+    def wait_log(needle, start, timeout, whole=False):
+        deadline = time.time() + timeout
+        while True:
+            if whole:
+                found = line_end(read_log(log), needle, start)
+                if found >= 0:
+                    return found
+            else:
+                found = read_log(log).find(needle, start)
+                if found >= 0:
+                    return found + len(needle)
+            if time.time() >= deadline or not vbox_running():
+                return -1
+            time.sleep(0.25)
+
+    def enter(text):
+        vbox("controlvm", VM_NAME, "keyboardputstring", text, check=False)
+        vbox("controlvm", VM_NAME, "keyboardputscancode", "1c", "9c", check=False)   # Enter
+
+    saved = vbox_setup()
+    try:
+        vbox_prepare(log)
+        if os.path.isfile(log):
+            os.remove(log)
+        vbox("startvm", VM_NAME, "--type", "headless")
+        text = wait_for_done(log, vbox_running, VBOX_TIMEOUT)
+        if BOOT_OK not in text:
+            return False, text, ["the boot did not finish"]
+        pos = wait_log("opaline:/home$ ", 0, 30)
+        if pos < 0:
+            return False, read_log(log), ["the shell prompt never appeared"]
+        problems = []
+        for layout in ("abnt2", "us-intl"):
+            enter(f"loadkeys {layout}")
+            pos = wait_log(f"loadkeys: {layout}", pos, 30)
+            if pos < 0:
+                problems.append(f"loadkeys {layout}: not confirmed")
+                break
+            enter("kbdtest")
+            pos = wait_log("kbdtest: ready", pos, 30)
+            if pos < 0:
+                problems.append(f"{layout}: kbdtest did not start")
+                break
+            for what, keys, text in LAYOUT_CASES[layout]:
+                pos = len(read_log(log))
+                codes = [c for key in keys.split() for c in set1_codes(key)] + set1_codes("ret")
+                vbox("controlvm", VM_NAME, "keyboardputscancode", *codes, check=False)
+                want = kbdtest_line(text)
+                if wait_log(want, pos, 15, whole=True) < 0:
+                    got = re.search(r"^kbdtest: \d+ bytes:.*$", read_log(log)[pos:], re.M)
+                    problems.append(f"{layout}, {what}: {want!r} not printed"
+                                    + (f" (got {got.group(0)!r})" if got else ""))
+            enter("q")
+            for want in ("kbdtest: done", "opaline:/home$ "):
+                found = wait_log(want, pos, 15)
+                pos = found if found >= 0 else pos
+        if not problems:
+            enter("exit")
+            deadline = time.time() + 30
+            while vbox_running() and time.time() < deadline:
+                time.sleep(0.5)
+            if vbox_running():
+                problems.append("\"exit\" did not power the VM off")
+        return not problems, read_log(log), problems
+    finally:
+        if vbox_running():
+            vbox("controlvm", VM_NAME, "poweroff", check=False)
+        vbox_restore_setup(saved)
+
+
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
                  ("powercut", "qemu", powercut_test), ("python", "qemu", python_test),
                  ("repl", "qemu", repl_test), ("cpython", "qemu", cpython_test),
-                 ("input", "qemu", input_test), ("input", "vbox", vbox_input_test)]
+                 ("input", "qemu", input_test), ("input", "vbox", vbox_input_test),
+                 ("layouts", "qemu", layouts_test), ("layouts", "vbox", vbox_layouts_test)]
 
 
 # ---- main ---------------------------------------------------------------

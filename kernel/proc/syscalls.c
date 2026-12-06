@@ -21,6 +21,7 @@
 #include <opaline/console.h>
 #include <opaline/cred.h>
 #include <opaline/errno.h>
+#include <opaline/keymap.h>
 #include <opaline/mm.h>
 #include <opaline/net.h>
 #include <opaline/power.h>
@@ -551,6 +552,7 @@ static i64 sys_lseek(u64 fd, i64 offset, u64 whence) {
 static i64 sys_ioctl(u64 fd, u64 request, u64 arg) {
     FILE_REF *f = get_file(fd);
     if (!f) return -EBADF;
+    request = (u32)request;   /* an unsigned int in Linux; musl passes the read-direction ones sign-extended */
     if (request == 0x5421) {   /* FIONBIO: works on any file, like fcntl(F_SETFL, O_NONBLOCK) */
         if (!user_ok(arg, 4, false)) return -EFAULT;
         f->flags = *(const int *)arg ? f->flags | O_NONBLOCK : f->flags & ~(u32)O_NONBLOCK;
@@ -563,6 +565,9 @@ static i64 sys_ioctl(u64 fd, u64 request, u64 arg) {
     if ((request == 0x541B || request == 0x5411) && !user_ok(arg, 4, true)) return -EFAULT;  /* FIONREAD, TIOCOUTQ */
     if ((request == 0x540F || request == 0x5429) && !user_ok(arg, 4, true)) return -EFAULT;   /* TIOCGPGRP, TIOCGSID */
     if (request == 0x5410 && !user_ok(arg, 4, false)) return -EFAULT;                        /* TIOCSPGRP */
+    if (request == TIOC_KEYMAP_SET && !user_ok(arg, KEYMAP_NAME_MAX, false)) return -EFAULT;
+    if (request == TIOC_KEYMAP_GET && !user_ok(arg, KEYMAP_NAME_MAX, true)) return -EFAULT;
+    if (request == TIOC_KEYMAP_LIST && !user_ok(arg, KEYMAP_LIST_MAX, true)) return -EFAULT;
     return f->vn->ops->ioctl(f->vn, request, arg);
 }
 

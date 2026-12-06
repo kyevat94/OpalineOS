@@ -33,6 +33,7 @@
 #include <opaline/block.h>
 #include <opaline/console.h>
 #include <opaline/fb.h>
+#include <opaline/keymap.h>
 #include <opaline/mm.h>
 #include <opaline/pci.h>
 #include <opaline/power.h>
@@ -281,6 +282,12 @@ void kmain(struct boot_info *bi) {
     tty_init();
     /* only on request: it types a 1000-character line on the screen */
     if (has_word(bi->cmdline, "test=tty")) tty_selftest();   /* prints FAILED if typing in a long line is too slow */
+    keymap_init(bi->cmdline);
+    if (selftest) {
+        if (!keymap_selftest()) panic("keyboard layout self-test failed");
+        static const char keymap_marker[] = "TEST_OK E8 layouts\n";
+        serial_write(keymap_marker, sizeof keymap_marker - 1);
+    }
     keyboard_init();
 
     /* user mode */

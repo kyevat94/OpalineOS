@@ -1,0 +1,65 @@
+# Portuguese (Brazil, ABNT2): a keyboard layout for OpalineOS (format: README.md).
+
+name abnt2
+title Portuguese (Brazil, ABNT2)
+
+# dead keys: the name, and what it gives followed by space or by a letter it cannot accent
+dead acute ´
+dead grave `
+dead circumflex ^
+dead tilde ~
+dead diaeresis ¨
+
+# key CODE PLAIN SHIFT ALTGR ALTGR+SHIFT [caps]
+key 2   1               !               ¹                                   # AE01
+key 3   2               @               ²                                   # AE02
+key 4   3               U+0023          ³                                   # AE03
+key 5   4               $               £                                   # AE04
+key 6   5               %               ¢                                   # AE05
+key 7   6               dead:diaeresis  ¬                                   # AE06
+key 8   7               &                                                   # AE07
+key 9   8               *                                                   # AE08
+key 10  9               (                                                   # AE09
+key 11  0               )                                                   # AE10
+key 12  -               _                                                   # AE11
+key 13  =               +               §                                   # AE12
+key 16  q               Q               / caps                              # AD01
+key 17  w               W               ? caps                              # AD02
+key 18  e               E               € caps                              # AD03
+key 19  r               R caps                                              # AD04
+key 20  t               T caps                                              # AD05
+key 21  y               Y caps                                              # AD06
+key 22  u               U caps                                              # AD07
+key 23  i               I caps                                              # AD08
+key 24  o               O caps                                              # AD09
+key 25  p               P caps                                              # AD10
+key 26  dead:acute      dead:grave                                          # AD11
+key 27  [               {               ª                                   # AD12
+key 30  a               A caps                                              # AC01
+key 31  s               S caps                                              # AC02
+key 32  d               D caps                                              # AC03
+key 33  f               F caps                                              # AC04
+key 34  g               G caps                                              # AC05
+key 35  h               H caps                                              # AC06
+key 36  j               J caps                                              # AC07
+key 37  k               K caps                                              # AC08
+key 38  l               L caps                                              # AC09
+key 39  ç               Ç caps                                              # AC10
+key 40  dead:tilde      dead:circumflex                                     # AC11
+key 41  '               "                                                   # TLDE
+key 43  ]               }               º                                   # BKSL
+key 44  z               Z caps                                              # AB01
+key 45  x               X caps                                              # AB02
+key 46  c               C caps                                              # AB03
+key 47  v               V caps                                              # AB04
+key 48  b               B caps                                              # AB05
+key 49  n               N caps                                              # AB06
+key 50  m               M caps                                              # AB07
+key 51  ,               <                                                   # AB08
+key 52  .               >                                                   # AB09
+key 53  ;               :                                                   # AB10
+key 55  *               *                                                   # KPMU
+key 57  space           space                                               # SPCE
+key 86  \               |                                                   # LSGT
+key 89  /               ?               °                                   # AB11
+key 121 .               .                                                   # KPCM

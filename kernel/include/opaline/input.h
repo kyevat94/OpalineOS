@@ -21,9 +21,14 @@
 #define SYN_DROPPED 3
 
 /* key codes (the ones the drivers name; KEY_ESC 1 to KEY_F12 88 follow the set-1 scan codes) */
+#define KEY_ESC        1
+#define KEY_BACKSPACE  14
+#define KEY_TAB        15
+#define KEY_ENTER      28
 #define KEY_LEFTCTRL   29
 #define KEY_LEFTSHIFT  42
 #define KEY_RIGHTSHIFT 54
+#define KEY_LEFTALT    56
 #define KEY_CAPSLOCK   58
 #define KEY_RO         89
 #define KEY_KPENTER    96

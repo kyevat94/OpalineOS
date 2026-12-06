@@ -20,6 +20,7 @@
  */
 #include <opaline/console.h>
 #include <opaline/errno.h>
+#include <opaline/keymap.h>
 #include <opaline/mm.h>
 #include <opaline/proc.h>
 #include <opaline/sched.h>
@@ -76,6 +77,8 @@ static struct {
     char draft[LINE_MAX];         /* the new line, kept while browsing the history */
     u32 draft_len;
     int esc;                      /* escape sequence state: 0 none, 1 after ESC, 2 after ESC [ */
+    u8 u8buf[4];                  /* a UTF-8 character being received, inserted once it is whole */
+    u32 u8len, u8need;            /* its bytes so far and in all (0: none being received) */
     u32 esc_param;
     u64 sid, fg;                  /* the session that owns the terminal and its foreground group */
     struct ktermios tio;          /* canonical (line editing) or raw input, echo, signal keys */
@@ -138,9 +141,9 @@ static void emit_repeat(char c, u32 n) {
 
 /* Echoes byte i of the line and records how many cells the cursor moved. */
 static void echo_byte(u32 i) {
-    if (!console_has_screen()) {   /* serial only: no columns to measure */
+    if (!console_has_screen()) {   /* serial only: no columns to measure; a character is one, its first byte */
         emit(&tty.line[i], 1);
-        tty.cells[i] = 1;
+        tty.cells[i] = ((u8)tty.line[i] & 0xC0) == 0x80 ? 0 : 1;
         return;
     }
     u32 cols, rows, c0, r0, c1, r1;
@@ -189,17 +192,40 @@ static u32 char_end(u32 p) {     /* end of the UTF-8 character that starts at p 
 
 /* ---- editing ------------------------------------------------------------------------------ */
 
-static void insert_byte(char c) {
-    if (tty.len >= LINE_MAX - 1) return;
+/* Inserts one character (one byte, or all the bytes of a UTF-8 character: the screen must never see
+   half of one, with the rest of the line redrawn after it) at the cursor and echoes it. */
+static void insert_bytes(const char *s, u32 n) {
+    if (tty.len + n > LINE_MAX - 1) return;
     u32 old_tail = cells_between(tty.pos, tty.len);
-    memmove(tty.line + tty.pos + 1, tty.line + tty.pos, tty.len - tty.pos);
-    memmove(tty.cells + tty.pos + 1, tty.cells + tty.pos, tty.len - tty.pos);
-    tty.line[tty.pos] = c;
-    tty.len++;
-    echo_byte(tty.pos);
-    u32 own = tty.cells[tty.pos];
-    tty.pos++;
+    memmove(tty.line + tty.pos + n, tty.line + tty.pos, tty.len - tty.pos);
+    memmove(tty.cells + tty.pos + n, tty.cells + tty.pos, tty.len - tty.pos);
+    memcpy(tty.line + tty.pos, s, n);
+    tty.len += n;
+    u32 own = 0;
+    for (u32 i = 0; i < n; i++) {
+        echo_byte(tty.pos + i);
+        own += tty.cells[tty.pos + i];
+    }
+    tty.pos += n;
     if (tty.pos < tty.len || old_tail) redraw_from(tty.pos, old_tail > own ? old_tail - own : 0);
+}
+
+static void insert_byte(char c) { insert_bytes(&c, 1); }
+
+/* A byte of 0x80 or more from the keyboard: the character is inserted when its last byte arrives.
+   Bytes that do not make a character (a stray continuation byte, a sequence cut short) are dropped. */
+static void insert_utf8_byte(u8 b) {
+    if ((b & 0xC0) != 0x80) {   /* a lead byte: starts a character */
+        tty.u8buf[0] = b;
+        tty.u8len = 1;
+        tty.u8need = b >= 0xF8 ? 0 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+        return;
+    }
+    if (!tty.u8need) return;
+    tty.u8buf[tty.u8len++] = b;
+    if (tty.u8len < tty.u8need) return;
+    tty.u8need = 0;
+    insert_bytes((const char *)tty.u8buf, tty.u8len);
 }
 
 static void remove_range(u32 from, u32 to) {
@@ -371,6 +397,7 @@ static bool input_byte(char c) {
         return true;
     }
     if (!(tty.tio.lflag & ECHO)) return input_quiet(c);
+    if ((u8)c < 0x80) tty.u8need = 0;   /* ASCII ends a character that was cut short */
     if (tty.esc == 1) {
         tty.esc = c == '[' ? 2 : 0;
         tty.esc_param = 0;
@@ -413,7 +440,8 @@ static bool input_byte(char c) {
         }
         return true;
     default:
-        if ((u8)c >= 0x20 || c == '\t') insert_byte(c);
+        if ((u8)c >= 0x80) insert_utf8_byte((u8)c);
+        else if ((u8)c >= 0x20 || c == '\t') insert_byte(c);
         return false;
     }
 }
@@ -636,6 +664,24 @@ static int tty_ioctl(struct vnode *v, u64 request, u64 arg) {
         return 0;
     case 0x5414:   /* TIOCSWINSZ: the console's size is fixed */
         return 0;
+    case TIOC_KEYMAP_SET: {   /* the keyboard layout by name (loadkeys); copied before any lock, as TCSETS does */
+        char name[KEYMAP_NAME_MAX];
+        memcpy(name, (const void *)arg, sizeof name);
+        name[sizeof name - 1] = 0;
+        return keymap_select(name) ? 0 : -EINVAL;
+    }
+    case TIOC_KEYMAP_GET: {
+        char name[KEYMAP_NAME_MAX] = {0};
+        memcpy(name, keymap_current(), MIN(strlen(keymap_current()), sizeof name - 1));
+        memcpy((void *)arg, name, sizeof name);
+        return 0;
+    }
+    case TIOC_KEYMAP_LIST: {
+        char names[KEYMAP_LIST_MAX] = {0};
+        keymap_list(names, sizeof names - 1);
+        memcpy((void *)arg, names, sizeof names);
+        return 0;
+    }
     default: break;
     }
     if (request != TIOCGWINSZ) return -ENOTTY;

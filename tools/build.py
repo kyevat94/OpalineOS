@@ -6,6 +6,7 @@
     python tools/build.py --clean   # delete build/ first
 
 Outputs (in build/):
+    gen/keymaps.c   the keyboard layouts of assets/keymaps as the kernel's tables (tools/gen_keymaps.py)
     BOOTX64.EFI     the UEFI bootloader
     user/*.elf      user programs (the minimal user/lib library)
     sysroot/        musl, the C library (tools/ports/musl.py; downloaded once), plus zlib, SQLite
@@ -47,6 +48,7 @@ VMDK = os.path.join(BUILD, "opaline.vmdk")
 BOOTLOADER = os.path.join(BUILD, "BOOTX64.EFI")
 KERNEL = os.path.join(BUILD, "KERNEL.ELF")
 FONT = os.path.join(ROOT, "assets", "fonts", "console.fnt")
+KEYMAPS_C = os.path.join(BUILD, "gen", "keymaps.c")   # the keyboard layouts as C tables (tools/gen_keymaps.py)
 USER_BUILD = os.path.join(BUILD, "user")
 ROOT_TREE = os.path.join(BUILD, "root")
 ROOTFS_SRC = os.path.join(ROOT, "rootfs")
@@ -61,6 +63,8 @@ SYSROOT = os.path.join(BUILD, "sysroot")
 LDSO = "/lib/ld-musl-x86_64.so.1"
 
 sys.path.insert(0, os.path.join(TOOLS, "ports"))
+sys.path.insert(0, TOOLS)
+import gen_keymaps  # noqa: E402  (tools/gen_keymaps.py)
 import musl  # noqa: E402  (tools/ports/musl.py)
 import cpython  # noqa: E402  (tools/ports/cpython.py)
 
@@ -335,6 +339,10 @@ def build_kernel():
     ld = tool("ld.lld", LLVM_DIRS)
     nasm = tool("nasm", NASM_DIRS)
     kdir = os.path.join(ROOT, "kernel")
+    try:
+        gen_keymaps.generate(KEYMAPS_C)   # rewritten only when assets/keymaps changed what it says
+    except gen_keymaps.KeymapError as e:
+        sys.exit(f"ERROR: {e}")
     objs, stale = [], False
     for src in sources(kdir, ".asm"):
         obj = obj_path(src, "kernel")
@@ -343,7 +351,7 @@ def build_kernel():
             run([nasm, "-f", "elf64", "-o", obj, src])
             stale = True
         objs.append(obj)
-    for src in sources(kdir, ".c"):
+    for src in sources(kdir, ".c") + [KEYMAPS_C]:
         obj = obj_path(src, "kernel")
         os.makedirs(os.path.dirname(obj), exist_ok=True)
         if not up_to_date(obj, depfile_inputs(obj + ".d")):
