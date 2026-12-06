@@ -53,7 +53,7 @@ enum {
     SYS_exit_group = 231, SYS_tgkill = 234, SYS_openat = 257, SYS_mkdirat = 258, SYS_newfstatat = 262,
     SYS_unlinkat = 263, SYS_renameat = 264, SYS_readlinkat = 267, SYS_fchmodat = 268, SYS_faccessat = 269,
     SYS_set_robust_list = 273, SYS_dup3 = 292, SYS_pipe2 = 293, SYS_prlimit64 = 302, SYS_renameat2 = 316,
-    SYS_getrandom = 318, SYS_faccessat2 = 439, SYS_creat = 85, SYS_lchown = 94, SYS_setreuid = 113,
+    SYS_getrandom = 318, SYS_memfd_create = 319, SYS_faccessat2 = 439, SYS_creat = 85, SYS_lchown = 94, SYS_setreuid = 113,
     SYS_setregid = 114, SYS_setgroups = 116, SYS_setresuid = 117, SYS_getresuid = 118, SYS_setresgid = 119,
     SYS_getresgid = 120, SYS_setfsuid = 122, SYS_setfsgid = 123, SYS_settimeofday = 164, SYS_clock_settime = 227,
     SYS_fchownat = 260, SYS_utimensat = 280, SYS_sysinfo = 99, SYS_poll = 7, SYS_ppoll = 271,
@@ -565,6 +565,7 @@ static i64 sys_ioctl(u64 fd, u64 request, u64 arg) {
     if ((request == 0x541B || request == 0x5411) && !user_ok(arg, 4, true)) return -EFAULT;  /* FIONREAD, TIOCOUTQ */
     if ((request == 0x540F || request == 0x5429) && !user_ok(arg, 4, true)) return -EFAULT;   /* TIOCGPGRP, TIOCGSID */
     if (request == 0x5410 && !user_ok(arg, 4, false)) return -EFAULT;                        /* TIOCSPGRP */
+    if (request == 0x4B3B && !user_ok(arg, 4, true)) return -EFAULT;                         /* KDGETMODE */
     if (request == TIOC_KEYMAP_SET && !user_ok(arg, KEYMAP_NAME_MAX, false)) return -EFAULT;
     if (request == TIOC_KEYMAP_GET && !user_ok(arg, KEYMAP_NAME_MAX, true)) return -EFAULT;
     if (request == TIOC_KEYMAP_LIST && !user_ok(arg, KEYMAP_LIST_MAX, true)) return -EFAULT;
@@ -1751,7 +1752,7 @@ static i64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, i64 fd, u64 off) {
     if (!(flags & MAP_ANONYMOUS)) {
         f = get_file((u64)fd);
         if (!f) return -EBADF;
-        if (f->vn->type != VN_FILE) return -ENODEV;
+        if (f->vn->type != VN_FILE && !(f->vn->type == VN_CHARDEV && f->vn->ops->mmap)) return -ENODEV;
         if ((f->flags & O_ACCMODE) == O_WRONLY) return -EACCES;
         bool shared = (flags & MAP_SHARED_VALIDATE) != MAP_PRIVATE;
         if (shared && (prot & PROT_WRITE) && (f->flags & O_ACCMODE) != O_RDWR) return -EACCES;
@@ -1759,6 +1760,23 @@ static i64 sys_mmap(u64 addr, u64 len, u64 prot, u64 flags, i64 fd, u64 off) {
         may_write = (f->flags & O_ACCMODE) == O_RDWR;
     }
     return mm_map(self()->mm, addr, len, (u32)prot, (u32)flags, file, off, may_write);
+}
+
+#define MFD_CLOEXEC       1
+#define MFD_ALLOW_SEALING 2   /* accepted; seals are not implemented */
+
+/* memfd_create(name, flags): a file in memory (kernel/fs/memfd.c). The name only shows in /proc on Linux. */
+static i64 sys_memfd_create(u64 name_addr, u64 flags) {
+    if (flags & ~(u64)(MFD_CLOEXEC | MFD_ALLOW_SEALING)) return -EINVAL;
+    char name[250];   /* NAME_MAX - 5 (the "memfd:" prefix) + the zero: Linux's limit */
+    int r = copy_string(name_addr, name, sizeof name);
+    if (r < 0) return r == -ENAMETOOLONG ? -EINVAL : r;
+    struct file *f;
+    r = memfd_create_file(&f);
+    if (r < 0) return r;
+    r = install(f, 0, flags & MFD_CLOEXEC);
+    if (r < 0) file_put(f);
+    return r;
 }
 
 /* ---- time --------------------------------------------------------------------------------- */
@@ -2280,6 +2298,7 @@ int syscall_dispatch(struct interrupt_frame *f) {
     case SYS_select:        r = sys_select(a, b, c, d, e); break;
     case SYS_pselect6:      r = sys_pselect6(a, b, c, d, e, g); break;
     case SYS_getrandom:     r = sys_getrandom(a, b); break;
+    case SYS_memfd_create:  r = sys_memfd_create(a, b); break;
     case SYS_reboot:        r = sys_reboot(a, b, c); break;
     /* signals */
     case SYS_rt_sigaction:  r = sys_rt_sigaction(a, b, c, d); break;

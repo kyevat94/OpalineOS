@@ -55,6 +55,7 @@ enum {
     VMM_GLOBAL = 1 << 3,
     VMM_WC     = 1 << 4,   /* write-combining (framebuffers) */
     VMM_UC     = 1 << 5,   /* uncached (device registers) */
+    VMM_DEVICE = 1 << 6,   /* not RAM: the page has no reference count (a user mapping of the framebuffer) */
 };
 
 #define VMM_NOT_MAPPED (~0ULL)
@@ -78,7 +79,8 @@ u64 vmm_kernel_page_table(void);
 u64 vmm_create_address_space(void);                        /* 0 if out of memory */
 bool vmm_map_in(u64 page_table, u64 virt, u64 phys, u32 flags);
 u64 vmm_translate_in(u64 page_table, u64 virt, u64 *pte);  /* pte: raw entry, may be NULL */
-u64 vmm_unmap_in(u64 page_table, u64 virt);                /* the page's physical address, or VMM_NOT_MAPPED */
+u64 vmm_unmap_in(u64 page_table, u64 virt);                /* the page's physical address, or VMM_NOT_MAPPED (also for a
+                                                              VMM_DEVICE page: nothing to put back) */
 /* First present page in [virt, end) (page aligned), else end; absent tables are skipped whole. */
 u64 vmm_next_mapped_in(u64 page_table, u64 virt, u64 end);
 /* Frees every user page and page table of the address space, then the PML4. */

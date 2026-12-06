@@ -37,6 +37,12 @@ void console_unlock(u64 flags);
    all at once; console_dry_end() puts the cursor back where console_dry_begin() found it. */
 void console_dry_begin(void);
 void console_dry_end(void);
+/* A program takes the screen (on) or gives it back: the console draws into a copy meanwhile and redraws
+   when it comes back (E8.3). owner: the process that took it; console_graphics_owner_gone(pid) is its end.
+   0, or -ENOMEM (no memory for the copy). */
+int console_set_graphics(bool on, u64 owner);
+bool console_graphics(void);
+void console_graphics_owner_gone(u64 pid);
 /* Starts the thread that blinks the cursor (needs the scheduler). */
 void console_start_cursor_blink(void);
 

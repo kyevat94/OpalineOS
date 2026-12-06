@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 The OpalineOS authors */
-/* /dev: console and tty (the terminal), null and zero, shm (shared memory, see devfs_mount_shm) and input
-   (the evdev devices, kernel/dev/evdev.c). */
+/* /dev: console and tty (the terminal), null and zero, shm (shared memory, see devfs_mount_shm), input
+   (the evdev devices, kernel/dev/evdev.c) and fb0 (the screen, kernel/dev/fbdev.c). */
 #include <opaline/errno.h>
 #include <opaline/input.h>
 #include <opaline/string.h>
@@ -42,7 +42,8 @@ static struct vnode zero_vnode = {.type = VN_CHARDEV, .refs = 1, .ino = 4, .ops 
 static struct {
     const char *name;
     struct vnode *(*get)(void);
-} entries[6];
+} entries[7];
+static unsigned entry_count;
 
 static struct vnode *get_null(void) { return &null_vnode; }
 static struct vnode *get_zero(void) { return &zero_vnode; }
@@ -102,7 +103,7 @@ static struct vnode input_vnode = {.type = VN_DIR, .refs = 1, .ino = 6, .ops = &
 static struct vnode *get_input(void) { return &input_vnode; }
 
 static int devfs_lookup(struct vnode *dir, const char *name, u32 len, struct vnode **out) {
-    for (unsigned i = 0; i < ARRAY_SIZE(entries); i++)
+    for (unsigned i = 0; i < entry_count; i++)
         if (strlen(entries[i].name) == len && !memcmp(entries[i].name, name, len)) {
             *out = entries[i].get();
             vnode_ref(*out);
@@ -118,7 +119,7 @@ static int devfs_lookup(struct vnode *dir, const char *name, u32 len, struct vno
 
 static int devfs_readdir(struct vnode *dir, u64 *cookie, struct dir_entry *out) {
     (void)dir;
-    if (*cookie >= ARRAY_SIZE(entries)) return 0;
+    if (*cookie >= entry_count) return 0;
     struct vnode *v = entries[*cookie].get();
     out->ino = v->ino;
     out->type = (u8)v->type;
@@ -144,6 +145,12 @@ struct vnode *devfs_init(void) {
     entries[4].get = get_shm;
     entries[5].name = "input";
     entries[5].get = get_input;
+    entry_count = 6;
+    if (fbdev_node()) {   /* only where there is a screen */
+        entries[6].name = "fb0";
+        entries[6].get = fbdev_node;
+        entry_count = 7;
+    }
     return &devfs_root;
 }
 

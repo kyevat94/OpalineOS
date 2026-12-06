@@ -664,6 +664,13 @@ static int tty_ioctl(struct vnode *v, u64 request, u64 arg) {
         return 0;
     case 0x5414:   /* TIOCSWINSZ: the console's size is fixed */
         return 0;
+    case 0x4B3A:   /* KDSETMODE: KD_TEXT (0) or KD_GRAPHICS (1): a program takes the screen, or gives it back */
+        if (p->cred.euid != 0 && !(p->ctty && p->sid == tty.sid)) return -EPERM;   /* as Linux: root, or the owner's terminal */
+        if (arg > 1) return -EINVAL;
+        return console_set_graphics(arg == 1, p->pid);
+    case 0x4B3B:   /* KDGETMODE (the caller checked the pointer) */
+        *(i32 *)arg = console_graphics() ? 1 : 0;
+        return 0;
     case TIOC_KEYMAP_SET: {   /* the keyboard layout by name (loadkeys); copied before any lock, as TCSETS does */
         char name[KEYMAP_NAME_MAX];
         memcpy(name, (const void *)arg, sizeof name);

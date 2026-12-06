@@ -3529,6 +3529,201 @@ static struct timespec realtime_in_ms(long ms) {
     return t;
 }
 
+/* ---- E8.3: memfd_create and /dev/fb0 ---- */
+
+struct pt_fb_var {   /* Linux's struct fb_var_screeninfo (musl has no kernel headers) */
+    uint32_t xres, yres, xres_virtual, yres_virtual, xoffset, yoffset, bits_per_pixel, grayscale;
+    uint32_t color[12], rest[24];
+};
+
+struct pt_fb_fix {   /* struct fb_fix_screeninfo, x86-64 */
+    char id[16];
+    uint64_t smem_start;
+    uint32_t smem_len, type, type_aux, visual;
+    uint16_t xpanstep, ypanstep, ywrapstep;
+    uint32_t line_length;
+    uint64_t mmio_start;
+    uint32_t mmio_len, accel;
+    uint16_t capabilities, reserved[2];
+};
+
+static void test_memfd(void) {
+    struct stat st;
+    char b[64];
+    int fd = memfd_create("ptest", MFD_CLOEXEC);
+    CHECK(fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC),
+          "memfd_create: a regular file of size 0, close-on-exec with MFD_CLOEXEC");
+    int plain = memfd_create("plain", 0);
+    CHECK(plain >= 0 && !(fcntl(plain, F_GETFD) & FD_CLOEXEC), "memfd_create without MFD_CLOEXEC: the descriptor stays open on exec");
+    if (plain >= 0) close(plain);
+    char longname[260];
+    memset(longname, 'n', sizeof longname - 1);
+    longname[sizeof longname - 1] = 0;
+    CHECK(memfd_create("x", 0x80) == -1 && errno == EINVAL, "memfd_create with an unknown flag: EINVAL");
+    CHECK(memfd_create(longname, 0) == -1 && errno == EINVAL, "memfd_create with a name over 249 bytes: EINVAL");
+    CHECK(memfd_create((const char *)8, 0) == -1 && errno == EFAULT, "memfd_create with a bad name pointer: EFAULT");
+
+    CHECK(write(fd, "hello", 5) == 5 && fstat(fd, &st) == 0 && st.st_size == 5 && pread(fd, b, 16, 0) == 5 &&
+              !memcmp(b, "hello", 5) && lseek(fd, 0, SEEK_SET) == 0 && read(fd, b, 2) == 2 && !memcmp(b, "he", 2),
+          "memfd: write grows the file, pread and read give the bytes back");
+    CHECK(ftruncate(fd, 8192) == 0 && fstat(fd, &st) == 0 && st.st_size == 8192 && pread(fd, b, 8, 4096) == 8 &&
+              !memcmp(b, "\0\0\0\0\0\0\0\0", 8) && pread(fd, b, 4, 2) == 4 && !memcmp(b, "llo\0", 4),
+          "memfd: ftruncate grows it with zeros; pread past the data reads zeros");
+    CHECK(ftruncate(fd, 3) == 0 && ftruncate(fd, 8192) == 0 && pread(fd, b, 5, 0) == 5 && !memcmp(b, "hel\0\0", 5),
+          "memfd: what a shrink cut off is gone when it grows again");
+    CHECK(pread(fd, b, 8, 8192) == 0, "memfd: pread at the end gives 0");
+
+    /* sharing: a mapping, write()/pwrite() through the descriptor, a forked child, a descriptor sent over a socket */
+    int fd2 = memfd_create("map", 0);
+    volatile char *m = fd2 >= 0 && ftruncate(fd2, 8192) == 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd2, 0)
+                                                           : MAP_FAILED;
+    int ok = m != MAP_FAILED;
+    if (ok) {
+        m[0] = 'A';
+        m[4096 + 7] = 'B';
+        ok = pread(fd2, b, 1, 0) == 1 && b[0] == 'A' && pread(fd2, b, 1, 4096 + 7) == 1 && b[0] == 'B';
+    }
+    CHECK(ok, "memfd: what a MAP_SHARED mapping writes is what read() gives");
+    ok = m != MAP_FAILED && pwrite(fd2, "Z", 1, 1) == 1 && m[1] == 'Z';
+    CHECK(ok, "memfd: what write() puts in is in the mapping");
+    ok = m != MAP_FAILED;
+    if (ok) {
+        pid_t pid = fork();
+        if (pid == 0) {   /* through the inherited mapping and through one of its own */
+            volatile char *c = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd2, 0);
+            if (c == MAP_FAILED || c == m) _exit(1);
+            c[100] = 42;
+            m[101] = 43;
+            _exit(0);
+        }
+        ok = exited_0(pid) && m[100] == 42 && m[101] == 43;
+    }
+    CHECK(ok, "memfd: a forked child's writes (inherited mapping, and one it makes of the same descriptor) reach the parent");
+
+    int sv[2], got[4], mflags = 0;
+    ok = m != MAP_FAILED && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0;
+    if (ok) {
+        pid_t pid = fork();
+        if (pid == 0) {   /* receives the descriptor: another process that never saw fd2 */
+            close(sv[0]);
+            if (recv_fds(sv[1], got, 4, 0, &mflags) != 1) _exit(1);
+            volatile char *c = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, got[0], 0);
+            if (c == MAP_FAILED || c[100] != 42) _exit(2);   /* what the parent's other child wrote */
+            c[200] = 44;
+            _exit(0);
+        }
+        close(sv[1]);
+        ok = send_fds(sv[0], &fd2, 1, "x") == 1;
+        ok = exited_0(pid) && ok && m[200] == 44;
+        close(sv[0]);
+    }
+    CHECK(ok, "memfd sent with SCM_RIGHTS: the receiver maps the same memory (it sees the data, its write reaches the sender)");
+    if (fd2 >= 0) close(fd2);
+    CHECK(m != MAP_FAILED && m[200] == 44 && (m[300] = 5, m[300] == 5), "memfd: the mapping stays after the last close");
+    if (m != MAP_FAILED) munmap((void *)m, 8192);
+
+    /* a shrink under a mapping: the page is zeroed, not left with the old data */
+    int fd3 = memfd_create("shrink", 0);
+    volatile char *s3 = fd3 >= 0 && ftruncate(fd3, 8192) == 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd3, 0)
+                                                              : MAP_FAILED;
+    ok = s3 != MAP_FAILED;
+    if (ok) {
+        s3[4096 + 5] = 9;
+        s3[10] = 8;
+        ok = ftruncate(fd3, 4096) == 0 && s3[4096 + 5] == 0 && s3[10] == 8 && ftruncate(fd3, 8192) == 0 && s3[4096 + 5] == 0;
+    }
+    CHECK(ok, "memfd: a shrink zeroes the pages a mapping still has past the new end");
+    if (s3 != MAP_FAILED) munmap((void *)s3, 8192);
+    if (fd3 >= 0) close(fd3);
+
+    /* a private mapping: copy on write */
+    int fd4 = memfd_create("private", 0);
+    ok = fd4 >= 0 && write(fd4, "xx", 2) == 2;
+    volatile char *p4 = ok ? mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd4, 0) : MAP_FAILED;
+    ok = p4 != MAP_FAILED && p4[0] == 'x';
+    if (ok) {
+        p4[0] = 'y';
+        ok = p4[0] == 'y' && pread(fd4, b, 2, 0) == 2 && !memcmp(b, "xx", 2);
+    }
+    CHECK(ok, "memfd: a MAP_PRIVATE mapping reads the data and a write to it stays private");
+    if (p4 != MAP_FAILED) munmap((void *)p4, 4096);
+    if (fd4 >= 0) close(fd4);
+
+    /* the size bounds the page array (E7.16's open point, for memfd): a mapping far longer than the file, touched
+       at its end, must not make the kernel ask for an index that long (a 1 TiB mapping: 2 GiB) */
+    int fd5 = memfd_create("bound", 0);
+    ok = fd5 >= 0 && ftruncate(fd5, 4096) == 0;
+    if (ok) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            volatile char *w = mmap(NULL, 1ULL << 40, PROT_READ | PROT_WRITE, MAP_SHARED, fd5, 0);
+            if (w == MAP_FAILED) _exit(1);
+            volatile char *end = w + (1ULL << 40) - 4096;
+            if (end[0] != 0) _exit(2);
+            end[0] = 7;
+            _exit(end[0] == 7 ? 0 : 3);
+        }
+        ok = exited_0(pid) && fstat(fd5, &st) == 0 && st.st_size == 4096 && pread(fd5, b, 1, 0) == 1 && b[0] == 0;
+    }
+    CHECK(ok, "memfd: touching the end of a 1 TiB mapping of a 4 KiB file works, and the file keeps its size");
+    CHECK(fd5 >= 0 && ftruncate(fd5, 1LL << 40) == -1 && errno == EFBIG && fstat(fd5, &st) == 0 && st.st_size == 4096,
+          "memfd: ftruncate past 1 GiB: EFBIG, the size stays");
+    CHECK(fd5 >= 0 && pwrite(fd5, "x", 1, 1LL << 30) == -1 && errno == EFBIG, "memfd: a write past 1 GiB: EFBIG");
+    if (fd5 >= 0) close(fd5);
+    int fd6 = memfd_create("big", 0);
+    ok = fd6 >= 0 && ftruncate(fd6, 1LL << 30) == 0;
+    if (ok) {
+        volatile char *w = mmap(NULL, 1ULL << 30, PROT_READ | PROT_WRITE, MAP_SHARED, fd6, 0);
+        ok = w != MAP_FAILED;
+        if (ok) {
+            w[(1ULL << 30) - 1] = 77;
+            ok = w[(1ULL << 30) - 1] == 77 && pread(fd6, b, 1, (1LL << 30) - 1) == 1 && b[0] == 77;
+            munmap((void *)w, 1ULL << 30);
+        }
+    }
+    CHECK(ok, "memfd: the largest size (1 GiB) maps, and its last byte is written and read");
+    if (fd6 >= 0) close(fd6);
+
+    /* /dev/fb0 (where there is a screen): the mode, the mapping and its limits; no pixel is written here */
+    int fb = open("/dev/fb0", O_RDWR);
+    if (fb < 0 && errno == ENOENT) {
+        printf("  skip /dev/fb0: this machine has no framebuffer\n");
+        return;
+    }
+    struct pt_fb_var var;
+    struct pt_fb_fix fix;
+    CHECK(fb >= 0 && fstat(fb, &st) == 0 && S_ISCHR(st.st_mode) && (st.st_mode & 07777) == 0600 && st.st_uid == 0,
+          "/dev/fb0: a character device, mode 0600, root's");
+    ok = fb >= 0 && ioctl(fb, 0x4600, &var) == 0 && ioctl(fb, 0x4602, &fix) == 0;
+    CHECK(ok && var.bits_per_pixel == 32 && var.xres >= 640 && var.yres >= 480 && fix.line_length >= var.xres * 4 &&
+              fix.smem_len >= (uint64_t)fix.line_length * var.yres && fix.type == 0 && fix.visual == 2,
+          "/dev/fb0: FBIOGET_VSCREENINFO and FBIOGET_FSCREENINFO describe a 32-bit true-color screen");
+    CHECK(ok && ioctl(fb, 0x4601, &var) == 0 && (var.xres = 1, ioctl(fb, 0x4601, &var) == -1 && errno == EINVAL),
+          "/dev/fb0: FBIOPUT_VSCREENINFO accepts the mode it has and refuses another");
+    volatile uint32_t *px = ok ? mmap(NULL, fix.smem_len, PROT_READ, MAP_SHARED, fb, 0) : MAP_FAILED;
+    CHECK(px != MAP_FAILED && ((void)px[0], (void)px[var.yres / 2 * (fix.line_length / 4)], 1),
+          "/dev/fb0: the screen memory maps (MAP_SHARED) and its pixels read");
+    if (px != MAP_FAILED) munmap((void *)px, fix.smem_len);
+    CHECK(ok && mmap(NULL, fix.smem_len + 4096, PROT_READ, MAP_SHARED, fb, 0) == MAP_FAILED && errno == EINVAL,
+          "/dev/fb0: a mapping past the end of the screen memory: EINVAL");
+    CHECK(ok && mmap(NULL, 4096, PROT_READ, MAP_SHARED, fb, fix.smem_len) == MAP_FAILED && errno == EINVAL,
+          "/dev/fb0: a mapping at an offset past the end: EINVAL");
+    CHECK(ok && mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fb, 0) == MAP_FAILED && errno == ENODEV,
+          "/dev/fb0: MAP_PRIVATE: ENODEV");
+    int tty = open("/dev/console", O_RDWR);
+    int kd = -1;
+    CHECK(tty >= 0 && ioctl(tty, 0x4B3B, &kd) == 0 && kd == 0, "KDGETMODE: the console is in text mode (KD_TEXT)");
+    CHECK(tty >= 0 && ioctl(tty, 0x4B3A, 5) == -1 && errno == EINVAL, "KDSETMODE with a mode that does not exist: EINVAL");
+    if (tty >= 0) close(tty);
+    pid_t pid = fork();
+    if (pid == 0) {   /* an ordinary user may not open the screen */
+        if (setgid(1000) != 0 || setuid(1000) != 0) _exit(1);
+        _exit(open("/dev/fb0", O_RDWR) == -1 && errno == EACCES ? 0 : 2);
+    }
+    CHECK(exited_0(pid), "/dev/fb0: an unprivileged user cannot open it (EACCES)");
+    if (fb >= 0) close(fb);
+}
+
 /* Stage E7.5: what CPython's own tests (test_posix, test_signal) found */
 static void test_cpython_findings(void) {
     /* renameat() with two different directory descriptors (test_posix test_rename_dir_fd) */
@@ -5829,6 +6024,7 @@ int main(int argc, char **argv) {
     test_unix_messages();
     test_unix_msghdr();
     test_shm();
+    test_memfd();
     test_cpython_findings();
     test_kernel_gaps();
     test_scripts();

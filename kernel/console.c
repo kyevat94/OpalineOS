@@ -25,8 +25,14 @@
  *   ESC M, ESC D, ESC E     reverse index (scrolls down at the top), index, next line
  * Other sequences (other modes, ESC ( B, OSC strings...) are consumed and ignored.
  * Text that reaches the last column wraps when the next character comes (deferred wrap).
+ *
+ * A program may take the screen (KDSETMODE KD_GRAPHICS, stage E8.3). From then on the console draws into a copy
+ * of the screen (fb_shadow_enter), so it keeps all its state and what it shows, and what a program paints through
+ * /dev/fb0 is not overdrawn. When the screen comes back (KD_TEXT, or the owner's process ends, or a panic) the
+ * copy is put on the screen: the console is as it was, with what was written meanwhile.
  */
 #include <opaline/console.h>
+#include <opaline/errno.h>
 #include <opaline/fb.h>
 #include <opaline/panic.h>
 #include <opaline/sched.h>
@@ -131,6 +137,36 @@ static void cursor_show(void) {
     con.cursor_col = col;
     con.cursor_row = row;
     cursor_toggle();
+}
+
+/* ---- the screen taken by a program (E8.3) ---------------------------------------------- */
+
+static struct {
+    bool on;
+    u64 owner;                 /* the process that took it (its pid) */
+} gfx;
+
+int console_set_graphics(bool on, u64 owner) {
+    if (on && con.screen && !fb_shadow_alloc()) return -ENOMEM;   /* before the lock: it may take a while */
+    u64 f = console_lock();
+    if (on) {
+        gfx.on = true;
+        gfx.owner = owner;
+        if (con.screen) fb_shadow_enter();
+    } else if (gfx.on) {
+        gfx.on = false;
+        gfx.owner = 0;
+        if (con.screen) fb_shadow_leave();
+    }
+    console_unlock(f);
+    return 0;
+}
+
+bool console_graphics(void) { return gfx.on; }
+
+/* The owner's process ended, however it ended: the console comes back. */
+void console_graphics_owner_gone(u64 pid) {
+    if (gfx.on && gfx.owner == pid) console_set_graphics(false, 0);
 }
 
 static u64 last_write_ms;
@@ -506,6 +542,10 @@ static void utf8_byte(u8 b) {
 
 /* Callers hold the console lock (kputs/kprintf take it). */
 void console_write(const char *s, size_t n) {
+    if (gfx.on && panic_in_progress()) {   /* a panic is read on the screen, whoever has it (no lock: the panic skips it) */
+        gfx.on = false;
+        fb_shadow_leave();
+    }
     if (dry_run()) {
         if (con.screen)
             for (size_t i = 0; i < n; i++) utf8_byte((u8)s[i]);

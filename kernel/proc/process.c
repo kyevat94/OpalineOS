@@ -676,6 +676,7 @@ static NORETURN void process_finish(struct process *p, int code) {
     if (!p->exiting) p->exit_code = code;
     itimer_cancel_all(p);
     close_files(p);
+    console_graphics_owner_gone(p->pid);   /* the screen it took comes back (E8.3) */
     if (p->pid == p->sid) tty_session_ended(p->sid);
 
     /* children nobody will wait for any more are freed when they end */

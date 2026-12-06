@@ -45,6 +45,7 @@ enum vnode_type { VN_FILE = 1, VN_DIR, VN_CHARDEV, VN_PIPE, VN_SYMLINK, VN_SOCKE
 #define O_CLOEXEC   0x80000
 
 struct vnode;
+struct memobj;
 
 struct dir_entry {
     u64 ino;
@@ -130,6 +131,10 @@ struct vnode_ops {
        one reference (the file's); freed through release with the last close. Called after the
        permission check. */
     int (*open)(struct vnode *v, u32 flags, struct vnode **out);
+    /* mmap(): the memory object a mapping of [offset, offset + len) shows, with a reference (the mapping's),
+       or -errno. Set by memory files (memfd) and by devices with memory (the framebuffer); without it a
+       file is mapped through its page cache. shared: MAP_SHARED (else MAP_PRIVATE). */
+    int (*mmap)(struct vnode *v, u64 offset, u64 len, bool shared, struct memobj **out);
 };
 #define FALLOC_FL_KEEP_SIZE 1
 
@@ -163,6 +168,11 @@ struct file {
 /* The offset lock of a regular file (Linux's f_pos_lock); other files have no offset to keep. */
 void file_pos_lock(struct file *f);
 void file_pos_unlock(struct file *f);
+
+/* memfd_create (kernel/fs/memfd.c): a new open file of a memory file (read-write), or -errno. */
+int memfd_create_file(struct file **out);
+/* /dev/fb0 (kernel/dev/fbdev.c): NULL if there is no screen. */
+struct vnode *fbdev_node(void);
 
 void vnode_ref(struct vnode *v);
 void vnode_put(struct vnode *v);

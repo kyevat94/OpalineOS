@@ -1074,6 +1074,232 @@ def layouts_test():
         os.remove(path)
 
 
+# ---- the screen and /dev/fb0 (E8.3) ----------------------------------------
+
+FB_BG = (0x12, 0x34, 0x56)             # what /apps/fbtest paints the whole screen with
+FB_SQUARES = [("red", (255, 0, 0)), ("green", (0, 255, 0)), ("blue", (0, 0, 255)), ("white", (255, 255, 255))]
+CONSOLE_BG = (0x0E, 0x14, 0x24)        # kernel/console.h COLOR_BACKGROUND
+FB_LINE = "fbtest: this line is written while the program owns the screen"
+
+
+def fb_square_origin(i, w, h):
+    """Top-left corner of fbtest's i-th square: 32 pixels from the corners (red, green, blue, white)."""
+    return (32 if i % 2 == 0 else w - 96, 32 if i < 2 else h - 96)
+
+
+def fb_expected(w, h):
+    """The picture fbtest paints, as RGB bytes."""
+    px = bytearray(bytes(FB_BG) * (w * h))
+    for i, (_, color) in enumerate(FB_SQUARES):
+        x, y = fb_square_origin(i, w, h)
+        for r in range(64):
+            at = ((y + r) * w + x) * 3
+            px[at:at + 64 * 3] = bytes(color) * 64
+    return bytes(px)
+
+
+def fb_picture_problems(what, screen, w, h):
+    """Why `screen` is not exactly fbtest's picture ([] if it is): the console must not have drawn on it."""
+    sw, sh, px = screen
+    if (sw, sh) != (w, h):
+        return [f"{what}: the screen is {sw}x{sh}, /dev/fb0 says {w}x{h}"]
+    want = fb_expected(w, h)
+    if px == want:
+        return []
+    bad = [i // 3 for i in range(0, len(px), 3) if px[i:i + 3] != want[i:i + 3]]
+    return [f"{what}: {len(bad)} pixels differ from the picture, the first at ({bad[0] % w}, {bad[0] // w})"]
+
+
+def fb_pixel(screen, x, y):
+    w, _, px = screen
+    return tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3])
+
+
+def fb_rows_equal(a, b, r0, r1):
+    """True if console rows [r0, r1) have the same pixels on two screens (full width)."""
+    w = a[0]
+    y0, y1 = CONSOLE_MARGIN + r0 * CELL_H, CONSOLE_MARGIN + r1 * CELL_H
+    return a[0] == b[0] and a[1] == b[1] and a[2][y0 * w * 3:y1 * w * 3] == b[2][y0 * w * 3:y1 * w * 3]
+
+
+def decode_png(path):
+    """(width, height, RGB bytes) of an 8-bit RGB or RGBA PNG, no interlace (VBoxManage's screenshotpng)."""
+    import struct
+    import zlib
+    with open(path, "rb") as f:
+        data = f.read()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, idat, w = 8, b"", 0
+    while pos < len(data):
+        n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w, h, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", body)
+            assert depth == 8 and ctype in (2, 6) and interlace == 0, (depth, ctype, interlace)
+        elif kind == b"IDAT":
+            idat += body
+        pos += 12 + n
+    bpp = 3 if ctype == 2 else 4
+    raw, stride = zlib.decompress(idat), w * bpp
+    out, prev = bytearray(), bytearray(stride)
+    for y in range(h):
+        ft = raw[y * (stride + 1)]
+        row = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = row[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if ft == 1:
+                row[i] = (row[i] + a) & 255
+            elif ft == 2:
+                row[i] = (row[i] + b) & 255
+            elif ft == 3:
+                row[i] = (row[i] + (a + b) // 2) & 255
+            elif ft == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                row[i] = (row[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        out += row
+        prev = row
+    if bpp == 4:
+        out = bytearray(b for i, b in enumerate(out) if i % 4 != 3)
+    return w, h, bytes(out)
+
+
+def fb_scenarios(d, problems):
+    """Stage E8.3, on a machine driven by `d` (QEMU or VirtualBox): a program takes the screen and paints it,
+    and the console comes back whole when it gives the screen back (KD_TEXT), when it exits without giving
+    it back, and when it is killed. d: serial(), wait(needle, start, timeout) -> end or -1, line(text),
+    enter(), ctrl_c(), screen() -> (w, h, RGB bytes)."""
+    mark = len(d.serial())
+    d.line("fbtest info")
+    end = d.wait("opaline:/home$ ", mark, 30)
+    m = re.search(r"^fbtest: (\d+)x(\d+) bpp=32 pitch=(\d+) .*id=OpalineFB\r?$", d.serial()[mark:], re.M)
+    if end < 0 or not m:
+        problems.append("`fbtest info`: no \"fbtest: WxH bpp=32 ... id=OpalineFB\" line")
+        return
+    w, h = int(m.group(1)), int(m.group(2))
+    # an empty text screen: row 0 "echo before", row 1 its output, row 2 the prompt
+    for cmd in ("fbtest clear", "echo before"):
+        mark = len(d.serial())
+        d.line(cmd)
+        d.wait("opaline:/home$ ", mark, 30)
+    time.sleep(1.0)
+    base = d.screen()
+    if (base[0], base[1]) != (w, h):
+        problems.append(f"the screen is {base[0]}x{base[1]}, /dev/fb0 says {w}x{h}")
+        return
+    if last_text_row(base) != 2:
+        problems.append(f"before: the prompt is on row {last_text_row(base)}, not 2 (the screen was not cleared)")
+        return
+
+    def picture(what):
+        mark = len(d.serial())
+        d.line(f"fbtest {what}")
+        if d.wait("FBTEST_PAINTED", mark, 30) < 0:
+            problems.append(f"fbtest {what}: \"FBTEST_PAINTED\" not printed")
+            return None
+        time.sleep(0.5)
+        problems.extend(fb_picture_problems(f"fbtest {what}: just painted", d.screen(), w, h))
+        time.sleep(1.5)   # the console keeps writing meanwhile (the cursor blinks): into its copy, not the screen
+        problems.extend(fb_picture_problems(f"fbtest {what}: 1.5 s later", d.screen(), w, h))
+        return mark
+
+    def back(what, mark):
+        """The console is whole again: rows 0 and 1 as before, the text screen's background."""
+        if d.wait("opaline:/home$ ", mark, 30) < 0:
+            problems.append(f"{what}: the shell prompt did not come back")
+            return None
+        time.sleep(1.0)
+        screen = d.screen()
+        if not fb_rows_equal(base, screen, 0, 2):
+            problems.append(f"{what}: rows 0-1 of the console are not as before")
+        if fb_pixel(screen, w - 200, h // 2) != CONSOLE_BG or fb_pixel(screen, w - 50, 50) != CONSOLE_BG:
+            problems.append(f"{what}: the screen is not the console's after the program ended")
+        return screen
+
+    # 1. gives the screen back with KD_TEXT
+    mark = picture("paint")
+    if mark is None:
+        return
+    d.enter()
+    if d.wait("FBTEST_DONE paint", mark, 30) < 0:
+        problems.append("fbtest paint: \"FBTEST_DONE paint\" not printed")
+    screen = back("fbtest paint", mark)
+    if screen:
+        # the line written while the program owned the screen was kept: it is on the screen, as echo draws it
+        mark = len(d.serial())
+        d.line("echo " + FB_LINE)
+        d.wait("opaline:/home$ ", mark, 30)
+        time.sleep(1.0)
+        screen = d.screen()
+        # fbtest's rows: 2 prompt+command, 3 the mode line, 4 FB_LINE; echo's output follows FBTEST_DONE
+        echo_row = last_text_row(screen) - 1
+        if not same_cells(screen, 4, echo_row, len(FB_LINE)):
+            problems.append("fbtest paint: the line written while the program owned the screen is not on the screen after it "
+                            "(row 4 differs from what echo prints)")
+    # 2. exits without KD_TEXT: the kernel gives the screen back
+    mark = picture("leak")
+    if mark is None:
+        return
+    d.enter()
+    d.wait("FBTEST_DONE leak", mark, 30)
+    back("fbtest leak (no KD_TEXT)", mark)
+    # 3. is killed with the screen taken
+    mark = picture("hold")
+    if mark is None:
+        return
+    d.ctrl_c()
+    back("fbtest hold killed with Ctrl+C", mark)
+
+
+class FbQemu:
+    def __init__(self, s):
+        self.s = s
+
+    def serial(self):
+        return self.s.text()
+
+    def wait(self, needle, start, timeout):
+        return self.s.text().find(needle, start) + len(needle) if self.s.wait_for(needle, timeout, start) else -1
+
+    def line(self, text):
+        self.s.type(text + "\n")
+
+    def enter(self):
+        self.s.key("ret")
+
+    def ctrl_c(self):
+        self.s.key("ctrl-c")
+
+    def screen(self):
+        return self.s.pixels()
+
+
+def fb_test():
+    """Stage E8.3 in QEMU: /dev/fb0 and the console giving the screen up and taking it back, checked on
+    the pixels of the screen dump (fb_scenarios)."""
+    path = os.path.join(BUILD, "fb.img")
+    build.make_image(path)
+    s = QemuSession(path, log_name="serial-fb.log")
+    try:
+        if not s.wait_for("opaline:/home$ ", timeout=QEMU_TIMEOUT):
+            return False, s.text(), ["the shell prompt never appeared"]
+        problems = []
+        fb_scenarios(FbQemu(s), problems)
+        if not problems:
+            s.type("exit\n")
+            deadline = time.time() + 20
+            while s.proc.poll() is None and time.time() < deadline:
+                time.sleep(0.2)
+            if s.proc.poll() is None:
+                problems.append("\"exit\" did not power the machine off (QEMU still running)")
+        return not problems, s.text(), problems
+    finally:
+        s.close()
+        os.remove(path)
+
+
 # ---- VirtualBox ---------------------------------------------------------
 
 def vbox(*args, check=True):
@@ -1424,11 +1650,81 @@ def vbox_layouts_test():
         vbox_restore_setup(saved)
 
 
+class FbVbox:
+    def __init__(self, log):
+        self.log = log
+
+    def serial(self):
+        return read_log(self.log)
+
+    def wait(self, needle, start, timeout):
+        deadline = time.time() + timeout
+        while True:
+            found = read_log(self.log).find(needle, start)
+            if found >= 0:
+                return found + len(needle)
+            if time.time() >= deadline or not vbox_running():
+                return -1
+            time.sleep(0.25)
+
+    def line(self, text):
+        vbox("controlvm", VM_NAME, "keyboardputstring", text, check=False)
+        self.enter()
+
+    def enter(self):
+        vbox("controlvm", VM_NAME, "keyboardputscancode", "1c", "9c", check=False)
+
+    def ctrl_c(self):
+        vbox("controlvm", VM_NAME, "keyboardputscancode", "1d", "2e", "ae", "9d", check=False)
+
+    def screen(self):
+        out = os.path.join(BUILD, "vbox-screen.png")
+        if os.path.isfile(out):
+            os.remove(out)
+        vbox("controlvm", VM_NAME, "screenshotpng", out)
+        time.sleep(0.3)
+        return decode_png(out)
+
+
+def vbox_fb_test():
+    """Stage E8.3 in VirtualBox: the same scenarios as fb_test, on the pixels of VBoxManage's screenshot."""
+    log = os.path.join(BUILD, "serial-vbox-fb.log")
+    if vbox_running():
+        sys.exit(f"ERROR: the '{VM_NAME}' VM is already running. Close it and run the test again.")
+    saved = vbox_setup()
+    try:
+        vbox_prepare(log)
+        if os.path.isfile(log):
+            os.remove(log)
+        vbox("startvm", VM_NAME, "--type", "headless")
+        text = wait_for_done(log, vbox_running, VBOX_TIMEOUT)
+        if BOOT_OK not in text:
+            return False, text, ["the boot did not finish"]
+        d = FbVbox(log)
+        if d.wait("opaline:/home$ ", 0, 30) < 0:
+            return False, read_log(log), ["the shell prompt never appeared"]
+        problems = []
+        fb_scenarios(d, problems)
+        if not problems:
+            d.line("exit")
+            deadline = time.time() + 30
+            while vbox_running() and time.time() < deadline:
+                time.sleep(0.5)
+            if vbox_running():
+                problems.append("\"exit\" did not power the VM off")
+        return not problems, read_log(log), problems
+    finally:
+        if vbox_running():
+            vbox("controlvm", VM_NAME, "poweroff", check=False)
+        vbox_restore_setup(saved)
+
+
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
                  ("powercut", "qemu", powercut_test), ("python", "qemu", python_test),
                  ("repl", "qemu", repl_test), ("cpython", "qemu", cpython_test),
                  ("input", "qemu", input_test), ("input", "vbox", vbox_input_test),
-                 ("layouts", "qemu", layouts_test), ("layouts", "vbox", vbox_layouts_test)]
+                 ("layouts", "qemu", layouts_test), ("layouts", "vbox", vbox_layouts_test),
+                 ("framebuffer", "qemu", fb_test), ("framebuffer", "vbox", vbox_fb_test)]
 
 
 # ---- main ---------------------------------------------------------------

@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 The OpalineOS authors */
 #include <opaline/fb.h>
+#include <opaline/mm.h>
 #include <opaline/string.h>
 
 struct fb fb;
+static u8 *hw_base;   /* the screen itself, which fb.base is while no program owns it */
+static u8 *shadow;    /* the copy the console draws into meanwhile */
 
 bool fb_init(const struct boot_framebuffer *info) {
     if (!info->base || info->bpp != 32) return false;
@@ -14,8 +17,39 @@ bool fb_init(const struct boot_framebuffer *info) {
     fb.rs = info->red_shift;
     fb.gs = info->green_shift;
     fb.bs = info->blue_shift;
+    fb.phys = info->base_phys;
+    fb.size = info->size;
+    hw_base = fb.base;
     return true;
 }
+
+static u64 screen_bytes(void) { return (u64)fb.pitch * fb.height; }
+
+bool fb_shadow_alloc(void) {
+    if (!hw_base) return false;
+    if (__atomic_load_n(&shadow, __ATOMIC_ACQUIRE)) return true;
+    u64 pages = ALIGN_UP(screen_bytes(), PAGE_SIZE) / PAGE_SIZE;
+    u64 phys = pmm_alloc_pages(pages);
+    if (!phys) return false;
+    u8 *mem = phys_to_virt(phys), *none = NULL;
+    if (!__atomic_compare_exchange_n(&shadow, &none, mem, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        pmm_free_pages(phys, pages);   /* another caller was first */
+    return true;
+}
+
+void fb_shadow_enter(void) {
+    if (!shadow || fb.base == shadow) return;
+    memcpy(shadow, hw_base, screen_bytes());
+    fb.base = shadow;
+}
+
+void fb_shadow_leave(void) {
+    if (fb.base != shadow) return;
+    fb.base = hw_base;
+    memcpy(hw_base, shadow, screen_bytes());
+}
+
+bool fb_shadowed(void) { return shadow && fb.base == shadow; }
 
 static inline u32 native(u32 rgb) {
     return (((rgb >> 16) & 0xFF) << fb.rs) | (((rgb >> 8) & 0xFF) << fb.gs) | ((rgb & 0xFF) << fb.bs);

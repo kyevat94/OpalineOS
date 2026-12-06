@@ -72,6 +72,12 @@ struct memobj {
     bool writable;            /* some shared mapping may write: written back on sync (changed under lock) */
     u64 *pages;               /* physical address per page index, 0 = not loaded */
     u64 count;                /* entries in pages[] */
+    /* bounded: the object has a size (bytes) and no page past it is ever loaded, so pages[] never grows past
+       it either (memfd, E8.3; a file is bounded by its own size, and plain shared anonymous memory is not) */
+    bool bounded;
+    u64 size;
+    u64 devphys;              /* not 0: device memory at this physical address (size bytes): fixed pages, no
+                                 reference counts, mapped write-combining (the framebuffer) */
     struct mutex lock;
 };
 
@@ -137,8 +143,17 @@ i64 memobj_write(struct memobj *obj, u64 offset, const void *data, u64 len);
 /* truncate of the file, with the cached data past `size` zeroed in the same step (zeroed, not
    freed: other address spaces may map the pages). */
 int memobj_truncate(struct memobj *obj, u64 size);
+/* Anonymous memory with a size (memfd). Read, write and resize it under the object's lock, through kernel
+   buffers (a copy to or from user memory under the lock could fault on a mapping of this very object). */
+#define MEMOBJ_ANON_MAX (1ULL * GiB)   /* the largest size: its page array is at most 2 MiB */
+struct memobj *memobj_new_anon(u64 size);
+i64 memobj_anon_rw(struct memobj *obj, u64 offset, void *buf, u64 len, bool write);   /* bytes done, or -errno */
+int memobj_anon_resize(struct memobj *obj, u64 size);
+/* Device memory (the framebuffer): `size` bytes at physical address phys; the caller keeps its reference. */
+struct memobj *memobj_new_device(u64 phys, u64 size);
 /* The file's page cache with a reference (NULL: not mapped); memobj_put releases it. */
 struct memobj *vnode_memobj_get(struct vnode *v);
 void memobj_put(struct memobj *obj);        /* the last reference syncs and frees it */
+void memobj_ref(struct memobj *obj);        /* another reference (the caller holds one) */
 
 #endif

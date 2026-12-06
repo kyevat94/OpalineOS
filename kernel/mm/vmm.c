@@ -26,6 +26,7 @@ static spinlock_t lock = SPINLOCK_INIT;
 #define PTE_USER     (1ULL << 2)
 #define PTE_PWT      (1ULL << 3)
 #define PTE_PCD      (1ULL << 4)
+#define PTE_DEV      (1ULL << 9)   /* available to the OS: a VMM_DEVICE page (no reference count) */
 #define PTE_HUGE     (1ULL << 7)
 #define PTE_GLOBAL   (1ULL << 8)
 #define PTE_NX       (1ULL << 63)
@@ -71,6 +72,7 @@ static u64 pte_bits(u32 flags) {
     if (flags & VMM_GLOBAL) b |= PTE_GLOBAL;
     if (flags & VMM_WC) b |= PTE_PWT;               /* PAT entry 1, programmed as WC below */
     if (flags & VMM_UC) b |= PTE_PCD | PTE_PWT;     /* PAT entry 3: UC */
+    if (flags & VMM_DEVICE) b |= PTE_DEV;
     if (!(flags & VMM_EXEC) && nx_enabled) b |= PTE_NX;
     return b;
 }
@@ -337,7 +339,8 @@ u64 vmm_unmap_in(u64 page_table, u64 virt) {
     u64 *pt = pd ? next_table(pd, (virt >> 21) & 511, false, false) : NULL;
     u64 phys = VMM_NOT_MAPPED;
     if (pt && (pt[(virt >> 12) & 511] & PTE_PRESENT)) {
-        phys = pt[(virt >> 12) & 511] & PTE_ADDR;
+        u64 e = pt[(virt >> 12) & 511];
+        phys = e & PTE_DEV ? VMM_NOT_MAPPED : e & PTE_ADDR;   /* a device page has no reference to drop */
         pt[(virt >> 12) & 511] = 0;
         if (read_cr3() == page_table) invlpg(virt);
     }
@@ -392,7 +395,7 @@ void vmm_destroy_address_space(u64 page_table) {
                 if (!(pd[k] & PTE_PRESENT)) continue;
                 u64 *pt = phys_to_virt(pd[k] & PTE_ADDR);
                 for (unsigned l = 0; l < 512; l++)
-                    if (pt[l] & PTE_PRESENT) pmm_page_put(pt[l] & PTE_ADDR);   /* may be shared */
+                    if ((pt[l] & (PTE_PRESENT | PTE_DEV)) == PTE_PRESENT) pmm_page_put(pt[l] & PTE_ADDR);   /* may be shared */
                 pmm_free_page(pd[k] & PTE_ADDR);
             }
             pmm_free_page(pdpt[j] & PTE_ADDR);
