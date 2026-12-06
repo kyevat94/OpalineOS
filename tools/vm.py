@@ -957,7 +957,7 @@ def vbox_running():
 
 
 # The VirtualBox test boots its own disk, with a command line (build/opaline.img has none and
-# must boot fast); the VM gets build/opaline.vmdk back afterwards.
+# must boot fast); afterwards the VM gets back the disk and serial log it had before the test.
 VBOX_TEST_IMAGE = os.path.join(BUILD, "vbox-test.img")
 VBOX_TEST_VMDK = os.path.join(BUILD, "vbox-test.vmdk")
 
@@ -989,6 +989,36 @@ def vbox_drop_test_disk():
     for path in (VBOX_TEST_VMDK, VBOX_TEST_IMAGE, os.path.splitext(VBOX_TEST_IMAGE)[0] + ".cmdline.txt"):
         if os.path.isfile(path):
             os.remove(path)
+
+
+def vbox_setup():
+    """The VM's disk on SATA port 0 and its serial-port mode ("file,<path>"), or None for each when
+    the VM or the setting is missing. A test saves them and puts them back with vbox_restore_setup."""
+    if not vbox_exists():
+        return None, None
+    disk = uart = None
+    for line in vbox("showvminfo", VM_NAME, "--machinereadable", check=False).splitlines():
+        key, _, value = line.partition("=")
+        value = value.strip('"').replace("\\\\", "\\")   # paths come with their backslashes doubled
+        if key == '"SATA-0-0"' and value != "none":
+            disk = value
+        elif key == "uartmode1" and value.startswith("file,"):
+            uart = value
+    return disk, uart
+
+
+def vbox_restore_setup(saved):
+    """Puts back the disk and serial log a test found on the VM. The VM is shared by every checkout
+    of the project (the main one and its worktrees): a test run from a worktree must not leave it
+    pointing there, or removing the worktree leaves a VM that cannot start. A disk or log folder
+    that no longer exists is not put back."""
+    disk, uart = saved
+    if not vbox_exists():
+        return
+    if disk and os.path.isfile(disk):
+        vbox_attach(disk)
+    if uart and os.path.isdir(os.path.dirname(uart[len("file,"):])):
+        vbox("modifyvm", VM_NAME, "--uart-mode1", "file", uart[len("file,"):], check=False)
 
 
 def vbox_prepare(serial_log, vmdk=VMDK):
@@ -1028,6 +1058,7 @@ def vbox_test(cmdline):
     log = os.path.join(BUILD, "serial-vbox.log")
     if vbox_running():
         sys.exit(f"ERROR: the '{VM_NAME}' VM is already running. Close it and run the test again.")
+    saved = vbox_setup()
     vmdk = VMDK
     if cmdline is not None:
         vbox_drop_test_disk()   # left over from an interrupted run
@@ -1060,6 +1091,7 @@ def vbox_test(cmdline):
             vbox("controlvm", VM_NAME, "poweroff", check=False)
         if vmdk != VMDK:
             vbox_drop_test_disk()
+        vbox_restore_setup(saved)
 
 
 def vbox_input_test():
@@ -1102,6 +1134,7 @@ def vbox_input_test():
         vbox("controlvm", VM_NAME, "keyboardputstring", text, check=False)
         vbox("controlvm", VM_NAME, "keyboardputscancode", "1c", "9c", check=False)   # Enter
 
+    saved = vbox_setup()
     try:
         vbox_prepare(log)
         if os.path.isfile(log):
@@ -1142,6 +1175,7 @@ def vbox_input_test():
     finally:
         if vbox_running():
             vbox("controlvm", VM_NAME, "poweroff", check=False)
+        vbox_restore_setup(saved)
 
 
 SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
