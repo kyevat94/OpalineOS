@@ -6,7 +6,9 @@
  *
  * It opens both devices non-blocking, prints their ioctl identity, checks that an unprivileged
  * process (uid/gid 1000) cannot open event0, then prints every event it reads as
- * "event <N> type=<t> code=<c> value=<v>" until KEY_ESC is released on event0.
+ * "event <N> type=<t> code=<c> value=<v>" until KEY_ESC is released on event0. It holds
+ * EVIOCGRAB on event0 meanwhile, and at the end reports whether any key reached the terminal
+ * (a grab must keep them from it, as on Linux).
  * Exit codes: 0 done, 1 open failed, 2 timeout (30 s without finishing), 3 poll failed.
  */
 #define _GNU_SOURCE
@@ -41,6 +43,7 @@ struct input_id {
 #define EVIOCGVERSION _IOR('E', 0x01, int)
 #define EVIOCGID _IOR('E', 0x02, struct input_id)
 #define EVIOCGNAME(len) _IOC(_IOC_READ, 'E', 0x06, len)
+#define EVIOCGRAB _IOW('E', 0x90, int)
 
 #define TIMEOUT_MS 30000
 
@@ -113,6 +116,8 @@ int main(void)
         tcsetattr(0, TCSANOW, &raw);
     }
 
+    if (ioctl(fd[0], EVIOCGRAB, 1) != 0)
+        printf("inputtest: grab: %s\n", strerror(errno));
     printf("inputtest: ready\n");
     fflush(stdout);
 
@@ -152,6 +157,10 @@ int main(void)
         }
     }
 
+    /* every key went to the grabbing reader only: the terminal has nothing to read */
+    struct pollfd tty = {0, POLLIN, 0};
+    printf("inputtest: tty %s during the grab\n", poll(&tty, 1, 0) > 0 ? "received keys" : "quiet");
+    ioctl(fd[0], EVIOCGRAB, 0);
     if (have_termios)
         tcsetattr(0, TCSANOW, &saved);
     tcflush(0, TCIFLUSH);           /* the shell must not run the keys typed meanwhile */

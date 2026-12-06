@@ -854,7 +854,7 @@ def input_test():
          [ev(1, 1, 274, 1), ev(1, 1, 274, 0)]),
         # QEMU: dz > 0 = wheel up = REL_WHEEL (code 8) +1
         ("wheel up", [("move", 0, 0, 1)], [ev(1, 2, 8, 1)]),
-        ("escape ends the program", [("key", "esc")], ["INPUTTEST_DONE"]),
+        ("escape ends the program", [("key", "esc")], ["inputtest: tty quiet during the grab", "INPUTTEST_DONE"]),
     ]
     path = os.path.join(BUILD, "input.img")
     build.make_image(path)
@@ -1075,7 +1075,7 @@ def vbox_input_test():
         ("plain key", ["1e", "9e"], key(30)),                       # KEY_A
         ("AltGr", ["e0", "38", "e0", "b8"], key(100)),              # KEY_RIGHTALT
         ("ABNT2 slash", ["73", "f3"], key(89)),                     # KEY_RO
-        ("escape ends the program", ["01", "81"], ["INPUTTEST_DONE"]),
+        ("escape ends the program", ["01", "81"], ["inputtest: tty quiet during the grab", "INPUTTEST_DONE"]),
     ]
     log = os.path.join(BUILD, "serial-vbox-input.log")
     if vbox_running():

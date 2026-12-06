@@ -245,7 +245,8 @@ static void key_event(u16 code, bool make) {
     }
     input_report(&input_keyboard, EV_KEY, code, value);
     input_report(&input_keyboard, EV_SYN, SYN_REPORT, 0);
-    terminal_key(code, value);
+    /* a reader holding EVIOCGRAB gets the keys alone, as on Linux: none reach the text terminal */
+    if (!__atomic_load_n(&input_keyboard.grab, __ATOMIC_RELAXED)) terminal_key(code, value);
 }
 
 /* Pause has no break code: E1 1D 45 E1 9D C5 is the whole press. */
