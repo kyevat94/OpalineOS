@@ -1,14 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 The OpalineOS authors */
 /*
- * PS/2 keyboard: the i8042 controller, scan code set 1 (the controller translates), by interrupt.
+ * PS/2 keyboard and mouse: the i8042 controller, scan code set 1 (the controller translates) and
+ * the IntelliMouse wheel protocol, by interrupt.
  *
- * The IRQ 1 handler only moves the controller's bytes into a ring and wakes the keyboard thread;
- * the thread decodes them into Linux key codes, reports them on /dev/input/event0 (evdev) and
- * turns them into UTF-8 text for the terminal (US layout). The thread also drains the controller
- * itself every 10 ms, so a lost interrupt, or a machine where IRQ 1 cannot be routed, still has a
- * keyboard. Every wait on the controller is bounded: without an i8042 (port 0x64 reads 0xFF) the
- * boot goes on without a keyboard. More layouts come later in E8, USB keyboards in E13.
+ * The IRQ 1 and IRQ 12 handlers only move the controller's bytes into two rings (the controller
+ * marks the mouse's) and wake the PS/2 thread. The thread decodes the keyboard's into Linux key
+ * codes, reports them on /dev/input/event0 (evdev) and turns them into UTF-8 text for the terminal
+ * (US layout); it assembles the mouse's into packets and reports them on /dev/input/event1. The
+ * thread also drains the controller itself every 10 ms, so a lost interrupt, or a machine where an
+ * IRQ cannot be routed, still has a keyboard and a mouse. Every wait on the controller is bounded:
+ * without an i8042 (port 0x64 reads 0xFF) the boot goes on without a keyboard, without a mouse
+ * on the aux port it goes on with the keyboard alone. More layouts come later in E8, USB keyboards
+ * and mice in E13.
  */
 #include <opaline/arch/apic.h>
 #include <opaline/arch/cpu.h>
@@ -19,6 +23,7 @@
 #include <opaline/sched.h>
 #include <opaline/serial.h>
 #include <opaline/spinlock.h>
+#include <opaline/string.h>
 #include <opaline/vfs.h>
 
 #define PS2_DATA    0x60
@@ -29,10 +34,23 @@
 
 #define CMD_READ_CONFIG   0x20
 #define CMD_WRITE_CONFIG  0x60
+#define CMD_DISABLE_AUX   0xA7
+#define CMD_ENABLE_AUX    0xA8
 #define CMD_DISABLE_KBD   0xAD
+#define CMD_WRITE_AUX     0xD4   /* the next data byte goes to the mouse */
 #define CONFIG_KBD_IRQ       0x01
+#define CONFIG_AUX_IRQ       0x02
 #define CONFIG_KBD_DISABLED  0x10
+#define CONFIG_AUX_DISABLED  0x20
 #define CONFIG_TRANSLATE     0x40
+
+/* the mouse's commands and answers */
+#define MOUSE_ACK           0xFA
+#define MOUSE_GET_ID        0xF2
+#define MOUSE_SET_RATE      0xF3
+#define MOUSE_ENABLE        0xF4   /* streaming on */
+#define MOUSE_SET_DEFAULTS  0xF6   /* streaming off, rate 100, resolution 4/mm */
+#define MOUSE_ID_WHEEL      3      /* an IntelliMouse after the knock: 4-byte packets */
 
 #define CONTROLLER_TIMEOUT_MS 50   /* a controller answers in microseconds; this is for none at all */
 #define DRAIN_MAX  32              /* bytes read in one go (the controller holds 16 at most) */
@@ -73,33 +91,72 @@ static bool read_answer(u8 *out) {
     return false;
 }
 
+/* The next byte from the mouse, until CONTROLLER_TIMEOUT_MS after `start`; the keyboard's are dropped. */
+static bool read_mouse_byte(u64 start, u8 *out) {
+    while (time_ms() - start < CONTROLLER_TIMEOUT_MS) {
+        u8 status = inb(PS2_STATUS);
+        if (!(status & STATUS_OUTPUT_FULL)) continue;
+        u8 data = inb(PS2_DATA);
+        if (!(status & STATUS_FROM_MOUSE)) continue;
+        *out = data;
+        return true;
+    }
+    return false;
+}
+
+/* One byte to the mouse and its acknowledgement. Bytes before the ACK (a packet of a stream the
+   firmware left on) are skipped; the whole wait is bounded. */
+static bool mouse_send(u8 byte) {
+    if (!send_command(CMD_WRITE_AUX) || !send_data(byte)) return false;
+    u64 start = time_ms();
+    u8 answer;
+    while (read_mouse_byte(start, &answer))
+        if (answer == MOUSE_ACK) return true;
+    return false;
+}
+
 /* ---- the bytes: from the controller to the thread ------------------------------------------ */
 
 #define RING_SIZE 64
-static u8 ring[RING_SIZE];
-static u32 ring_head, ring_tail;   /* free running; both under ring_lock */
+struct ring {
+    u8 bytes[RING_SIZE];
+    u32 head, tail;   /* free running */
+};
+static struct ring kbd_ring, mouse_ring;   /* both under ring_lock */
 static spinlock_t ring_lock = SPINLOCK_INIT;
-static struct waitqueue kbd_wq;
+static struct waitqueue ps2_wq;
 
-/* Moves what the controller holds into the ring: the keyboard's bytes, not the mouse's. Called
-   with ring_lock held, so the interrupt handler and the thread's poll never read the port at the
-   same time. */
+static void ring_put(struct ring *r, u8 b) {
+    if (r->head - r->tail < RING_SIZE) r->bytes[r->head++ % RING_SIZE] = b;   /* full: lost */
+}
+
+static u32 ring_take(struct ring *r, u8 *out) {
+    u32 n = 0;
+    while (r->tail != r->head) out[n++] = r->bytes[r->tail++ % RING_SIZE];
+    return n;
+}
+
+static bool ring_empty(const struct ring *r) { return r->tail == r->head; }
+
+/* Moves what the controller holds into the rings, the mouse's bytes apart from the keyboard's.
+   Called with ring_lock held, so the interrupt handlers and the thread's poll never read the port
+   at the same time. */
 static void drain_controller(void) {
     for (int i = 0; i < DRAIN_MAX; i++) {
         u8 status = inb(PS2_STATUS);
         if (!(status & STATUS_OUTPUT_FULL)) break;
         u8 data = inb(PS2_DATA);
-        if (status & STATUS_FROM_MOUSE) continue;            /* the mouse is not ours (yet) */
-        if (ring_head - ring_tail < RING_SIZE) ring[ring_head++ % RING_SIZE] = data;   /* full: lost */
+        ring_put((status & STATUS_FROM_MOUSE) ? &mouse_ring : &kbd_ring, data);
     }
 }
 
-static void keyboard_interrupt(struct interrupt_frame *f) {
+/* IRQ 1 and IRQ 12: either one drains both devices' bytes. */
+static void controller_interrupt(struct interrupt_frame *f) {
     (void)f;
     u64 flags = spin_lock(&ring_lock);
     drain_controller();
     spin_unlock(&ring_lock, flags);
-    waitqueue_wake_all(&kbd_wq);
+    waitqueue_wake_all(&ps2_wq);
     lapic_eoi();
 }
 
@@ -222,49 +279,124 @@ static void decode(u8 b) {
     if (code) key_event(code, !(b & 0x80));
 }
 
-static void keyboard_thread(void *arg) {
+/* ---- the mouse: packets -> evdev ----------------------------------------------------------- */
+
+static u32 packet_size;   /* 3 bytes, 4 with the wheel; 0: no mouse */
+static u8 packet[4];
+static u32 packet_len;    /* the bytes of `packet` received so far */
+static u8 mouse_buttons;  /* the buttons last reported down: bit 0 left, 1 right, 2 middle */
+
+/* One packet: byte 0 buttons, signs and overflows; 1 X; 2 Y (up is positive); 3 the wheel
+   (its low 4 bits, down is positive). Only changes are reported, then one SYN_REPORT. */
+static void mouse_packet(void) {
+    static const u16 button_codes[3] = {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE};
+    u8 flags = packet[0];
+    if (flags & 0xC0) return;   /* X or Y overflowed: the deltas mean nothing */
+    i32 dx = packet[1] - ((flags & 0x10) ? 256 : 0);   /* 9-bit signed: the sign bits are in byte 0 */
+    i32 dy = packet[2] - ((flags & 0x20) ? 256 : 0);
+    i32 dz = 0;
+    if (packet_size == 4) {
+        dz = packet[3] & 0x0F;
+        if (dz & 0x08) dz -= 16;
+    }
+    bool reported = false;
+    u8 buttons = flags & 0x07;
+    for (u32 i = 0; i < 3; i++) {
+        if (!((buttons ^ mouse_buttons) & (1u << i))) continue;
+        input_report(&input_mouse, EV_KEY, button_codes[i], (buttons >> i) & 1);
+        reported = true;
+    }
+    mouse_buttons = buttons;
+    if (dx) input_report(&input_mouse, EV_REL, REL_X, dx);
+    if (dy) input_report(&input_mouse, EV_REL, REL_Y, -dy);         /* evdev: down is positive */
+    if (dz) input_report(&input_mouse, EV_REL, REL_WHEEL, -dz);     /* evdev: up is positive */
+    if (reported || dx || dy || dz) input_report(&input_mouse, EV_SYN, SYN_REPORT, 0);
+}
+
+static void mouse_byte(u8 b) {
+    if (!packet_size) return;                      /* no mouse set up: stray bytes */
+    if (packet_len == 0 && !(b & 0x08)) return;    /* byte 0 always has bit 3: resynchronise */
+    packet[packet_len++] = b;
+    if (packet_len < packet_size) return;
+    packet_len = 0;
+    mouse_packet();
+}
+
+/* ---- the thread ---------------------------------------------------------------------------- */
+
+static void ps2_thread(void *arg) {
     (void)arg;
     for (;;) {
-        u8 bytes[RING_SIZE];
-        u32 n = 0;
+        u8 keys[RING_SIZE], moves[RING_SIZE];
         u64 flags = spin_lock(&ring_lock);
         drain_controller();   /* the poll: whatever no interrupt brought */
-        while (ring_tail != ring_head) bytes[n++] = ring[ring_tail++ % RING_SIZE];
+        u32 nkeys = ring_take(&kbd_ring, keys);
+        u32 nmoves = ring_take(&mouse_ring, moves);
         spin_unlock(&ring_lock, flags);
-        for (u32 i = 0; i < n; i++) decode(bytes[i]);
-        if (n) continue;
+        for (u32 i = 0; i < nkeys; i++) decode(keys[i]);
+        for (u32 i = 0; i < nmoves; i++) mouse_byte(moves[i]);
+        if (nkeys || nmoves) continue;
         flags = irq_save();
-        if (ring_tail == ring_head) waitqueue_wait_timeout(&kbd_wq, POLL_MS);   /* an interrupt or the poll */
+        if (ring_empty(&kbd_ring) && ring_empty(&mouse_ring))
+            waitqueue_wait_timeout(&ps2_wq, POLL_MS);   /* an interrupt or the poll */
         irq_restore(flags);
     }
 }
 
 /* ---- start --------------------------------------------------------------------------------- */
 
+/* Sets up the mouse on the aux port: defaults, the IntelliMouse knock (rates 200, 100, 80), its
+   ID (3: a wheel, 4-byte packets), then streaming. False when no mouse answers. */
+static bool mouse_init(void) {
+    static const u8 knock[] = {200, 100, 80};
+    if (!send_command(CMD_ENABLE_AUX) || !mouse_send(MOUSE_SET_DEFAULTS)) return false;
+    for (u32 i = 0; i < sizeof knock; i++)
+        if (!mouse_send(MOUSE_SET_RATE) || !mouse_send(knock[i])) return false;
+    u8 id;
+    if (!mouse_send(MOUSE_GET_ID) || !read_mouse_byte(time_ms(), &id)) return false;
+    packet_size = id == MOUSE_ID_WHEEL ? 4 : 3;
+    if (mouse_send(MOUSE_ENABLE)) return true;
+    packet_size = 0;
+    return false;
+}
+
 /* Finds the controller and sets it up: keyboard enabled, its interrupt on, scan codes translated
-   to set 1. The mouse port is left as the firmware set it. False when there is no controller. */
-static bool controller_init(void) {
+   to set 1; the mouse, if one answers, set up and its interrupt on, else the aux port off. False
+   when there is no controller. */
+static bool controller_init(bool *mouse) {
     if (inb(PS2_STATUS) == 0xFF) return false;   /* nothing on the port */
-    if (!send_command(CMD_DISABLE_KBD)) return false;
+    if (!send_command(CMD_DISABLE_KBD) || !send_command(CMD_DISABLE_AUX)) return false;
     for (int i = 0; i < DRAIN_MAX && (inb(PS2_STATUS) & STATUS_OUTPUT_FULL); i++)
         (void)inb(PS2_DATA);                     /* stale bytes */
     u8 config;
     if (!send_command(CMD_READ_CONFIG) || !read_answer(&config)) return false;
+    *mouse = mouse_init();                       /* the keyboard is still off: its bytes cannot mix in */
+    if (!*mouse && !send_command(CMD_DISABLE_AUX)) return false;
     config = (u8)((config | CONFIG_KBD_IRQ | CONFIG_TRANSLATE) & ~CONFIG_KBD_DISABLED);
+    if (*mouse) config = (u8)((config | CONFIG_AUX_IRQ) & ~CONFIG_AUX_DISABLED);
+    else config = (u8)((config | CONFIG_AUX_DISABLED) & ~CONFIG_AUX_IRQ);
     return send_command(CMD_WRITE_CONFIG) && send_data(config);   /* this enables the keyboard again */
 }
 
+/* Routes the device's IRQ to the shared handler; without an I/O APIC input for it, the poll alone serves it. */
+static void route_irq(u8 isa_irq, u8 vector, const char *polled_line) {
+    irq_set_handler(vector, controller_interrupt);
+    if (ioapic_route_isa(isa_irq, vector)) return;
+    irq_set_handler(vector, NULL);
+    serial_write(polled_line, strlen(polled_line));
+}
+
 void keyboard_init(void) {
-    if (!controller_init()) {
+    bool mouse = false;
+    if (!controller_init(&mouse)) {
         kprintf("PS/2 controller: none\n");
         return;
     }
-    struct thread *t = thread_create("keyboard", keyboard_thread, NULL);
+    const char *line = !mouse ? "PS/2 mouse: none\n"
+                       : packet_size == 4 ? "PS/2 mouse: IntelliMouse (wheel)\n" : "PS/2 mouse: no wheel\n";
+    serial_write(line, strlen(line));
+    struct thread *t = thread_create("ps2", ps2_thread, NULL);
     if (t) thread_detach(t);
-    irq_set_handler(VECTOR_KEYBOARD, keyboard_interrupt);
-    if (!ioapic_route_isa(1, VECTOR_KEYBOARD)) {
-        irq_set_handler(VECTOR_KEYBOARD, NULL);
-        static const char line[] = "PS/2 keyboard: no I/O APIC input for IRQ 1; polled\n";
-        serial_write(line, sizeof line - 1);
-    }
+    route_irq(1, VECTOR_KEYBOARD, "PS/2 keyboard: no I/O APIC input for IRQ 1; polled\n");
+    if (mouse) route_irq(12, VECTOR_MOUSE, "PS/2 mouse: no I/O APIC input for IRQ 12; polled\n");
 }

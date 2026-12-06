@@ -916,12 +916,6 @@ def input_test():
         os.remove(path)
 
 
-SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
-                 ("powercut", "qemu", powercut_test), ("python", "qemu", python_test),
-                 ("repl", "qemu", repl_test), ("cpython", "qemu", cpython_test),
-                 ("input", "qemu", input_test)]
-
-
 # ---- VirtualBox ---------------------------------------------------------
 
 def vbox(*args, check=True):
@@ -1056,6 +1050,88 @@ def vbox_test(cmdline):
             vbox("controlvm", VM_NAME, "poweroff", check=False)
         if vmdk != VMDK:
             vbox_drop_test_disk()
+
+
+def vbox_input_test():
+    """Stage E8.1 in VirtualBox: the evdev keyboard path (/dev/input/event0). Boots the normal disk
+    headless, runs /apps/inputtest in the shell, then sends one key at a time as set-1 scan codes
+    (`VBoxManage controlvm ... keyboardputscancode`) and waits for the events it must print before
+    the next key. VBoxManage has no command that moves the mouse (only the Main API's IMouse
+    does), so the mouse rows run in QEMU alone (input_test)."""
+    ev = lambda n, t, c, v: f"event {n} type={t} code={c} value={v}"
+    key = lambda code: [ev(0, 1, code, 1), ev(0, 1, code, 0)]       # every key: press, then release
+    # (what, scan codes, expected): each expected string must appear, in this order, after the previous one
+    table = [
+        ("plain key", ["1e", "9e"], key(30)),                       # KEY_A
+        ("AltGr", ["e0", "38", "e0", "b8"], key(100)),              # KEY_RIGHTALT
+        ("ABNT2 slash", ["73", "f3"], key(89)),                     # KEY_RO
+        ("escape ends the program", ["01", "81"], ["INPUTTEST_DONE"]),
+    ]
+    log = os.path.join(BUILD, "serial-vbox-input.log")
+    if vbox_running():
+        sys.exit(f"ERROR: the '{VM_NAME}' VM is already running. Close it and run the test again.")
+
+    def wait_log(needle, start, timeout):
+        """The position just past `needle` in the serial output after `start`, or -1."""
+        deadline = time.time() + timeout
+        while True:
+            found = read_log(log).find(needle, start)
+            if found >= 0:
+                return found + len(needle)
+            if time.time() >= deadline or not vbox_running():
+                return -1
+            time.sleep(0.25)
+
+    def enter(text):
+        vbox("controlvm", VM_NAME, "keyboardputstring", text, check=False)
+        vbox("controlvm", VM_NAME, "keyboardputscancode", "1c", "9c", check=False)   # Enter
+
+    try:
+        vbox_prepare(log)
+        if os.path.isfile(log):
+            os.remove(log)
+        vbox("startvm", VM_NAME, "--type", "headless")
+        text = wait_for_done(log, vbox_running, VBOX_TIMEOUT)
+        if BOOT_OK not in text:
+            return False, text, ["the boot did not finish"]
+        pos = wait_log("opaline:/home$ ", 0, 30)
+        if pos < 0:
+            return False, read_log(log), ["the shell prompt never appeared"]
+        enter("inputtest")
+        if wait_log("inputtest: ready", pos, 60) < 0:
+            return False, read_log(log), ["\"inputtest: ready\" not printed"]
+        problems = []
+        for what, codes, expected in table:
+            pos = len(read_log(log))
+            vbox("controlvm", VM_NAME, "keyboardputscancode", *codes, check=False)
+            for want in expected:
+                pos = wait_log(want, pos, 10)
+                if pos < 0:
+                    problems.append(f"{what}: {want!r} not printed")
+                    break
+            if problems:
+                break
+        else:
+            # the program restored the terminal and flushed the keys: the prompt comes back, then "exit"
+            if wait_log("opaline:/home$ ", pos, 20) < 0:
+                problems.append("the shell prompt did not come back after INPUTTEST_DONE")
+        if not problems:
+            enter("exit")
+            deadline = time.time() + 30
+            while vbox_running() and time.time() < deadline:
+                time.sleep(0.5)
+            if vbox_running():
+                problems.append("\"exit\" did not power the VM off")
+        return not problems, read_log(log), problems
+    finally:
+        if vbox_running():
+            vbox("controlvm", VM_NAME, "poweroff", check=False)
+
+
+SESSION_TESTS = [("shell", "qemu", shell_test), ("persistence", "qemu", persistence_test),
+                 ("powercut", "qemu", powercut_test), ("python", "qemu", python_test),
+                 ("repl", "qemu", repl_test), ("cpython", "qemu", cpython_test),
+                 ("input", "qemu", input_test), ("input", "vbox", vbox_input_test)]
 
 
 # ---- main ---------------------------------------------------------------
