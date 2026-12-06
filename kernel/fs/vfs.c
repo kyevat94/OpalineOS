@@ -596,6 +596,14 @@ int vfs_open(const char *path, struct vnode *cwd, u32 flags, u32 mode, struct fi
         return -ENXIO;
     }
     if (v->type == VN_FIFO) return fifo_open(v, flags, out);
+    if (v->ops->open) {   /* a vnode of this open's own replaces the node */
+        struct vnode *nv;
+        r = v->ops->open(v, flags, &nv);
+        vnode_put(v);
+        if (r < 0) return r;
+        *out = file_new(nv, flags);
+        return *out ? 0 : -ENOMEM;
+    }
     /* O_TRUNC cuts a regular file whatever the access mode, as Linux does (6.10): the write permission it needs
        was checked above */
     if ((flags & O_TRUNC) && v->type == VN_FILE && v->ops->truncate) {

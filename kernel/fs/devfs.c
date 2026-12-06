@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 The OpalineOS authors */
-/* /dev: console and tty (the terminal), null and zero, and shm (shared memory, see devfs_mount_shm). */
+/* /dev: console and tty (the terminal), null and zero, shm (shared memory, see devfs_mount_shm) and input
+   (the evdev devices, kernel/dev/evdev.c). */
 #include <opaline/errno.h>
+#include <opaline/input.h>
 #include <opaline/string.h>
 #include <opaline/vfs.h>
 
@@ -40,7 +42,7 @@ static struct vnode zero_vnode = {.type = VN_CHARDEV, .refs = 1, .ino = 4, .ops 
 static struct {
     const char *name;
     struct vnode *(*get)(void);
-} entries[5];
+} entries[6];
 
 static struct vnode *get_null(void) { return &null_vnode; }
 static struct vnode *get_zero(void) { return &zero_vnode; }
@@ -69,6 +71,35 @@ static int empty_readdir(struct vnode *dir, u64 *cookie, struct dir_entry *out) 
 static const struct vnode_ops shm_ops = {.lookup = empty_lookup, .readdir = empty_readdir, .stat = dev_stat};
 static struct vnode shm_vnode = {.type = VN_DIR, .refs = 1, .ino = 5, .ops = &shm_ops};
 static struct vnode *get_shm(void) { return &shm_vnode; }
+
+/* the input directory: event0 (the keyboard) and event1 (the mouse) */
+static const char *const input_names[] = {"event0", "event1"};
+
+static int input_lookup(struct vnode *dir, const char *name, u32 len, struct vnode **out) {
+    for (u32 i = 0; i < ARRAY_SIZE(input_names); i++)
+        if (strlen(input_names[i]) == len && !memcmp(input_names[i], name, len)) {
+            *out = evdev_node(i);
+            vnode_ref(*out);
+            return 0;
+        }
+    return empty_lookup(dir, name, len, out);   /* "." and ".." */
+}
+
+static int input_readdir(struct vnode *dir, u64 *cookie, struct dir_entry *out) {
+    (void)dir;
+    if (*cookie >= ARRAY_SIZE(input_names)) return 0;
+    struct vnode *v = evdev_node((u32)*cookie);
+    out->ino = v->ino;
+    out->type = (u8)v->type;
+    out->name_len = (u16)strlen(input_names[*cookie]);
+    memcpy(out->name, input_names[*cookie], out->name_len + 1);
+    (*cookie)++;
+    return 1;
+}
+
+static const struct vnode_ops input_ops = {.lookup = input_lookup, .readdir = input_readdir, .stat = dev_stat};
+static struct vnode input_vnode = {.type = VN_DIR, .refs = 1, .ino = 6, .ops = &input_ops};
+static struct vnode *get_input(void) { return &input_vnode; }
 
 static int devfs_lookup(struct vnode *dir, const char *name, u32 len, struct vnode **out) {
     for (unsigned i = 0; i < ARRAY_SIZE(entries); i++)
@@ -111,6 +142,8 @@ struct vnode *devfs_init(void) {
     entries[3].get = get_zero;
     entries[4].name = "shm";
     entries[4].get = get_shm;
+    entries[5].name = "input";
+    entries[5].get = get_input;
     return &devfs_root;
 }
 

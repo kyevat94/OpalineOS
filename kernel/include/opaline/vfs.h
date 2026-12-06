@@ -91,6 +91,7 @@ struct vnode_attr {
 #define POLLERR  0x008
 #define POLLHUP  0x010
 #define POLLNVAL 0x020
+#define POLLRDNORM 0x040
 
 struct vnode_ops {
     i64 (*read)(struct vnode *v, u64 offset, void *buf, u64 len);
@@ -125,6 +126,10 @@ struct vnode_ops {
     int (*statfs)(struct vnode *v, struct vnode_statfs *out);
     /* fallocate() on a regular file: mode 0 or FALLOC_FL_KEEP_SIZE (already checked) */
     int (*fallocate)(struct vnode *v, int mode, u64 offset, u64 len);
+    /* open() of a device with state per open (evdev): the vnode the open file gets instead of v, with
+       one reference (the file's); freed through release with the last close. Called after the
+       permission check. */
+    int (*open)(struct vnode *v, u32 flags, struct vnode **out);
 };
 #define FALLOC_FL_KEEP_SIZE 1
 
