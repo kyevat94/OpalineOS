@@ -411,10 +411,13 @@ static void route_irq(u8 isa_irq, u8 vector, const char *polled_line) {
 
 void keyboard_init(void) {
     bool mouse = false;
-    if (!controller_init(&mouse)) {
+    int state = controller_init(&mouse);
+    if (state == CONTROLLER_NONE) {
         kprintf("PS/2 controller: none\n");
         return;
     }
+    if (state == CONTROLLER_FAILED)   /* the keyboard was given back as far as the controller let us */
+        kprintf("PS/2 controller: setup failed; keyboard only, best effort\n");
     const char *line = !mouse ? "PS/2 mouse: none\n"
                        : packet_size == 4 ? "PS/2 mouse: IntelliMouse (wheel)\n" : "PS/2 mouse: no wheel\n";
     serial_write(line, strlen(line));
