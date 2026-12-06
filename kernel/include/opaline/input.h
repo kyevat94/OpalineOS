@@ -20,6 +20,33 @@
 #define SYN_REPORT  0
 #define SYN_DROPPED 3
 
+/* key codes (the ones the drivers name; KEY_ESC 1 to KEY_F12 88 follow the set-1 scan codes) */
+#define KEY_LEFTCTRL   29
+#define KEY_LEFTSHIFT  42
+#define KEY_RIGHTSHIFT 54
+#define KEY_CAPSLOCK   58
+#define KEY_RO         89
+#define KEY_KPENTER    96
+#define KEY_RIGHTCTRL  97
+#define KEY_KPSLASH    98
+#define KEY_SYSRQ      99
+#define KEY_RIGHTALT   100
+#define KEY_HOME       102
+#define KEY_UP         103
+#define KEY_PAGEUP     104
+#define KEY_LEFT       105
+#define KEY_RIGHT      106
+#define KEY_END        107
+#define KEY_DOWN       108
+#define KEY_PAGEDOWN   109
+#define KEY_INSERT     110
+#define KEY_DELETE     111
+#define KEY_PAUSE      119
+#define KEY_KPCOMMA    121
+#define KEY_LEFTMETA   125
+#define KEY_RIGHTMETA  126
+#define KEY_COMPOSE    127
+
 #define KEY_MAX    0x2ff
 #define BTN_LEFT   0x110
 #define BTN_RIGHT  0x111

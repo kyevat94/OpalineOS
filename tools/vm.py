@@ -43,7 +43,8 @@ SELFTEST = "selftest"
 QEMU_TIMEOUT = 120
 VBOX_TIMEOUT = 600
 
-# (name, emulator, command line or None, text that must appear, text that must not appear)
+# (name, emulator, command line or None, text that must appear, text that must not appear[,
+#  extra QEMU arguments])
 BOOT_OK = "TEST_OK boot complete"
 PANIC_END = "The system has stopped."
 SELFTEST_OK = "Boot self-tests passed (OpalineOS "
@@ -58,6 +59,9 @@ TESTS = [
     ("fast-boot", "vbox", None,
      ["Root file system: EFS3", " ready.", BOOT_OK, "opaline:/home$ ", "Shutting down..."],
      FAST_BOOT_FORBID + ["the VM did not power off"]),
+    # review finding 8.6: a machine without an i8042 (port 0x64 reads 0xFF) boots without a keyboard
+    ("no-i8042", "qemu", None, ["PS/2 controller: none", "Root file system: EFS3", " ready.", BOOT_OK],
+     FAST_BOOT_FORBID, ["-machine", "i8042=off"]),
     ("boot", "qemu", SELFTEST,
      ["Hello, OpalineOS!", "Olá, mundo! Ação", "Breakpoint (#BP)", "no-execute on",
       "Memory self-test passed", "TEST_OK E2 memory",
@@ -207,9 +211,9 @@ def qemu_boot(image, log, extra=(), vars_name="ovmf-vars.fd"):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def qemu_test(cmdline):
+def qemu_test(cmdline, extra=()):
     log = os.path.join(BUILD, "serial-qemu.log")
-    proc = qemu_boot(image_for(cmdline), log)
+    proc = qemu_boot(image_for(cmdline), log, extra=extra)
     try:
         return wait_for_done(log, lambda: proc.poll() is None), log
     finally:
@@ -1062,11 +1066,11 @@ def run_tests(target, only=None):
     failed = 0
     # VirtualBox first: it is the more timing-sensitive emulator, so it runs before the QEMU
     # cases write their variant images
-    for name, emu, cmdline, expect, forbid in sorted(TESTS, key=lambda t: t[1] != "vbox"):
+    for name, emu, cmdline, expect, forbid, *extra in sorted(TESTS, key=lambda t: t[1] != "vbox"):
         if target not in ("all", emu) or (only and name not in only):
             continue
         start = time.time()
-        text, log = runners[emu](cmdline)
+        text, log = runners[emu](cmdline, *extra)
         missing = [e for e in expect if e not in text]
         present = [f for f in forbid if f in text]
         ok = not missing and not present
