@@ -32,8 +32,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -174,24 +176,206 @@ static int cmd_env(void) {
     return 0;
 }
 
-static void help(void) {
-    printf("Built-in commands:\n"
-           "  ls [-l] [dir]   list a directory       cat FILE...    show files\n"
-           "  echo TEXT       print text             touch FILE     create an empty file\n"
-           "  mkdir DIR       make a directory       rmdir DIR      remove an empty directory\n"
-           "  rm FILE         remove a file          mv OLD NEW     rename or move\n"
-           "  ln [-s] T NAME  link (-s: symbolic)    cd [DIR]       change directory\n"
-           "  pwd             show the directory     env            show the variables\n"
-           "  export N=VALUE  set a variable         unset NAME     remove a variable\n"
-           "  poweroff        turn the computer off  reboot         restart the computer\n"
-           "  fg              continue the stopped program\n"
-           "  help            this text              exit [CODE]    leave the shell\n"
-           "Leaving the main shell (exit or Ctrl+D) turns the computer off.\n"
-           "Arrows, Home/End and Delete edit the line; Up/Down bring back earlier lines.\n"
-           "Anything else runs a program from $PATH (try: hello, posixtest rawkeys).\n"
-           "$NAME and $? expand; \"NAME=VALUE program\" sets a variable for one program.\n"
-           "Ctrl+C ends the running program, Ctrl+Z stops it (fg continues it).\n"
-           "End a line with \"> FILE\" or \">> FILE\" to send the output to a file.\n");
+/* ---- help --------------------------------------------------------------------------------- */
+
+/* "help" prints every topic; "help TOPIC" one of them. Colors and paging only on a terminal, so
+   "help > FILE" stays plain text. On the terminal the text stops at each screenful (the console
+   keeps no lines that scroll off the top): Enter shows the next one, q stops. */
+
+#define HELP_COLUMN 28        /* where the descriptions start */
+
+static FILE *help_out;        /* the text is built in memory, then printed a screenful at a time */
+static int help_color;
+
+static const char *hc(const char *sgr) { return help_color ? sgr : ""; }
+
+/* A topic's title; the \f before it marks where a page may break (help_page never prints it). */
+static void help_title(const char *text) {
+    fprintf(help_out, "\f\n%s%s%s\n\n", hc("\033[1;33m"), text, hc("\033[0m"));
+}
+
+/* One line: the command in bright cyan, its arguments in cyan, the description from HELP_COLUMN. */
+static void help_item(const char *cmd, const char *args, const char *text) {
+    int width = 4 + (int)strlen(cmd) + (*args ? 1 + (int)strlen(args) : 0);
+    fprintf(help_out, "    %s%s%s%s%s%s", hc("\033[1;96m"), cmd, hc("\033[0;36m"), *args ? " " : "", args,
+            hc("\033[0m"));
+    fprintf(help_out, "%*s%s\n", width < HELP_COLUMN ? HELP_COLUMN - width : 2, "", text);
+}
+
+/* A program's line, only if the program is installed. */
+static void help_program(const char *path, const char *cmd, const char *args, const char *text) {
+    if (access(path, X_OK) == 0) help_item(cmd, args, text);
+}
+
+static void help_files(void) {
+    help_title("Files and folders");
+    help_item("ls", "[-l] [DIR]", "list a folder (-l: one entry per line, with details)");
+    help_item("cat", "FILE...", "show the contents of files");
+    help_item("touch", "FILE", "create an empty file");
+    help_item("mkdir", "DIR", "make a folder");
+    help_item("rmdir", "DIR", "remove an empty folder");
+    help_item("rm", "FILE", "remove a file");
+    help_item("mv", "OLD NEW", "rename or move a file or folder");
+    help_item("ln", "TARGET NAME", "make a hard link");
+    help_item("ln", "-s TARGET NAME", "make a symbolic link");
+    help_item("cd", "[DIR]", "go to a folder (alone: the home folder)");
+    help_item("pwd", "", "show the current folder");
+    help_item("echo", "TEXT", "print text");
+}
+
+static void help_variables(void) {
+    help_title("Variables");
+    help_item("env", "", "show every variable");
+    help_item("export", "NAME=VALUE...", "set variables; programs started later get them too");
+    help_item("NAME=VALUE", "", "the same as export NAME=VALUE");
+    help_item("unset", "NAME...", "remove variables");
+    help_item("$NAME  ${NAME}", "", "the value of a variable, inside a command line");
+    help_item("$?", "", "the exit code of the last command");
+}
+
+static void help_running(void) {
+    help_title("Running programs");
+    help_item("PROGRAM", "[ARG...]", "run a program by name (from $PATH) or by its path");
+    help_item("NAME=VALUE", "PROGRAM", "run a program with one more variable, for it only");
+    help_item("exec", "PROGRAM [ARG...]", "replace this shell with the program");
+    help_item("fg", "", "continue the program stopped with Ctrl+Z");
+    help_item("sh", "-c LINE", "run one command line in a new shell");
+    help_item("sh", "FILE", "run the lines of a script");
+    help_item("poweroff", "", "turn the computer off");
+    help_item("reboot", "", "restart the computer");
+    help_item("exit", "[CODE]", "leave the shell (the main shell turns the computer off)");
+    help_item("help", "[TOPIC]", "this text, or one topic of it");
+}
+
+static void help_programs(void) {
+    help_title("Installed programs");
+    help_program("/system/bin/python3", "python3", "[FILE]", "Python 3.14 (alone: interactive)");
+    help_program("/apps/loadkeys", "loadkeys", "[LAYOUT]", "show or change the keyboard layout (us, us-intl, abnt2)");
+    help_program("/apps/hello", "hello", "", "say hello from user space");
+    help_program("/apps/fbtest", "fbtest", "paint", "paint a test picture on the screen (Enter: back to text)");
+    help_program("/apps/fbtest", "fbtest", "info", "show the screen mode");
+    help_program("/apps/inputtest", "inputtest", "", "show keyboard and mouse events (Esc ends)");
+    help_program("/apps/kbdtest", "kbdtest", "", "show the bytes of each line typed (q ends)");
+    help_program("/apps/posixtest", "posixtest", "", "run the system's POSIX checks");
+    help_program("/apps/posixtest", "posixtest", "rawkeys", "show each key as it is pressed (q ends)");
+    help_title("Test programs");
+    help_program("/apps/fstest", "fstest", "", "check the file system (also run at boot)");
+    help_program("/apps/usertest", "usertest", "", "check the system calls (also run at boot)");
+    help_program("/apps/crashnull", "crashnull", "", "read address 0: the program ends, the system goes on");
+    help_program("/apps/crashkernel", "crashkernel", "", "read kernel memory: the same");
+    help_program("/apps/crashpriv", "crashpriv", "", "run a privileged instruction: the same");
+}
+
+static void help_lines(void) {
+    help_title("Writing command lines");
+    help_item("A ; B", "", "run A, then B");
+    help_item("A && B", "", "run B only if A succeeded");
+    help_item("A || B", "", "run B only if A failed");
+    help_item("COMMAND > FILE", "", "send the output to FILE (replacing it)");
+    help_item("COMMAND >> FILE", "", "add the output to the end of FILE");
+    help_item("\"TEXT\"", "", "keep the spaces ($NAME still expands)");
+    help_item("'TEXT'", "", "keep everything as typed");
+    help_item("\\", "", "take the next character as it is");
+}
+
+static void help_keys(void) {
+    help_title("Keys");
+    help_item("Left  Right", "", "move in the line");
+    help_item("Home  End", "", "go to the start or the end of the line");
+    help_item("Backspace  Delete", "", "erase before or under the cursor");
+    help_item("Up  Down", "", "bring back earlier lines");
+    help_item("Ctrl+C", "", "end the running program");
+    help_item("Ctrl+Z", "", "stop the running program (fg continues it)");
+    help_item("Ctrl+D", "", "leave the shell (the main shell turns the computer off)");
+}
+
+static const struct {
+    const char *name;
+    void (*print)(void);
+} help_topics[] = {
+    {"files", help_files}, {"variables", help_variables}, {"running", help_running},
+    {"programs", help_programs}, {"lines", help_lines}, {"keys", help_keys},
+};
+
+/* Asks for the next page; 0 when the reader typed q (or Ctrl+C, or the input ended). */
+static int help_more(void) {
+    printf("%s-- Enter: more   q: stop --%s ", hc("\033[7m"), hc("\033[0m"));
+    fflush(stdout);
+    char answer[64];
+    ssize_t n = read(0, answer, sizeof answer);
+    printf("\033[A\r\033[K");   /* the prompt line goes away */
+    return n > 0 && answer[0] != 'q' && answer[0] != 'Q';
+}
+
+/* Prints `text` without its \f marks. On a terminal, a screenful at a time: a page breaks before a
+   topic that does not fit in what is left of it, and inside a topic only when the topic alone is
+   longer than a page. */
+static void help_page(const char *text) {
+    struct winsize ws;
+    int page = 0;
+    if (help_color && isatty(0) && ioctl(1, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 4) page = ws.ws_row - 2;
+    int shown = 0;
+    for (const char *block = text; *block;) {
+        if (*block == '\f') block++;
+        const char *next = strchr(block, '\f');
+        if (!next) next = block + strlen(block);
+        int lines = 0;
+        for (const char *c = block; c < next; c++) lines += *c == '\n';
+        if (page && shown && shown + lines > page) {
+            if (!help_more()) return;
+            shown = 0;
+        }
+        while (block < next) {
+            const char *end = memchr(block, '\n', (size_t)(next - block));
+            size_t len = end ? (size_t)(end - block) + 1 : (size_t)(next - block);
+            if (page && shown == page) {
+                if (!help_more()) return;
+                shown = 0;
+            }
+            fwrite(block, 1, len, stdout);
+            shown += end != NULL;
+            block += len;
+        }
+    }
+}
+
+static int help(int argc, char **argv) {
+    help_color = isatty(1);
+    char *text = NULL;
+    size_t size = 0;
+    help_out = open_memstream(&text, &size);
+    if (!help_out) return check("help", -1, "");
+    size_t ntopics = sizeof help_topics / sizeof help_topics[0];
+    int bad = 0;
+    if (argc > 1) {
+        for (int i = 1; i < argc; i++) {
+            size_t t = 0;
+            while (t < ntopics && strcmp(argv[i], help_topics[t].name)) t++;
+            if (t < ntopics) help_topics[t].print();
+            else bad = 1;
+        }
+    } else {
+        struct utsname u;
+        const char *version = uname(&u) == 0 ? u.release : "";
+        fprintf(help_out, "%sOpalineOS %s%s  %s·  shell help%s\n", hc("\033[1;97m"), version, hc("\033[0m"),
+                hc("\033[90m"), hc("\033[0m"));
+        for (size_t t = 0; t < ntopics; t++) help_topics[t].print();
+    }
+    fprintf(help_out, "\n");
+    if (bad || argc == 1) {
+        fprintf(help_out, "%s", hc("\033[90m"));
+        fprintf(help_out, "    help TOPIC shows one part:");
+        for (size_t t = 0; t < ntopics; t++) fprintf(help_out, " %s", help_topics[t].name);
+        fprintf(help_out, "%s\n\n", hc("\033[0m"));
+    }
+    fclose(help_out);
+    if (bad) {
+        fflush(stdout);
+        fprintf(stderr, "help: no such topic\n");
+    }
+    help_page(text);
+    free(text);
+    return bad;
 }
 
 /* ---- programs ----------------------------------------------------------------------------- */
@@ -313,10 +497,7 @@ static int execute(int argc, char **argv) {
     argc -= nvars;
 
     const char *c = argv[0];
-    if (!strcmp(c, "help")) {
-        help();
-        return 0;
-    }
+    if (!strcmp(c, "help")) return help(argc, argv);
     if (!strcmp(c, "fg")) return fg();
     if (!strcmp(c, "ls")) return cmd_ls(argc, argv);
     if (!strcmp(c, "cat")) return cmd_cat(argc, argv);

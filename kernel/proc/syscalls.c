@@ -31,6 +31,7 @@
 #include <opaline/string.h>
 #include <opaline/time.h>
 #include <opaline/uvm.h>
+#include <opaline/version.h>
 #include <opaline/vfs.h>
 
 enum {
@@ -1834,7 +1835,7 @@ static i64 sys_clock_nanosleep(u64 clock, u64 flags, u64 req, u64 rem) {
 
 static i64 sys_uname(u64 buf) {
     if (!user_ok(buf, 6 * 65, true)) return -EFAULT;
-    static const char *const fields[6] = {"OpalineOS", "opaline", "0.6.2-se2", "#1 OpalineOS", "x86_64", "(none)"};
+    static const char *const fields[6] = {"OpalineOS", "opaline", OPALINE_VERSION, "#1 OpalineOS", "x86_64", "(none)"};
     char *out = (char *)buf;
     memset(out, 0, 6 * 65);
     for (int i = 0; i < 6; i++) memcpy(out + i * 65, fields[i], strlen(fields[i]));
