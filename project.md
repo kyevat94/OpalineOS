@@ -3,7 +3,7 @@
 > Antigo nome de trabalho: ErickOS 3.
 
 > Fonte única das decisões essenciais do projeto. Atualize este arquivo sempre que uma decisão
-> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-12-06 (E8.3 concluída: tela e memória compartilhada).
+> for tomada ou mudar. Criado em 2026-11-17 · última revisão: 2026-12-06 (versão por sub-etapa; ajuda do shell refeita).
 
 ---
 
@@ -294,6 +294,8 @@ Tomadas antes de escrever código, a partir do levantamento em
 | **E8.5** | Rasterizador próprio, Inter, reserva Noto, cache de glifos, acentos combinantes | "ação, über, ñ, Ελληνικά, Русский" aparece nítido; o parser resiste a fontes corrompidas |
 | **E8.6** | Compositor: socket, protocolo, janelas em pilha, foco, cursor, sombra da janela, *damage tracking*, pular o que uma janela opaca cobre, laço de 60 Hz | duas janelas de teste se sobrepõem e se movem; matar um app não derruba o compositor |
 | **E8.7** | App de demonstração em C (janela em relevo com barra de título, botão e campo de texto) | o critério da E8: arrasto abaixo de 16 ms por quadro (VirtualBox, 1920×1080) e "ação, über, ñ" digitado no campo (QEMU) |
+
+**Versão do sistema.** Toda etapa e **toda sub-etapa** muda a versão ao terminar, para se ver em qual sub-etapa o sistema está: `MAJOR.MINOR.0-eETAPA[.SUB]`, em que MINOR é a etapa em andamento e o sufixo nomeia a última etapa ou sub-etapa concluída (E7 pronta: `0.7.0-e7`; E8.3 pronta: `0.8.0-e8.3`; E8 pronta: `0.8.0-e8`; E9.1 pronta: `0.9.0-e9.1`). Uma sub-etapa de correção de uma etapa anterior feita depois usa o próprio nome (a E7.13 feita durante a E8: `0.8.0-e7.13`). A versão fica em `kernel/include/opaline/version.h` e aparece no boot, no `uname` e no `help` do shell.
 
 ---
 
@@ -1388,6 +1390,7 @@ próprio commit.
 | 2026-12-05 | **E8.1 concluída**: I/O APIC (MADT), teclado e mouse PS/2 por interrupção, `/dev/input/event0` e `event1` no formato evdev do Linux, e os achados 8.6, 2.7, 2.8 e 2.10. Três mudanças no terminal de texto, aceitas: Caps Lock só alterna ao apertar (não na repetição); os dois Shifts contam separado; e **enquanto um programa segura o teclado (`EVIOCGRAB`), nenhuma tecla chega ao terminal**, como no Linux, para o que se digita no compositor (uma senha, por exemplo) não virar comando do shell quando ele sair |
 | 2026-12-06 | **E8.2: como o terminal de texto escolhe o layout, antes de existir o Settings**: `keymap=NOME` na linha de comando do kernel (padrão **US**, para nenhum teste atual mudar) e, em execução, um ioctl do terminal usado pelo programa `loadkeys`. O kernel traz as tabelas dos três layouts (geradas no build), então trocar não lê arquivo nenhum; o compositor (E8.6) e o Settings reaproveitam o mesmo ioctl. Descartados: só a linha de comando (o teste precisaria de uma imagem por layout e a troca exigiria reiniciar) e um arquivo lido no boot (o sistema de arquivos teria de estar montado antes do teclado) |
 | 2026-12-06 | **E8.3: o que o console faz enquanto um programa tem a tela, e quem a devolve**: o console passa a desenhar numa **cópia** da tela (buffer do tamanho dela, feito no primeiro uso) e a devolve por inteiro no `KD_TEXT`, então o que foi escrito nesse meio tempo **é guardado e aparece depois** (como a tela virtual do Linux); e a tela **volta sozinha quando o processo que a tomou termina, por qualquer motivo** (`exit`, sinal, falha), além do `KD_TEXT` explícito. Descartados: mostrar só uma foto dos pixels de antes (o texto escrito nesse meio tempo se perderia na tela) e devolver só por `KD_TEXT` como o Linux puro (um programa que cai deixaria a tela congelada) |
+| 2026-12-06 | **A versão muda a cada sub-etapa**, para se ver em qual sub-etapa o sistema está (regra na seção 5.2): agora `0.8.0-e8.3`. O `uname` ainda dizia `0.6.2-se2` e passou a usar a mesma versão do boot. O `help` do shell foi refeito: um comando por linha, cores, colunas alinhadas, os programas instalados, uma tela por vez (Enter, q) e `help TÓPICO` |
 ---
 
 ## Apêndice A — Candidatos a nome do sistema

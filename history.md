@@ -17,6 +17,7 @@ are in [`reports/`](reports/).
 
 | Date | Stage | Delivery | Commit | Push |
 |---|---|---|---|---|
+| 2026-12-06 | Help and version | The shell's `help` rewritten at the project owner's request: one command per line, colors and aligned columns, topics with blank lines between them, every built-in (also `exec`, `sh -c`, the `;`, `&&`, `||` operators and the quotes) and the installed programs, a screenful at a time on the terminal (Enter, q; pages break between topics), `help TOPIC`, plain text when redirected; the version now changes with every sub-stage (`0.8.0-e8.3`, rule in `project.md` 5.2) and lives in `kernel/include/opaline/version.h`, and `uname` uses it (it still said `0.6.2-se2`); the VirtualBox VM's disk rebuilt | `f97c284`, docs: the commit after it | — |
 | 2026-12-06 | E8.3 | The screen and shared memory for user space, the third sub-stage of E8: `/dev/fb0` (Linux's fbdev ioctls, a write-combining `MAP_SHARED` mapping of the screen as device memory with no reference counts, root's, mode 0600); `KDSETMODE` `KD_GRAPHICS`/`KD_TEXT` on the terminal, the console drawing into a copy of the screen meanwhile and putting it back (also when the owner process ends or is killed, and on a panic); `memfd_create` (Linux 319), anonymous shared memory whose size, 1 GiB at most, bounds its page array (settles E7.16's open point for this use); new `fbtest`, 30 `posixtest` checks, `qemu/framebuffer` and `vbox/framebuffer` (every pixel of the screen), four negative gates | `42ee7a0`, docs | not pushed |
 | 2026-12-06 | E8.2 | Keyboard layouts, the second sub-stage of E8: US, US-International and ABNT2 as data files in `assets/keymaps` (levels, AltGr, dead keys, shared combinations), turned into the text terminal's table at build time by `tools/gen_keymaps.py`; chosen by `keymap=NAME` on the command line (default US) or by `loadkeys NAME` (new terminal ioctls; `sys_ioctl` now takes the request as an unsigned int, as Linux does); the line editor inserts a multibyte character whole; "ação, über, ñ" arrives as the right UTF-8 in ABNT2 and US-International; new boot self-test `TEST_OK E8 layouts`, `qemu/layouts` and `vbox/layouts`, negative gates for the three fixes | `694fd17`, `fe19f69` | pushed on 2026-12-06 (branch `claude/e8-2-layouts-3f17c3`, not merged) |
 | 2026-12-06 | VM fix | The VirtualBox VM would not start after E8.1: the suite had run from a worktree, every VirtualBox test left the shared VM on the disk and serial log of the checkout that ran it, and that worktree was removed; the VM was repaired, and the VirtualBox tests now put back the disk and log the VM had before them (not one that no longer exists); `tools/vm.py` only; the VirtualBox tests pass from a worktree and from the main checkout, with a negative gate | `87791e0`, docs `98147c3` | 2026-12-06 |
@@ -523,6 +524,24 @@ merged into `main` yet.
   changed from "before E13" to "**before E11**": E11's TCP/IP stack adds many user-memory copies, and E12's
   musllinux binaries expect Linux's `EFAULT`; real hardware has nothing to do with it. The owner accepted it
   the same day: 3.F2 and 5.2 go **before E11**, as a sub-stage of its own.
+
+## Shell help and the version — 2026-12-06
+
+Report: [`reports/shell-help-version.md`](reports/shell-help-version.md).
+
+- The project owner asked whether `help` listed every command, and whether `0.7.0-e7` was right. It listed only
+  the built-ins (not `exec`, `sh -c` or the `;`, `&&`, `||` operators) and none of the installed programs; and
+  `uname` still answered `0.6.2-se2`, from SE2.
+- `help` now prints six topics (files and folders, variables, running programs, installed programs, writing command
+  lines, keys), one command per line, with colors (titles in yellow, commands in cyan) and the descriptions in one
+  column; a program is listed only if it is installed. On the terminal it stops at each screenful (the console keeps
+  no lines that scroll off the top), breaking pages between topics; `help TOPIC` prints one topic; redirected to a
+  file it is plain text.
+- The owner decided that every sub-stage changes the version (`project.md` 5.2): `MAJOR.MINOR.0-eSTAGE[.SUB]`, now
+  `0.8.0-e8.3`. It lives in `kernel/include/opaline/version.h`; the boot, `uname` and `help` show it.
+- Checked in QEMU: screenshots of the pages and of `help keys lines`, `help > FILE` without escape codes, `help
+  nosuch` with code 1, Python's `os.uname().release` = `0.8.0-e8.3`; `fast-boot`, `tty-echo`, `shell` and `layouts`
+  pass. The VM's disk (`build/opaline.img`) was rebuilt and `vbox/fast-boot` passed.
 
 ## E8.3 — `/dev/fb0`, the console giving the screen up and back, `memfd_create` — 2026-12-06
 
